@@ -233,9 +233,9 @@ dangerously_skip_permissions = false
 sandbox = false
 
 [theme]
-# "dark" (Interstellar Gargantua tungsten + amber), "ansi" (terminal palette), or "watcher"
+# "dark" (Glacial Mint-Cyan glass), "ansi" (terminal palette), or "watcher"
 mode = "dark"
-# Transparent glass background by default ([g] / Ctrl+G toggles solid deep-space void)
+# Transparent glass background by default ([g] / Ctrl+G toggles solid dark mode)
 glass = true
 # Accent watcher source when mode = "watcher": "caelestia", "matugen", or "pywal"
 watcher_source = "caelestia"
@@ -246,7 +246,7 @@ watcher_source = "caelestia"
 # Right sidebar is open by default (toggled with [Tab], auto-hides on narrow terminals)
 sidebar_open = true
 sidebar_width_percent = 32
-# Gargantua Braille visualizer: "mini" (sidebar slot), "full", or "off" ([v] cycles)
+# Minimalist Braille Harmonic Pulse visualizer: "mini" (sidebar slot), "full", or "off" ([v] cycles)
 visualizer = "mini"
 expand_thinking_by_default = false
 diff_style = "unified"

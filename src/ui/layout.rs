@@ -10,26 +10,26 @@ use crate::ui::diff_inspector::render_diff_inspector;
 use crate::ui::header::render_header;
 use crate::ui::modals::render_modal;
 use crate::ui::sidebar::render_sidebar;
-use crate::visualizer::render_gargantua_full;
+use crate::visualizer::render_pulse_full;
 
 pub fn draw(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     if app.modal == ActiveModal::VisualizerFull {
-        render_gargantua_full(area, frame.buffer_mut(), &app.visualizer, &app.palette);
+        render_pulse_full(area, frame.buffer_mut(), &app.visualizer, &app.palette);
         return;
     }
 
-    // Fill base background (Color::Reset in glass mode, pitch-black void in solid mode)
+    // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);
 
     let comp_h = composer_height(app).min(area.height.saturating_sub(6));
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),      // Floating micro-header
+            Constraint::Length(1),      // Minimal header
             Constraint::Length(1),      // Top hairline
             Constraint::Min(6),         // Main + optional sidebar
-            Constraint::Length(comp_h), // Hairline + composer + micro legend
+            Constraint::Length(comp_h), // Hairline + composer + bottom legend
         ])
         .split(area);
 
@@ -37,12 +37,12 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
 
     let show_sidebar = app.sidebar_open && root[2].width >= 96;
     let sidebar_x = if show_sidebar {
-        let sb_pct = app.config.ui.sidebar_width_percent.clamp(24, 42);
+        let sb_pct = app.config.ui.sidebar_width_percent.clamp(24, 40);
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Percentage(100 - sb_pct),
-                Constraint::Length(1), // Razor-thin vertical divider
+                Constraint::Length(1),
                 Constraint::Percentage(sb_pct),
             ])
             .split(root[2]);
@@ -70,7 +70,6 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
         None
     };
 
-    // Top hairline with clean '┬' junction where the sidebar meets it
     draw_hline(
         root[1],
         frame.buffer_mut(),
@@ -79,7 +78,6 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
         sidebar_x.map(|x| (x, '┬')),
     );
 
-    // Bottom composer (draws its own top hairline with '┴' junction)
     let comp_line_col = if app.focus == Focus::Composer && app.modal == ActiveModal::None {
         app.palette.border_focus
     } else {

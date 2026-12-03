@@ -1,5 +1,5 @@
 pub mod engine;
-pub mod gargantua;
+pub mod waveform;
 
 pub use engine::{StreamKind, VisualizerEngine};
-pub use gargantua::{render_gargantua_full, render_gargantua_hero, render_gargantua_mini};
+pub use waveform::{render_pulse_full, render_pulse_mini, render_welcome_canvas};

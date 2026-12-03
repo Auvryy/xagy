@@ -59,17 +59,23 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let screen = buffer_to_string(&term);
-        assert!(screen.contains("XAGY //"));
-        assert!(screen.contains("GLASS"));
+        assert!(screen.contains("xagy"));
+        assert!(screen.contains("Demo: Structured ACP TUI"));
     }
 
-    // Verify true glass transparency (Color::Reset) on background cells and Ctrl+G toggle
+    // Verify true glass transparency (Color::Reset on all non-modal background cells)
     let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
-    assert_eq!(
-        term.backend().buffer()[(0, 0)].bg,
-        ratatui::style::Color::Reset
-    );
+    let buf = term.backend().buffer();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            assert_eq!(
+                buf[(x, y)].bg,
+                ratatui::style::Color::Reset,
+                "expected transparent Color::Reset at ({x}, {y})"
+            );
+        }
+    }
     handle_key_event(
         &mut app,
         &backend,
@@ -80,7 +86,7 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     assert_eq!(
         term.backend().buffer()[(0, 0)].bg,
-        ratatui::style::Color::Rgb(4, 4, 6)
+        ratatui::style::Color::Rgb(10, 12, 16)
     );
     handle_key_event(
         &mut app,
@@ -120,9 +126,9 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let wide = buffer_to_string(&term);
-    assert!(wide.contains("OPS // TOOLS"));
-    assert!(wide.contains("DIFFS // FILES"));
-    assert!(wide.contains("VEL"));
+    assert!(wide.contains("Tools (2)"));
+    assert!(wide.contains("Files (1)"));
+    assert!(wide.contains("[v] pulse"));
 
     // Toggle thinking block with Ctrl+T
     let was_expanded = match &app.turns[1] {
@@ -285,18 +291,24 @@ async fn composer_supports_multiline_and_file_picker() {
 }
 
 #[tokio::test]
-async fn empty_session_renders_gargantua_hero_across_sizes() {
+async fn empty_session_renders_minimal_welcome_across_sizes() {
     let mut app = AppState::new(Config::default(), "/tmp".to_string());
     app.agent_name = "Antigravity ACP Server".to_string();
     for (w, h) in [(80, 24), (140, 42), (180, 50)] {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let screen = buffer_to_string(&term);
-        assert!(screen.contains("HORIZON"));
-        assert!(screen.contains("ACP // ANTIGRAVITY ACP SERVER"));
-        assert_eq!(
-            term.backend().buffer()[(0, 0)].bg,
-            ratatui::style::Color::Reset
-        );
+        assert!(screen.contains("x a g y"));
+        assert!(screen.contains("structured acp client"));
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                assert_eq!(
+                    buf[(x, y)].bg,
+                    ratatui::style::Color::Reset,
+                    "expected pure glass Color::Reset at ({x}, {y}) on {w}x{h}"
+                );
+            }
+        }
     }
 }

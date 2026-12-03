@@ -23,20 +23,19 @@ pub struct ThemePalette {
     pub bg_user_card: Color,
     pub bg_base_rgb: RgbTuple,
     pub bg_panel_rgb: RgbTuple,
-    pub shadow_rgb: RgbTuple,
 
     // Hairline borders & chrome
     pub border: Color,
     pub border_focus: Color,
     pub divider: Color,
 
-    // Disciplined tungsten-silver typography
+    // Crisp luminous typography for glass & blurred wallpapers
     pub fg_primary: Color,
     pub fg_secondary: Color,
     pub fg_muted: Color,
     pub fg_dim: Color,
 
-    // Cohesive blackbody amber-gold accents (or watcher-clamped accents)
+    // Glacial Mint-Cyan + Frost Silver (or watcher-clamped accents)
     pub accent_primary: Color,
     pub accent_secondary: Color,
     pub accent_primary_rgb: RgbTuple,
@@ -73,26 +72,29 @@ impl ThemePalette {
         }
     }
 
-    /// Tier 1: Interstellar Gargantua cinema-grade palette —
-    /// true glass transparency (`Color::Reset`) by default, pitch-black Event Horizon `(4, 4, 6)`,
-    /// tungsten-silver HUD typography, and warm blackbody amber-gold accents.
+    /// Tier 1: Serene, minimalist Glacial Mint-Cyan + Frost Silver palette with true
+    /// glass transparency (`Color::Reset`) by default and lifted foreground legibility.
     pub fn dark(glass: bool) -> Self {
-        let shadow_rgb = (4, 4, 6);
-        let bg_panel_rgb = (11, 11, 15);
-        let accent_primary_rgb = (245, 176, 65);
-        let accent_secondary_rgb = (255, 214, 122);
-        let error_rgb = (230, 92, 84);
+        let solid_bg_rgb = (10, 12, 16);
+        let bg_panel_rgb = (14, 17, 23);
+        let accent_primary_rgb = (126, 238, 222);
+        let accent_secondary_rgb = (182, 212, 248);
+        let error_rgb = (250, 126, 126);
 
-        let bg_surface = if glass { Color::Reset } else { rgb(shadow_rgb) };
+        let bg_surface = if glass {
+            Color::Reset
+        } else {
+            rgb(solid_bg_rgb)
+        };
         let bg_code = if glass {
             Color::Reset
         } else {
-            rgb((9, 10, 14))
+            rgb((13, 16, 22))
         };
         let hairline = if glass {
-            rgb((84, 90, 104))
+            rgb((126, 138, 156))
         } else {
-            rgb((44, 46, 54))
+            rgb((48, 54, 66))
         };
 
         Self {
@@ -104,40 +106,39 @@ impl ThemePalette {
             bg_elevated: rgb(bg_panel_rgb),
             bg_code,
             bg_user_card: bg_surface,
-            bg_base_rgb: shadow_rgb,
+            bg_base_rgb: solid_bg_rgb,
             bg_panel_rgb,
-            shadow_rgb,
             border: hairline,
             border_focus: rgb(accent_primary_rgb),
             divider: hairline,
-            fg_primary: rgb((246, 248, 252)),
-            fg_secondary: rgb((206, 210, 220)),
-            fg_muted: rgb((150, 156, 170)),
-            fg_dim: rgb((106, 112, 128)),
+            fg_primary: rgb((250, 252, 255)),
+            fg_secondary: rgb((226, 232, 240)),
+            fg_muted: rgb((196, 206, 220)),
+            fg_dim: rgb((166, 178, 196)),
             accent_primary: rgb(accent_primary_rgb),
             accent_secondary: rgb(accent_secondary_rgb),
             accent_primary_rgb,
             accent_secondary_rgb,
-            success: rgb((106, 224, 168)),
-            warning: rgb(accent_primary_rgb),
+            success: rgb((118, 236, 178)),
+            warning: rgb((246, 212, 126)),
             error: rgb(error_rgb),
-            info: rgb((168, 178, 198)),
+            info: rgb(accent_secondary_rgb),
             error_rgb,
-            diff_add_fg: rgb((112, 232, 170)),
+            diff_add_fg: rgb((118, 236, 178)),
             diff_add_bg: if glass {
                 Color::Reset
             } else {
-                rgb((12, 34, 24))
+                rgb((14, 36, 28))
             },
-            diff_del_fg: rgb((242, 108, 102)),
+            diff_del_fg: rgb(error_rgb),
             diff_del_bg: if glass {
                 Color::Reset
             } else {
-                rgb((44, 16, 18))
+                rgb((46, 18, 22))
             },
             diff_hunk_fg: rgb(accent_secondary_rgb),
-            thinking_fg: rgb((164, 170, 186)),
-            thinking_border: rgb((92, 98, 114)),
+            thinking_fg: rgb((196, 206, 220)),
+            thinking_border: rgb((126, 138, 156)),
         }
     }
 
@@ -152,25 +153,24 @@ impl ThemePalette {
             bg_elevated: Color::Black,
             bg_code: Color::Reset,
             bg_user_card: Color::Reset,
-            bg_base_rgb: (4, 4, 6),
-            bg_panel_rgb: (11, 11, 15),
-            shadow_rgb: (4, 4, 6),
+            bg_base_rgb: (10, 12, 16),
+            bg_panel_rgb: (14, 17, 23),
             border: Color::DarkGray,
-            border_focus: Color::Yellow,
+            border_focus: Color::Cyan,
             divider: Color::DarkGray,
             fg_primary: Color::Reset,
             fg_secondary: Color::White,
             fg_muted: Color::Gray,
             fg_dim: Color::DarkGray,
-            accent_primary: Color::Yellow,
-            accent_secondary: Color::Cyan,
-            accent_primary_rgb: (245, 176, 65),
-            accent_secondary_rgb: (255, 214, 122),
+            accent_primary: Color::Cyan,
+            accent_secondary: Color::Blue,
+            accent_primary_rgb: (126, 238, 222),
+            accent_secondary_rgb: (182, 212, 248),
             success: Color::Green,
             warning: Color::Yellow,
             error: Color::Red,
             info: Color::Cyan,
-            error_rgb: (226, 86, 76),
+            error_rgb: (250, 126, 126),
             diff_add_fg: Color::Green,
             diff_add_bg: Color::Reset,
             diff_del_fg: Color::Red,
@@ -182,7 +182,7 @@ impl ThemePalette {
     }
 
     /// Tier 3: Pulls 1-2 contrast-clamped accents from caelestia / matugen / pywal while keeping
-    /// tungsten-silver body text, code blocks, diffs, and glass transparency readable.
+    /// luminous typography, code blocks, diffs, and glass transparency readable.
     pub fn from_watcher_file(glass: bool, source: WatcherSource, path: &Path) -> Self {
         let mut base = Self::dark(glass);
         base.mode = ThemeMode::Watcher;
@@ -205,30 +205,14 @@ impl ThemePalette {
         base
     }
 
-    /// Blackbody accretion LUT for Gargantua, subtly tinted by Tier 3 accents when in Watcher mode.
-    pub fn blackbody(&self, temp: f32) -> RgbTuple {
-        let t = temp.clamp(0.0, 1.0);
-        if self.mode == ThemeMode::Watcher {
-            let low = lerp_rgb((24, 30, 42), self.accent_secondary_rgb, 0.35);
-            let mid = self.accent_primary_rgb;
-            let hi = lerp_rgb(self.accent_primary_rgb, (255, 252, 245), 0.85);
-            if t < 0.45 {
-                lerp_rgb(low, mid, t / 0.45)
-            } else if t < 0.85 {
-                lerp_rgb(mid, hi, (t - 0.45) / 0.40)
-            } else {
-                lerp_rgb(hi, (255, 255, 252), (t - 0.85) / 0.15)
-            }
-        } else if t < 0.22 {
-            lerp_rgb((72, 38, 16), (158, 72, 22), t / 0.22)
-        } else if t < 0.48 {
-            lerp_rgb((158, 72, 22), (228, 128, 36), (t - 0.22) / 0.26)
-        } else if t < 0.72 {
-            lerp_rgb((228, 128, 36), (255, 198, 92), (t - 0.48) / 0.24)
-        } else if t < 0.90 {
-            lerp_rgb((255, 198, 92), (255, 240, 204), (t - 0.72) / 0.18)
+    /// Smooth gradient for the Braille Harmonic Pulse Ribbon (`t` in 0.0..=1.0):
+    /// soft mist-blue -> luminous mint-cyan -> crisp pearl-white.
+    pub fn wave_gradient(&self, t: f32) -> RgbTuple {
+        let t = t.clamp(0.0, 1.0);
+        if t < 0.55 {
+            lerp_rgb(self.accent_secondary_rgb, self.accent_primary_rgb, t / 0.55)
         } else {
-            lerp_rgb((255, 240, 204), (255, 255, 250), (t - 0.90) / 0.10)
+            lerp_rgb(self.accent_primary_rgb, (244, 250, 255), (t - 0.55) / 0.45)
         }
     }
 }
@@ -302,7 +286,7 @@ mod tests {
 
         let solid = ThemePalette::dark(false);
         assert!(!solid.glass);
-        assert_eq!(solid.bg_base, Color::Rgb(4, 4, 6));
+        assert_eq!(solid.bg_base, Color::Rgb(10, 12, 16));
     }
 
     #[test]
@@ -321,8 +305,8 @@ mod tests {
 
         let pywal = r##"{"special":{"cursor":"#ffaa00"},"colors":{"color4":"#224488","color6":"#44aacc"}}"##;
         let (p, _) = extract_accents(WatcherSource::Pywal, pywal).unwrap();
-        let clamped = ensure_contrast(p, (11, 11, 15), 5.5);
-        assert!(contrast_ratio(clamped, (11, 11, 15)) >= 5.45);
+        let clamped = ensure_contrast(p, (14, 17, 23), 5.5);
+        assert!(contrast_ratio(clamped, (14, 17, 23)) >= 5.45);
     }
 
     #[test]

@@ -4,21 +4,11 @@ use ratatui::style::Style;
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use crate::app::AppState;
-use crate::visualizer::render_gargantua_hero;
+use crate::visualizer::render_welcome_canvas;
 
 pub fn render_conversation(frame: &mut Frame, area: Rect, app: &mut AppState) {
     if app.turns.is_empty() {
-        let model = app.current_model_label();
-        let mode = app.current_mode_label();
-        render_gargantua_hero(
-            area,
-            frame.buffer_mut(),
-            &app.visualizer,
-            &app.palette,
-            &app.agent_name,
-            &model,
-            &mode,
-        );
+        render_welcome_canvas(area, frame.buffer_mut(), &app.visualizer, &app.palette);
         return;
     }
 

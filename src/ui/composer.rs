@@ -11,7 +11,7 @@ use crate::ui::layout::draw_hline;
 
 pub fn composer_height(app: &AppState) -> u16 {
     let lines = app.composer.lines.len().clamp(1, 5) as u16;
-    lines + 2 // 1 top hairline + N input lines + 1 bottom key-legend
+    lines + 2 // 1 top hairline + N input lines + 1 bottom hint line
 }
 
 pub fn render_composer(
@@ -24,9 +24,9 @@ pub fn render_composer(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Hairline separator
+            Constraint::Length(1), // Clean uninterrupted hairline
             Constraint::Min(1),    // Transparent prompt lines
-            Constraint::Length(1), // Micro key-legend
+            Constraint::Length(1), // Minimalist key legend
         ])
         .split(area);
 
@@ -42,23 +42,6 @@ pub fn render_composer(
         sidebar_x.map(|x| (x, '┴')),
     );
 
-    // Subtle right-aligned prompt hint on the hairline
-    let mode_hint = if is_focused {
-        " [Enter] send · [Shift+Enter] newline · [@] file · [/] cmd "
-    } else {
-        " [i] focus prompt "
-    };
-    let hw = mode_hint.chars().count();
-    if chunks[0].width as usize > hw + 12 {
-        let hx = chunks[0].x + chunks[0].width - hw as u16 - 2;
-        for (i, ch) in mode_hint.chars().enumerate() {
-            if let Some(c) = frame.buffer_mut().cell_mut((hx + i as u16, chunks[0].y)) {
-                c.set_char(ch)
-                    .set_style(Style::default().fg(p.fg_dim).bg(bg));
-            }
-        }
-    }
-
     let input_area = Rect {
         x: chunks[1].x.saturating_add(2),
         y: chunks[1].y,
@@ -70,7 +53,7 @@ pub fn render_composer(
         vec![Line::from(vec![
             Span::styled("› ", Style::default().fg(p.fg_dim).bg(bg)),
             Span::styled(
-                "Press [i] to compose a prompt...",
+                "Press i to compose...",
                 Style::default().fg(p.fg_dim).bg(bg),
             ),
         ])]
@@ -118,10 +101,16 @@ pub fn render_composer(
         }
     }
 
-    // Bottom micro key-legend (fully transparent Color::Reset, no background blotch)
+    let tok_prefix = if app.total_input_tokens > 0 || app.total_output_tokens > 0 {
+        format!(
+            "{} in · {} out  ·  ",
+            app.total_input_tokens, app.total_output_tokens
+        )
+    } else {
+        String::new()
+    };
     let legend = format!(
-        "  IN {} · OUT {}  │  [Tab] SIDEBAR  [g] GLASS  [v] VIZ  [t] THINK  [Ctrl+Y] COPY  [Ctrl+P] SESSIONS  [?] HELP",
-        app.total_input_tokens, app.total_output_tokens
+        "  {tok_prefix}Enter send · S-Enter newline · @ file · / cmd · Tab sidebar · g glass · v pulse · ? help"
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -132,7 +121,7 @@ pub fn render_composer(
         chunks[2],
     );
 
-    // Floating @file or /command autocomplete popup (agy-pulse crisp dark overlay)
+    // Floating @file or /command autocomplete popup
     if app.composer.file_popup.active {
         let matches = fuzzy_filter(&app.composer.file_popup.query, &app.workspace_files, 8);
         if !matches.is_empty() {
@@ -146,7 +135,7 @@ pub fn render_composer(
             render_floating_popup(
                 frame,
                 popup_area,
-                &format!(" @FILE // {} ", app.composer.file_popup.query),
+                &format!(" @file · {} ", app.composer.file_popup.query),
                 matches
                     .iter()
                     .enumerate()
@@ -171,7 +160,7 @@ pub fn render_composer(
             render_floating_popup(
                 frame,
                 popup_area,
-                &format!(" /CMD // {} ", app.composer.cmd_popup.query),
+                &format!(" /command · {} ", app.composer.cmd_popup.query),
                 matches
                     .iter()
                     .enumerate()
@@ -222,7 +211,11 @@ fn render_floating_popup(
         if let Some(c) = buf.cell_mut((area.x + 2 + i as u16, area.y)) {
             c.set_char(ch).set_style(
                 Style::default()
-                    .fg(p.bg_base_rgb.into())
+                    .fg(Color::Rgb(
+                        p.bg_base_rgb.0,
+                        p.bg_base_rgb.1,
+                        p.bg_base_rgb.2,
+                    ))
                     .bg(p.accent_primary)
                     .add_modifier(Modifier::BOLD),
             );

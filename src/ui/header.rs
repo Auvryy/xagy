@@ -15,31 +15,21 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         0.0
     };
 
-    let state_tag = if app.streaming {
-        "[STREAM]"
-    } else if app.agent_name.contains("Demo") {
-        "[DEMO]"
-    } else {
-        "[LIVE]"
-    };
-    let state_col = if app.streaming {
+    let dot = if app.streaming { "◉" } else { "●" };
+    let dot_col = if app.streaming {
         p.accent_primary
-    } else {
+    } else if app.agent_name.contains("Demo") {
         p.accent_secondary
+    } else {
+        p.success
     };
 
     let mut spans = vec![
+        Span::styled(format!("  {dot} "), Style::default().fg(dot_col).bg(bg)),
         Span::styled(
-            "  XAGY // ",
+            "xagy",
             Style::default()
                 .fg(p.fg_primary)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            state_tag,
-            Style::default()
-                .fg(state_col)
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
         ),
@@ -57,20 +47,21 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         spans.push(Span::styled(
             toast.message.clone(),
             Style::default()
-                .fg(p.success)
+                .fg(p.accent_primary)
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
         ));
     }
 
-    let glass_tag = if p.glass { "GLASS" } else { "SOLID" };
+    let vel_part = if app.visualizer.tok_per_sec > 0.5 {
+        format!(" · {:.1} t/s", app.visualizer.tok_per_sec)
+    } else {
+        String::new()
+    };
     let right = format!(
-        "{} · {} · CTX {}/{} ({ctx_pct:.0}%) · {:.1} t/s · {glass_tag}  ",
+        "{} · {} · {ctx_pct:.0}% ctx{vel_part}  ",
         app.current_model_label(),
         app.current_mode_label(),
-        compact_num(app.context_used),
-        compact_num(app.context_size),
-        app.visualizer.tok_per_sec,
     );
 
     let left_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
@@ -80,7 +71,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         let pad = total_w - left_len - right_len;
         spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
         spans.push(Span::styled(right, Style::default().fg(p.fg_muted).bg(bg)));
-    } else if total_w > left_len + 12 {
+    } else if total_w > left_len + 10 {
         spans.push(Span::styled("  ", Style::default().bg(bg)));
         let avail = total_w - left_len - 2;
         let trimmed: String = right.chars().take(avail).collect();
@@ -94,16 +85,6 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
         area,
     );
-}
-
-fn compact_num(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

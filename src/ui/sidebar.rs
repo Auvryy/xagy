@@ -7,21 +7,24 @@ use ratatui::widgets::Paragraph;
 use crate::app::{AppState, Focus, ToolStatus};
 use crate::config::VisualizerMode;
 use crate::ui::layout::draw_hline;
-use crate::visualizer::render_gargantua_mini;
+use crate::visualizer::render_pulse_mini;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &AppState) {
-    let show_mini = app.visualizer_mode == VisualizerMode::Mini && area.height >= 20;
+    // Only show mini pulse ribbon in sidebar once a conversation is active
+    // (avoids duplicating the welcome ribbon while the main pane already shows it)
+    let show_mini =
+        !app.turns.is_empty() && app.visualizer_mode == VisualizerMode::Mini && area.height >= 18;
 
     if show_mini {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(8),     // Tools & Changed Files
-                Constraint::Length(1),  // Hairline divider
-                Constraint::Length(12), // Gargantua mini canvas
-                Constraint::Length(2),  // VEL + spectral bars
+                Constraint::Min(8),    // Tools & Changed Files
+                Constraint::Length(1), // Hairline divider
+                Constraint::Length(5), // Braille Harmonic Pulse Ribbon
+                Constraint::Length(1), // Quiet velocity readout
             ])
             .split(area);
         render_tree_panel(frame, chunks[0], app);
@@ -32,7 +35,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &AppState) {
             app.palette.bg_base,
             None,
         );
-        render_gargantua_mini(chunks[2], frame.buffer_mut(), &app.visualizer, &app.palette);
+        render_pulse_mini(chunks[2], frame.buffer_mut(), &app.visualizer, &app.palette);
         render_mini_telemetry(frame, chunks[3], app);
     } else {
         render_tree_panel(frame, area, app);
@@ -57,18 +60,18 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     lines.push(Line::from(vec![
         Span::styled(
-            format!("OPS // TOOLS ({})", app.tool_calls.len()),
+            format!("Tools ({})", app.tool_calls.len()),
             Style::default()
                 .fg(p.accent_primary)
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  [Tab]", Style::default().fg(p.fg_dim).bg(bg)),
+        Span::styled("  Tab", Style::default().fg(p.fg_dim).bg(bg)),
     ]));
 
     if app.tool_calls.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  standby — no tool calls",
+            "  None yet",
             Style::default().fg(p.fg_dim).bg(bg),
         )));
     } else {
@@ -106,7 +109,7 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     lines.push(Line::default());
     lines.push(Line::from(Span::styled(
-        format!("DIFFS // FILES ({})", app.changed_files.len()),
+        format!("Files ({})", app.changed_files.len()),
         Style::default()
             .fg(p.accent_secondary)
             .bg(bg)
@@ -115,7 +118,7 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
 
     if app.changed_files.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  no file diffs yet",
+            "  No diffs yet",
             Style::default().fg(p.fg_dim).bg(bg),
         )));
     } else {
@@ -150,7 +153,7 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
             ]));
         }
         lines.push(Line::from(Span::styled(
-            "  [Enter/d] inspect diff",
+            "  Enter / d  inspect diff",
             Style::default().fg(p.fg_dim).bg(bg),
         )));
     }
@@ -168,48 +171,24 @@ fn render_mini_telemetry(frame: &mut Frame, area: Rect, app: &AppState) {
         height: area.height,
     };
 
-    let vel_line = Line::from(vec![
-        Span::styled("VEL ", Style::default().fg(p.fg_dim).bg(bg)),
+    let line = Line::from(vec![
         Span::styled(
-            format!("{:>5.1} t/s", app.visualizer.tok_per_sec),
+            format!("{:.1} t/s", app.visualizer.tok_per_sec),
             Style::default()
                 .fg(p.accent_primary)
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" · PEAK {:>4.1} · [v]", app.visualizer.peak_tok_per_sec),
+            format!(
+                "  ·  peak {:.1}  ·  [v] pulse",
+                app.visualizer.peak_tok_per_sec
+            ),
             Style::default().fg(p.fg_dim).bg(bg),
         ),
     ]);
 
-    const SPEC: [&str; 4] = ["THK", "COD", "TOL", "PRO"];
-    const FRAC: [char; 8] = ['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
-    let shares = app.visualizer.spectral_shares();
-    let mut spec_spans = Vec::new();
-    for (i, lbl) in SPEC.iter().enumerate() {
-        let sub = ((shares[i] * 3.0).clamp(0.12, 1.0) * 8.0).round() as usize;
-        let ch = FRAC[sub.clamp(1, 8) - 1];
-        spec_spans.push(Span::styled(
-            format!("{lbl} "),
-            Style::default().fg(p.fg_dim).bg(bg),
-        ));
-        spec_spans.push(Span::styled(
-            format!("{ch}  "),
-            Style::default()
-                .fg(if i == 2 {
-                    p.accent_primary
-                } else {
-                    p.accent_secondary
-                })
-                .bg(bg),
-        ));
-    }
-
-    frame.render_widget(
-        Paragraph::new(vec![vel_line, Line::from(spec_spans)]).style(Style::default().bg(bg)),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), inner);
 }
 
 fn short_label(s: &str, max_c: usize) -> String {
