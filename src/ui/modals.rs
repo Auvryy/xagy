@@ -1502,11 +1502,38 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
     );
 
     let div_y = popup.y + popup.height.saturating_sub(3);
+    let hdr_div_y = popup.y + 2;
     let footer_y = popup.y + popup.height.saturating_sub(2);
     let left_w = 24u16.min(popup.width / 3).max(16);
     let split_x = popup.x + 1 + left_w;
 
-    // Interior dividers creating left box, right box, and footer bar
+    // Vertical split line between Left & Right boxes
+    for y in (popup.y + 1)..div_y {
+        if let Some(c) = buf.cell_mut((split_x, y)) {
+            c.set_char('│')
+                .set_style(Style::default().fg(p.border).bg(scrim));
+        }
+    }
+
+    // Header divider line beneath column titles (`CATEGORIES` / right pane title)
+    if hdr_div_y < div_y {
+        for x in (popup.x + 1)..(popup.x + popup.width.saturating_sub(1)) {
+            if let Some(c) = buf.cell_mut((x, hdr_div_y)) {
+                c.set_char(if x == split_x { '┼' } else { '─' })
+                    .set_style(Style::default().fg(p.border).bg(scrim));
+            }
+        }
+        if let Some(c) = buf.cell_mut((popup.x, hdr_div_y)) {
+            c.set_char('├')
+                .set_style(Style::default().fg(p.border).bg(scrim));
+        }
+        if let Some(c) = buf.cell_mut((popup.x + popup.width.saturating_sub(1), hdr_div_y)) {
+            c.set_char('┤')
+                .set_style(Style::default().fg(p.border).bg(scrim));
+        }
+    }
+
+    // Footer horizontal divider
     for x in (popup.x + 1)..(popup.x + popup.width.saturating_sub(1)) {
         if let Some(c) = buf.cell_mut((x, div_y)) {
             c.set_char(if x == split_x { '┴' } else { '─' })
@@ -1521,18 +1548,12 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
         c.set_char('┤')
             .set_style(Style::default().fg(p.border).bg(scrim));
     }
-    for y in (popup.y + 1)..div_y {
-        if let Some(c) = buf.cell_mut((split_x, y)) {
-            c.set_char('│')
-                .set_style(Style::default().fg(p.border).bg(scrim));
-        }
-    }
 
     let left_focused = app.theme_picker_pane == ThemePickerPane::Left;
     let right_focused = app.theme_picker_pane == ThemePickerPane::Right;
     let header_y = popup.y + 1;
 
-    // Left box: Category / Sync source list
+    // Left box: Grouped & indented category list
     let left_hdr_style = if left_focused {
         Style::default()
             .fg(p.accent_primary)
@@ -1546,27 +1567,26 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
         popup.x + 2,
         header_y,
         if left_focused {
-            "▸ SOURCE"
+            "▸ CATEGORIES"
         } else {
-            "  SOURCE"
+            "  CATEGORIES"
         },
         left_hdr_style,
         left_w.saturating_sub(2),
     );
 
-    let step_y: u16 = if div_y.saturating_sub(popup.y + 3) >= 10 {
-        2
-    } else {
-        1
-    };
-    let left_start_y = popup.y + 3;
     let mut left_rects = Vec::new();
-    for (i, &cat) in ThemeCategory::ALL.iter().enumerate() {
-        let y = left_start_y + (i as u16) * step_y;
+    let content_top = popup.y + 3;
+    let avail_h = div_y.saturating_sub(content_top);
+    let draw_left_cat = |buf: &mut Buffer,
+                         left_rects: &mut Vec<(usize, Rect)>,
+                         idx: usize,
+                         cat: ThemeCategory,
+                         y: u16| {
         if y >= div_y {
-            break;
+            return;
         }
-        let is_sel = i == app.theme_picker_category;
+        let is_sel = idx == app.theme_picker_category;
         let arrow = if is_sel {
             if left_focused { "▸ " } else { "• " }
         } else {
@@ -1583,13 +1603,23 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
         let label_text = format!("{arrow}{}", cat.label());
         put_str(
             buf,
-            popup.x + 2,
+            popup.x + 3,
             y,
             &label_text,
             row_style,
-            left_w.saturating_sub(4),
+            left_w.saturating_sub(5),
         );
-        if let Some(src) = cat.watcher_source() {
+        if cat == ThemeCategory::Builtin {
+            let count_txt = format!("{}", ThemePreset::ALL.len());
+            put_str(
+                buf,
+                split_x.saturating_sub(2),
+                y,
+                &count_txt,
+                Style::default().fg(p.fg_dim).bg(scrim),
+                2,
+            );
+        } else if let Some(src) = cat.watcher_source() {
             let insp = inspect_watcher_source(src, None);
             let (dot, dot_color) = if insp.found {
                 ("●", p.success)
@@ -1605,28 +1635,103 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 1,
             );
         }
-        if step_y == 2 && y + 1 < div_y {
-            let sub_style = Style::default()
-                .fg(if is_sel { p.fg_secondary } else { p.fg_dim })
-                .bg(scrim);
-            put_str(
-                buf,
-                popup.x + 4,
-                y + 1,
-                cat.subtitle(),
-                sub_style,
-                left_w.saturating_sub(4),
-            );
-        }
         left_rects.push((
-            i,
+            idx,
             Rect {
                 x: popup.x + 1,
                 y,
                 width: left_w,
-                height: step_y,
+                height: 1,
             },
         ));
+    };
+
+    if avail_h >= 10 {
+        let group_style = Style::default()
+            .fg(p.fg_dim)
+            .bg(scrim)
+            .add_modifier(Modifier::BOLD);
+        put_str(
+            buf,
+            popup.x + 2,
+            content_top,
+            "PRESETS",
+            group_style,
+            left_w.saturating_sub(2),
+        );
+        draw_left_cat(
+            buf,
+            &mut left_rects,
+            0,
+            ThemeCategory::Builtin,
+            content_top + 1,
+        );
+
+        put_str(
+            buf,
+            popup.x + 2,
+            content_top + 3,
+            "LIVE SYNC",
+            group_style,
+            left_w.saturating_sub(2),
+        );
+        draw_left_cat(
+            buf,
+            &mut left_rects,
+            1,
+            ThemeCategory::Matugen,
+            content_top + 4,
+        );
+        draw_left_cat(
+            buf,
+            &mut left_rects,
+            2,
+            ThemeCategory::Caelestia,
+            content_top + 5,
+        );
+        draw_left_cat(
+            buf,
+            &mut left_rects,
+            3,
+            ThemeCategory::Pywal,
+            content_top + 6,
+        );
+
+        put_str(
+            buf,
+            popup.x + 2,
+            content_top + 8,
+            "TERMINAL",
+            group_style,
+            left_w.saturating_sub(2),
+        );
+        draw_left_cat(
+            buf,
+            &mut left_rects,
+            4,
+            ThemeCategory::Ansi,
+            content_top + 9,
+        );
+
+        if div_y > popup.y + 14 {
+            let nav_hint = if left_focused {
+                "→ / Tab: select"
+            } else {
+                "← / Tab: categories"
+            };
+            put_str(
+                buf,
+                popup.x + 2,
+                div_y.saturating_sub(1),
+                nav_hint,
+                Style::default().fg(p.fg_dim).bg(scrim),
+                left_w.saturating_sub(2),
+            );
+        }
+    } else {
+        for (i, &cat) in ThemeCategory::ALL.iter().enumerate() {
+            draw_left_cat(buf, &mut left_rects, i, cat, content_top + i as u16);
+        }
     }
     app.theme_left_rects = left_rects;
 
@@ -1665,9 +1770,23 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
     );
 
     let mut right_rects = Vec::new();
-    let item_start_y = popup.y + 3;
+    let item_start_y = popup.y + 4;
+    let right_cap_style = Style::default()
+        .fg(p.fg_dim)
+        .bg(scrim)
+        .add_modifier(Modifier::BOLD);
     match active_cat {
         ThemeCategory::Builtin => {
+            if content_top < div_y {
+                put_str(
+                    buf,
+                    rx,
+                    content_top,
+                    "Built-in palettes (default: Ocean Blue)",
+                    Style::default().fg(p.fg_dim).bg(scrim),
+                    right_w,
+                );
+            }
             for (i, &preset) in ThemePreset::ALL.iter().enumerate() {
                 let y = item_start_y + i as u16;
                 if y >= div_y {
@@ -1688,10 +1807,10 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 } else {
                     Style::default().fg(p.fg_primary).bg(scrim)
                 };
-                put_str(buf, rx, y, arrow, name_style, 2);
+                put_str(buf, rx + 2, y, arrow, name_style, 2);
                 put_str(
                     buf,
-                    rx + 2,
+                    rx + 4,
                     y,
                     "██",
                     Style::default().fg(Color::Rgb(c1.0, c1.1, c1.2)).bg(scrim),
@@ -1699,7 +1818,7 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 );
                 put_str(
                     buf,
-                    rx + 5,
+                    rx + 7,
                     y,
                     "██",
                     Style::default().fg(Color::Rgb(c2.0, c2.1, c2.2)).bg(scrim),
@@ -1710,7 +1829,8 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 } else {
                     preset.label().to_string()
                 };
-                put_str(buf, rx + 8, y, &label_part, name_style, 24);
+                let avail_lbl = right_w.saturating_sub(10).min(22);
+                put_str(buf, rx + 10, y, &label_part, name_style, avail_lbl);
                 let tag_x = rx + 32;
                 let avail_tag = (rx + right_w).saturating_sub(tag_x);
                 if avail_tag >= 8 {
@@ -1747,6 +1867,9 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
         }
         ThemeCategory::Matugen | ThemeCategory::Caelestia | ThemeCategory::Pywal => {
             if let Some(src) = active_cat.watcher_source() {
+                if content_top < div_y {
+                    put_str(buf, rx, content_top, "Sync mode:", right_cap_style, right_w);
+                }
                 let opts = ["Auto-Sync Live (Glass)", "Auto-Sync Live (Solid)"];
                 for (i, opt_label) in opts.iter().enumerate() {
                     let y = item_start_y + i as u16;
@@ -1767,7 +1890,14 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     } else {
                         Style::default().fg(p.fg_primary).bg(scrim)
                     };
-                    put_str(buf, rx, y, &format!("{arrow}{opt_label}"), st, right_w);
+                    put_str(
+                        buf,
+                        rx + 2,
+                        y,
+                        &format!("{arrow}{opt_label}"),
+                        st,
+                        right_w.saturating_sub(2),
+                    );
                     right_rects.push((
                         i,
                         Rect {
@@ -1883,6 +2013,16 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
             }
         }
         ThemeCategory::Ansi => {
+            if content_top < div_y {
+                put_str(
+                    buf,
+                    rx,
+                    content_top,
+                    "Palette mode:",
+                    right_cap_style,
+                    right_w,
+                );
+            }
             if item_start_y < div_y {
                 let arrow = if right_focused { "▸ " } else { "• " };
                 let st = Style::default()
@@ -1891,11 +2031,11 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     .add_modifier(Modifier::BOLD);
                 put_str(
                     buf,
-                    rx,
+                    rx + 2,
                     item_start_y,
                     &format!("{arrow}Native Terminal ANSI (16-color)"),
                     st,
-                    right_w,
+                    right_w.saturating_sub(2),
                 );
                 right_rects.push((
                     0,

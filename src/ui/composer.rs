@@ -353,57 +353,74 @@ pub fn render_composer(
     );
 
     // Floating @file or /command autocomplete popup
-    if app.composer.file_popup.active {
-        let matches = fuzzy_filter(&app.composer.file_popup.query, &app.workspace_files, 8);
-        if !matches.is_empty() {
-            let h = (matches.len() as u16 + 2).min(10);
-            let popup_area = Rect {
-                x: input_area.x,
-                y: chunks[0].y.saturating_sub(h),
-                width: input_area.width.min(68),
-                height: h,
-            };
-            render_floating_popup(
-                frame,
-                popup_area,
-                &format!(" @file · {} ", app.composer.file_popup.query),
-                matches
-                    .iter()
-                    .enumerate()
-                    .map(|(i, path)| {
-                        let sel = i == app.composer.file_popup.selected;
-                        (sel, format!(" {path}"))
-                    })
-                    .collect(),
-                &p,
-            );
-        }
-    } else if app.composer.cmd_popup.active {
-        let matches = app.filtered_slash_commands();
-        if !matches.is_empty() {
-            let h = (matches.len() as u16 + 2).min(10);
-            let popup_area = Rect {
-                x: input_area.x,
-                y: chunks[0].y.saturating_sub(h),
-                width: input_area.width.min(72),
-                height: h,
-            };
-            render_floating_popup(
-                frame,
-                popup_area,
-                &format!(" /command · {} ", app.composer.cmd_popup.query),
-                matches
-                    .iter()
-                    .enumerate()
-                    .map(|(i, cmd)| {
-                        let sel = i == app.composer.cmd_popup.selected;
-                        (sel, format!(" /{:<12} {}", cmd.name, cmd.description))
-                    })
-                    .collect(),
-                &p,
-            );
+    if app.modal == ActiveModal::None {
+        if app.composer.file_popup.active {
+            let matches = fuzzy_filter(&app.composer.file_popup.query, &app.workspace_files, 8);
+            if !matches.is_empty() {
+                let h = (matches.len() as u16 + 2).min(10);
+                let popup_area = Rect {
+                    x: input_area.x,
+                    y: chunks[0].y.saturating_sub(h),
+                    width: input_area.width.min(68),
+                    height: h,
+                };
+                app.kitty_placements
+                    .retain(|kp| !rects_intersect(kp.rect, popup_area));
+                render_floating_popup(
+                    frame,
+                    popup_area,
+                    &format!(" @file · {} ", app.composer.file_popup.query),
+                    matches
+                        .iter()
+                        .enumerate()
+                        .map(|(i, path)| {
+                            let sel = i == app.composer.file_popup.selected;
+                            (sel, format!(" {path}"))
+                        })
+                        .collect(),
+                    &p,
+                );
+            }
+        } else if app.composer.cmd_popup.active {
+            let matches = app.filtered_slash_commands();
+            if !matches.is_empty() {
+                let h = (matches.len() as u16 + 2).min(10);
+                let popup_area = Rect {
+                    x: input_area.x,
+                    y: chunks[0].y.saturating_sub(h),
+                    width: input_area.width.min(72),
+                    height: h,
+                };
+                app.kitty_placements
+                    .retain(|kp| !rects_intersect(kp.rect, popup_area));
+                render_floating_popup(
+                    frame,
+                    popup_area,
+                    &format!(" /command · {} ", app.composer.cmd_popup.query),
+                    matches
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cmd)| {
+                            let sel = i == app.composer.cmd_popup.selected;
+                            (sel, format!(" /{:<12} {}", cmd.name, cmd.description))
+                        })
+                        .collect(),
+                    &p,
+                );
+            }
         }
     }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.width > 0
+        && a.height > 0
+        && b.width > 0
+        && b.height > 0
+        && a.x < b.x + b.width
+        && b.x < a.x + a.width
+        && a.y < b.y + b.height
+        && b.y < a.y + a.height
 }
 
 fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
@@ -633,6 +650,7 @@ fn render_floating_popup(
         }
         for (i, ch) in text
             .chars()
+            .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
             .take(area.width.saturating_sub(2) as usize)
             .enumerate()
         {

@@ -1479,6 +1479,10 @@ async fn theme_picker_two_pane_preview_cancel_persist_and_sync() {
     let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let screen = buffer_to_string(&term);
+    assert!(screen.contains("CATEGORIES"));
+    assert!(screen.contains("PRESETS"));
+    assert!(screen.contains("LIVE SYNC"));
+    assert!(screen.contains("TERMINAL"));
     assert!(screen.contains("Themes"));
     assert!(screen.contains("Matugen"));
     assert!(screen.contains("Caelestia"));
@@ -1601,4 +1605,67 @@ async fn theme_picker_two_pane_preview_cancel_persist_and_sync() {
     assert_eq!(saved.theme.mode, ThemeMode::Watcher);
     assert_eq!(saved.theme.watcher_source, WatcherSource::Caelestia);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn floating_command_popup_hides_overlapping_kitty_chat_images() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.kitty_graphics = true;
+    app.composer
+        .images
+        .push(decode_image_attachment(8, sample_png_bytes(), None).unwrap());
+    app.composer.next_image_id = 9;
+    app.composer.insert_str("look at this image");
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(
+        app.kitty_placements.iter().any(|p| p.id == 20_008),
+        "expected chat image placement 20_008 before opening popup"
+    );
+
+    // Attach an extra composer image below the popup and type `/usa` to open command popup
+    app.composer
+        .images
+        .push(decode_image_attachment(9, sample_png_bytes(), None).unwrap());
+    for ch in "/usa".chars() {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        )
+        .await;
+    }
+    assert!(app.composer.cmd_popup.active);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let popup_screen = buffer_to_string(&term);
+    assert!(popup_screen.contains("/usage"));
+    assert!(
+        app.kitty_placements.iter().all(|p| p.id != 20_008),
+        "overlapping chat image 20_008 must be hidden while /command popup is visible"
+    );
+    assert!(
+        app.kitty_placements.iter().any(|p| p.id == 9),
+        "non-overlapping composer thumbnail 9 should remain visible"
+    );
+
+    // Dismiss popup with Esc -> chat image placement 20_008 returns
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )
+    .await;
+    assert!(!app.composer.cmd_popup.active);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(
+        app.kitty_placements.iter().any(|p| p.id == 20_008),
+        "chat image placement 20_008 must return after dismissing popup"
+    );
 }
