@@ -231,17 +231,16 @@ Configured in `~/.config/xagy/config.toml` under `[theme]`:
 
 - **Phase 0 — `agy acp` Protocol Verification** *(Complete)*
   - Verified `initialize`, `session/list`, `session/new`, `session/load`, `session/close`, `session/set_model`, `session/set_mode`, `session/prompt`, `session/update` variants, inline diffs, and `session/request_permission`.
-- **Phase 1 — Foundation, Config, Theme & Decoupled ACP Client**
-  - Initialize Cargo project (`tokio`, `ratatui`, `crossterm`, `serde`, `serde_json`, `toml`, `pulldown-cmark`, `syntect`, `similar`, `nucleo-matcher`, `ignore`, `notify`, `clap`, `anyhow`, `unicode-width`).
-  - Implement `config::Config`, 3-tier `theme` engine with WCAG contrast clamping, `AcpBackend` trait, `StdioAcpBackend`, and `MockAcpBackend` unit tests.
-- **Phase 2 — Core TUI, Markdown/Code Rendering & Composer**
-  - Implement main layout, top HUD, conversation pane with User/Assistant separation, collapsible Thinking blocks, `syntect` code blocks with line numbers + `Ctrl+Y` copy, multi-line composer with Kitty keyboard protocol, `@file` fuzzy picker, `/` command menu, and low-CPU event-driven loop.
-- **Phase 3 — Sidebar, Diff Inspector, Permissions & Session Switcher**
-  - Implement toggleable Right Sidebar (`[Tab]`), unified & side-by-side Diff Inspector (`Enter`/`d`/`s`), `session/request_permission` interactive modal, `Ctrl+P` fuzzy session switcher, and `[` / `]` prompt jumping.
-- **Phase 4 — Gargantua Visualizer & Tier 3 Accent Watcher**
-  - Port and adapt the Gargantua Braille shader from `agy-pulse` into `[v]` (`off` / `mini` / `full`) driven directly by ACP token/tool events, plus live `notify` reload for `caelestia` / `matugen` / `pywal`.
-- **Phase 5 — Testing, Docs & Community Packaging**
-  - Add `ratatui::backend::TestBackend` UI snapshot tests, dual `MIT` / `Apache-2.0` license files, `README.md` with keybindings and config reference, GitHub Actions CI + static release binary workflow, `cargo install` metadata, and Arch Linux `PKGBUILD`.
+- **Phase 1 — Foundation, Config, Theme & Decoupled ACP Client** *(Complete)*
+  - Cargo project, `config::Config`, 3-tier `theme` engine with WCAG contrast clamping, `AcpBackend` trait, `StdioAcpBackend`, and `MockAcpBackend`.
+- **Phase 2 — Core TUI, Markdown/Code Rendering & Composer** *(Complete)*
+  - Main layout, top HUD, conversation pane with User/Assistant separation, collapsible Thinking blocks, `syntect` code blocks with line numbers + `Ctrl+Y` copy, multi-line composer with Kitty keyboard protocol, `@file` fuzzy picker, `/` command menu, and low-CPU event-driven loop.
+- **Phase 3 — Sidebar, Diff Inspector, Permissions & Session Switcher** *(Complete)*
+  - Toggleable Right Sidebar (`[Tab]`), unified & side-by-side Diff Inspector (`Enter`/`d`/`s`), `session/request_permission` interactive modal, `Ctrl+P` fuzzy session switcher, and `[` / `]` prompt jumping.
+- **Phase 4 — Gargantua Visualizer & Tier 3 Accent Watcher** *(Complete)*
+  - Gargantua Braille shader (`[v]` `mini` / `full` / `off`) driven directly by ACP token/tool events, plus live `notify` reload for `caelestia` / `matugen` / `pywal`.
+- **Phase 5 — Testing, Docs & Community Packaging** *(Complete)*
+  - `ratatui::backend::TestBackend` UI tests, dual `MIT` / `Apache-2.0` license files, `README.md`, GitHub Actions CI + release static binaries, `cargo install` metadata, and Arch Linux `PKGBUILD`.
 
 ---
 

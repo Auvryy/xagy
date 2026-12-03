@@ -1,0 +1,1080 @@
+use std::collections::HashMap;
+use std::time::Instant;
+
+use ratatui::text::Line;
+
+use crate::acp::backend::BackendEvent;
+use crate::acp::protocol::{
+    AvailableCommand, ConfigOption, ModeInfo, ModelInfo, PermissionRequest, SessionStateInit,
+    SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
+};
+use crate::app::files::fuzzy_score;
+use crate::config::{Config, DiffStyle, VisualizerMode};
+use crate::diff::DiffDocument;
+use crate::markdown::{CodeBlock, render_markdown};
+use crate::theme::ThemePalette;
+use crate::visualizer::{StreamKind, VisualizerEngine};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Composer,
+    Conversation,
+    Sidebar,
+    DiffInspector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModal {
+    None,
+    SessionSwitcher,
+    PermissionPrompt,
+    ModelPicker,
+    ModePicker,
+    Help,
+    VisualizerFull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCallRecord {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub kind: String,
+    pub status: ToolStatus,
+    pub locations: Vec<String>,
+    pub diffs: Vec<DiffDocument>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChangedFileRecord {
+    pub path: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub latest_diff: DiffDocument,
+    pub tool_call_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Turn {
+    User {
+        prompt_index: usize,
+        text: String,
+    },
+    Assistant {
+        thinking: String,
+        thinking_expanded: bool,
+        thinking_started_at: Option<Instant>,
+        thinking_duration_ms: u64,
+        text: String,
+        tool_call_ids: Vec<String>,
+        streaming: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PopupState {
+    pub active: bool,
+    pub trigger_row: usize,
+    pub trigger_col: usize,
+    pub query: String,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ComposerState {
+    pub lines: Vec<String>,
+    pub row: usize,
+    pub col: usize,
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub file_popup: PopupState,
+    pub cmd_popup: PopupState,
+}
+
+impl Default for ComposerState {
+    fn default() -> Self {
+        Self {
+            lines: vec![String::new()],
+            row: 0,
+            col: 0,
+            history: Vec::new(),
+            history_idx: None,
+            file_popup: PopupState::default(),
+            cmd_popup: PopupState::default(),
+        }
+    }
+}
+
+impl ComposerState {
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.len() == 1 && self.lines[0].is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.lines = vec![String::new()];
+        self.row = 0;
+        self.col = 0;
+        self.history_idx = None;
+        self.file_popup.active = false;
+        self.cmd_popup.active = false;
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        let line = &mut self.lines[self.row];
+        let byte_idx = char_to_byte_idx(line, self.col);
+        line.insert(byte_idx, ch);
+        self.col += 1;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            if ch == '\n' {
+                self.insert_newline();
+            } else if ch != '\r' {
+                self.insert_char(ch);
+            }
+        }
+    }
+
+    pub fn insert_newline(&mut self) {
+        let line = &mut self.lines[self.row];
+        let byte_idx = char_to_byte_idx(line, self.col);
+        let tail = line.split_off(byte_idx);
+        self.row += 1;
+        self.lines.insert(self.row, tail);
+        self.col = 0;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.col > 0 {
+            let line = &mut self.lines[self.row];
+            let start = char_to_byte_idx(line, self.col - 1);
+            let end = char_to_byte_idx(line, self.col);
+            line.replace_range(start..end, "");
+            self.col -= 1;
+        } else if self.row > 0 {
+            let tail = self.lines.remove(self.row);
+            self.row -= 1;
+            let prev_chars = self.lines[self.row].chars().count();
+            self.lines[self.row].push_str(&tail);
+            self.col = prev_chars;
+        }
+    }
+
+    pub fn delete(&mut self) {
+        let len = self.lines[self.row].chars().count();
+        if self.col < len {
+            let line = &mut self.lines[self.row];
+            let start = char_to_byte_idx(line, self.col);
+            let end = char_to_byte_idx(line, self.col + 1);
+            line.replace_range(start..end, "");
+        } else if self.row + 1 < self.lines.len() {
+            let next = self.lines.remove(self.row + 1);
+            self.lines[self.row].push_str(&next);
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        if self.col > 0 {
+            self.col -= 1;
+        } else if self.row > 0 {
+            self.row -= 1;
+            self.col = self.lines[self.row].chars().count();
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let len = self.lines[self.row].chars().count();
+        if self.col < len {
+            self.col += 1;
+        } else if self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.col = 0;
+        }
+    }
+
+    pub fn move_up(&mut self) -> bool {
+        if self.row > 0 {
+            self.row -= 1;
+            self.col = self.col.min(self.lines[self.row].chars().count());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_down(&mut self) -> bool {
+        if self.row + 1 < self.lines.len() {
+            self.row += 1;
+            self.col = self.col.min(self.lines[self.row].chars().count());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn current_word_after_trigger(
+        &self,
+        trigger_row: usize,
+        trigger_col: usize,
+    ) -> Option<String> {
+        if self.row != trigger_row || self.col <= trigger_col {
+            return None;
+        }
+        let chars: Vec<char> = self.lines[self.row].chars().collect();
+        chars.get(trigger_col)?;
+        let slice: String = chars[trigger_col + 1..self.col.min(chars.len())]
+            .iter()
+            .collect();
+        if slice.contains(char::is_whitespace) {
+            None
+        } else {
+            Some(slice)
+        }
+    }
+
+    pub fn replace_trigger_span(
+        &mut self,
+        trigger_row: usize,
+        trigger_col: usize,
+        replacement: &str,
+    ) {
+        if trigger_row >= self.lines.len() {
+            return;
+        }
+        let line = &mut self.lines[trigger_row];
+        let start_b = char_to_byte_idx(line, trigger_col);
+        let end_b = char_to_byte_idx(line, self.col.min(line.chars().count()));
+        line.replace_range(start_b..end_b, replacement);
+        self.row = trigger_row;
+        self.col = trigger_col + replacement.chars().count();
+    }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(idx, _)| idx)
+}
+
+#[derive(Debug, Clone)]
+pub struct SlashCommandItem {
+    pub name: String,
+    pub description: String,
+    pub is_local: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub message: String,
+    pub expires_at: Instant,
+}
+
+pub struct AppState {
+    pub config: Config,
+    pub palette: ThemePalette,
+    pub cwd: String,
+    pub should_quit: bool,
+
+    // Session metadata
+    pub agent_name: String,
+    pub session_id: Option<String>,
+    pub session_title: String,
+    pub models: Vec<ModelInfo>,
+    pub current_model_id: Option<String>,
+    pub modes: Vec<ModeInfo>,
+    pub current_mode_id: Option<String>,
+    pub config_options: Vec<ConfigOption>,
+    pub available_commands: Vec<AvailableCommand>,
+
+    // Token / context / velocity telemetry
+    pub context_used: u64,
+    pub context_size: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+
+    // Conversation & tools
+    pub turns: Vec<Turn>,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub tool_index: HashMap<String, usize>,
+    pub changed_files: Vec<ChangedFileRecord>,
+    pub prompt_count: usize,
+
+    // Rendered cache
+    pub rendered_lines: Vec<Line<'static>>,
+    pub prompt_line_offsets: Vec<usize>,
+    pub code_blocks: Vec<CodeBlock>,
+    pub last_render_width: usize,
+    pub render_dirty: bool,
+
+    // Navigation & layout
+    pub focus: Focus,
+    pub sidebar_open: bool,
+    pub visualizer_mode: VisualizerMode,
+    pub conv_scroll: usize,
+    pub conv_follow_tail: bool,
+    pub sidebar_selected: usize,
+    pub diff_inspector_open: bool,
+    pub diff_selected_file: usize,
+    pub diff_scroll: usize,
+    pub diff_style: DiffStyle,
+
+    // Composer & modals
+    pub composer: ComposerState,
+    pub modal: ActiveModal,
+    pub session_list: Vec<SessionSummary>,
+    pub session_query: String,
+    pub session_selected: usize,
+    pub picker_selected: usize,
+    pub pending_permission: Option<PermissionRequest>,
+    pub workspace_files: Vec<String>,
+    pub streaming: bool,
+    pub last_error: Option<String>,
+    pub toast: Option<Toast>,
+    pub spinner_tick: usize,
+
+    // Visualizer
+    pub visualizer: VisualizerEngine,
+}
+
+impl AppState {
+    pub fn new(config: Config, cwd: String) -> Self {
+        let palette = ThemePalette::from_config(&config.theme);
+        let sidebar_open = config.ui.sidebar_open;
+        let visualizer_mode = config.ui.visualizer;
+        let diff_style = config.ui.diff_style;
+
+        Self {
+            config,
+            palette,
+            cwd,
+            should_quit: false,
+            agent_name: "agy".to_string(),
+            session_id: None,
+            session_title: "New Session".to_string(),
+            models: Vec::new(),
+            current_model_id: None,
+            modes: Vec::new(),
+            current_mode_id: None,
+            config_options: Vec::new(),
+            available_commands: Vec::new(),
+            context_used: 0,
+            context_size: 1_048_576,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            turns: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_index: HashMap::new(),
+            changed_files: Vec::new(),
+            prompt_count: 0,
+            rendered_lines: Vec::new(),
+            prompt_line_offsets: Vec::new(),
+            code_blocks: Vec::new(),
+            last_render_width: 0,
+            render_dirty: true,
+            focus: Focus::Composer,
+            sidebar_open,
+            visualizer_mode,
+            conv_scroll: 0,
+            conv_follow_tail: true,
+            sidebar_selected: 0,
+            diff_inspector_open: false,
+            diff_selected_file: 0,
+            diff_scroll: 0,
+            diff_style,
+            composer: ComposerState::default(),
+            modal: ActiveModal::None,
+            session_list: Vec::new(),
+            session_query: String::new(),
+            session_selected: 0,
+            picker_selected: 0,
+            pending_permission: None,
+            workspace_files: Vec::new(),
+            streaming: false,
+            last_error: None,
+            toast: None,
+            spinner_tick: 0,
+            visualizer: VisualizerEngine::new(),
+        }
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast {
+            message: msg.into(),
+            expires_at: Instant::now() + std::time::Duration::from_secs(3),
+        });
+    }
+
+    pub fn reload_theme(&mut self) {
+        self.palette = ThemePalette::from_config(&self.config.theme);
+        self.render_dirty = true;
+    }
+
+    pub fn cycle_theme_mode(&mut self) {
+        self.config.theme.mode = self.config.theme.mode.next();
+        self.reload_theme();
+        self.set_toast(format!("Theme: {}", self.config.theme.mode.label()));
+    }
+
+    pub fn apply_session_init(&mut self, init: SessionStateInit, clear_turns: bool) {
+        self.session_id = Some(init.session_id);
+        if clear_turns {
+            self.turns.clear();
+            self.tool_calls.clear();
+            self.tool_index.clear();
+            self.changed_files.clear();
+            self.prompt_count = 0;
+            self.conv_scroll = 0;
+            self.conv_follow_tail = true;
+            self.diff_inspector_open = false;
+            self.diff_selected_file = 0;
+            self.visualizer.reset();
+        }
+        if let Some(m) = init.models {
+            self.current_model_id = m.current_model_id;
+            self.models = m.available_models;
+        }
+        if let Some(modes) = init.modes {
+            self.current_mode_id = modes.current_mode_id;
+            self.modes = modes.available_modes;
+        }
+        if !init.config_options.is_empty() {
+            self.config_options = init.config_options;
+        }
+        self.render_dirty = true;
+    }
+
+    pub fn current_model_label(&self) -> String {
+        if let Some(id) = &self.current_model_id {
+            if let Some(found) = self.models.iter().find(|m| &m.model_id == id) {
+                return found.name.clone();
+            }
+            return id.clone();
+        }
+        "default".to_string()
+    }
+
+    pub fn current_mode_label(&self) -> String {
+        if let Some(id) = &self.current_mode_id {
+            if let Some(found) = self.modes.iter().find(|m| &m.id == id) {
+                return found.name.clone();
+            }
+            return id.clone();
+        }
+        "Default".to_string()
+    }
+
+    pub fn is_animating(&self) -> bool {
+        let has_running_tool = self
+            .tool_calls
+            .iter()
+            .any(|t| matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress));
+        let has_toast = self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.expires_at > Instant::now());
+        self.streaming
+            || has_running_tool
+            || has_toast
+            || self.modal == ActiveModal::VisualizerFull
+            || (self.visualizer_mode == VisualizerMode::Mini && self.visualizer.needs_animation())
+    }
+
+    pub fn push_user_turn(&mut self, text: String) {
+        self.prompt_count += 1;
+        self.turns.push(Turn::User {
+            prompt_index: self.prompt_count,
+            text,
+        });
+        self.conv_follow_tail = true;
+        self.render_dirty = true;
+    }
+
+    fn ensure_assistant_turn(&mut self) -> usize {
+        if let Some(idx) = self.turns.len().checked_sub(1)
+            && matches!(self.turns[idx], Turn::Assistant { .. })
+        {
+            return idx;
+        }
+        let expand = self.config.ui.expand_thinking_by_default;
+        self.turns.push(Turn::Assistant {
+            thinking: String::new(),
+            thinking_expanded: expand,
+            thinking_started_at: None,
+            thinking_duration_ms: 0,
+            text: String::new(),
+            tool_call_ids: Vec::new(),
+            streaming: true,
+        });
+        self.turns.len() - 1
+    }
+
+    pub fn handle_backend_event(&mut self, ev: BackendEvent) {
+        match ev {
+            BackendEvent::SessionUpdate { update, .. } => self.apply_session_update(update),
+            BackendEvent::PermissionRequested(req) => {
+                self.pending_permission = Some(req);
+                self.modal = ActiveModal::PermissionPrompt;
+                self.picker_selected = 0;
+            }
+            BackendEvent::PromptFinished { result, .. } => {
+                self.streaming = false;
+                if let Some(Turn::Assistant {
+                    streaming,
+                    thinking_started_at,
+                    thinking_duration_ms,
+                    ..
+                }) = self.turns.last_mut()
+                {
+                    *streaming = false;
+                    if let Some(started) = thinking_started_at.take() {
+                        *thinking_duration_ms = started.elapsed().as_millis() as u64;
+                    }
+                }
+                match result {
+                    Ok(res) => {
+                        if let Some(u) = res.usage {
+                            self.total_input_tokens = self.total_input_tokens.max(u.input_tokens);
+                            self.total_output_tokens += u.output_tokens;
+                        }
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e.clone());
+                        self.set_toast(format!("Error: {e}"));
+                    }
+                }
+                self.render_dirty = true;
+            }
+            BackendEvent::StderrLine(line) => {
+                if line.to_lowercase().contains("error") {
+                    self.last_error = Some(line);
+                }
+            }
+            BackendEvent::Disconnected(msg) => {
+                self.streaming = false;
+                self.set_toast(msg);
+            }
+        }
+    }
+
+    fn apply_session_update(&mut self, update: SessionUpdate) {
+        match update {
+            SessionUpdate::UserMessageChunk { content } => {
+                if let Some(Turn::User { text, .. }) = self.turns.last_mut() {
+                    text.push_str(&content.text);
+                } else {
+                    self.push_user_turn(content.text);
+                }
+                self.render_dirty = true;
+            }
+            SessionUpdate::AgentThoughtChunk { content } => {
+                self.visualizer
+                    .push_chunk(&content.text, StreamKind::Thinking);
+                let idx = self.ensure_assistant_turn();
+                if let Turn::Assistant {
+                    thinking,
+                    thinking_started_at,
+                    thinking_duration_ms,
+                    ..
+                } = &mut self.turns[idx]
+                {
+                    if thinking_started_at.is_none() {
+                        *thinking_started_at = Some(Instant::now());
+                    }
+                    if let Some(st) = thinking_started_at {
+                        *thinking_duration_ms = st.elapsed().as_millis() as u64;
+                    }
+                    thinking.push_str(&content.text);
+                }
+                self.render_dirty = true;
+            }
+            SessionUpdate::AgentMessageChunk { content } => {
+                let kind = if content.text.contains("```") || content.text.contains("fn ") {
+                    StreamKind::Code
+                } else {
+                    StreamKind::Prose
+                };
+                self.visualizer.push_chunk(&content.text, kind);
+                let idx = self.ensure_assistant_turn();
+                if let Turn::Assistant {
+                    text,
+                    thinking_started_at,
+                    thinking_duration_ms,
+                    ..
+                } = &mut self.turns[idx]
+                {
+                    if let Some(st) = thinking_started_at.take() {
+                        *thinking_duration_ms = st.elapsed().as_millis() as u64;
+                    }
+                    text.push_str(&content.text);
+                }
+                self.render_dirty = true;
+            }
+            SessionUpdate::ToolCall(tc) | SessionUpdate::ToolCallUpdate(tc) => {
+                self.upsert_tool_call(tc);
+            }
+            SessionUpdate::AvailableCommandsUpdate { available_commands } => {
+                self.available_commands = available_commands;
+            }
+            SessionUpdate::ConfigOptionUpdate { config_options } => {
+                for opt in &config_options {
+                    if opt.id == "model"
+                        && let Some(val) = &opt.current_value
+                    {
+                        self.current_model_id = Some(val.clone());
+                    } else if opt.id == "mode"
+                        && let Some(val) = &opt.current_value
+                    {
+                        self.current_mode_id = Some(val.clone());
+                    }
+                }
+                self.config_options = config_options;
+            }
+            SessionUpdate::SessionInfoUpdate { title } => {
+                if let Some(t) = title
+                    && !t.trim().is_empty()
+                {
+                    self.session_title = t;
+                }
+            }
+            SessionUpdate::UsageUpdate { used, size } => {
+                self.context_used = used;
+                if size > 0 {
+                    self.context_size = size;
+                }
+            }
+            SessionUpdate::CurrentModeUpdate { current_mode_id } => {
+                if current_mode_id.is_some() {
+                    self.current_mode_id = current_mode_id;
+                }
+            }
+            SessionUpdate::Unknown => {}
+        }
+    }
+
+    fn upsert_tool_call(&mut self, tc: ToolCallData) {
+        let status = match tc.status.as_deref() {
+            Some("completed") => ToolStatus::Completed,
+            Some("failed") | Some("error") => ToolStatus::Failed,
+            Some("pending") => ToolStatus::Pending,
+            _ => ToolStatus::InProgress,
+        };
+        let is_err = status == ToolStatus::Failed;
+
+        let mut diffs = Vec::new();
+        for block in &tc.content {
+            if let ToolContentBlock::Diff {
+                path,
+                old_text,
+                new_text,
+            } = block
+            {
+                let doc = DiffDocument::from_texts(
+                    path.clone(),
+                    old_text.as_deref().unwrap_or(""),
+                    new_text,
+                );
+                self.upsert_changed_file(doc.clone(), &tc.tool_call_id);
+                diffs.push(doc);
+            }
+        }
+
+        let locations: Vec<String> = tc.locations.iter().map(|l| l.path.clone()).collect();
+        let target_hint = locations
+            .first()
+            .cloned()
+            .or_else(|| tc.title.clone())
+            .or_else(|| tc.name.clone());
+        self.visualizer
+            .push_tool_event(target_hint.as_deref(), is_err);
+
+        if let Some(&idx) = self.tool_index.get(&tc.tool_call_id) {
+            let rec = &mut self.tool_calls[idx];
+            if let Some(name) = tc.name {
+                rec.name = name;
+            }
+            if let Some(title) = tc.title {
+                rec.title = title;
+            }
+            if let Some(kind) = tc.kind {
+                rec.kind = kind;
+            }
+            rec.status = status;
+            if !locations.is_empty() {
+                rec.locations = locations;
+            }
+            if !diffs.is_empty() {
+                rec.diffs = diffs;
+            }
+        } else {
+            let id = tc.tool_call_id.clone();
+            let name = tc.name.unwrap_or_else(|| "tool".to_string());
+            let title = tc.title.unwrap_or_else(|| name.clone());
+            let kind = tc.kind.unwrap_or_else(|| "other".to_string());
+            let rec_idx = self.tool_calls.len();
+            self.tool_calls.push(ToolCallRecord {
+                id: id.clone(),
+                name,
+                title,
+                kind,
+                status,
+                locations,
+                diffs,
+            });
+            self.tool_index.insert(id.clone(), rec_idx);
+
+            let turn_idx = self.ensure_assistant_turn();
+            if let Turn::Assistant { tool_call_ids, .. } = &mut self.turns[turn_idx] {
+                tool_call_ids.push(id);
+            }
+        }
+        self.render_dirty = true;
+    }
+
+    fn upsert_changed_file(&mut self, doc: DiffDocument, tool_call_id: &str) {
+        if let Some(existing) = self.changed_files.iter_mut().find(|f| f.path == doc.path) {
+            existing.additions = doc.additions;
+            existing.deletions = doc.deletions;
+            existing.latest_diff = doc;
+            existing.tool_call_id = tool_call_id.to_string();
+        } else {
+            self.changed_files.push(ChangedFileRecord {
+                path: doc.path.clone(),
+                additions: doc.additions,
+                deletions: doc.deletions,
+                latest_diff: doc,
+                tool_call_id: tool_call_id.to_string(),
+            });
+        }
+    }
+
+    pub fn all_slash_commands(&self) -> Vec<SlashCommandItem> {
+        let mut items = vec![
+            SlashCommandItem {
+                name: "model".to_string(),
+                description: "Switch active AI model".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "mode".to_string(),
+                description: "Switch permission/agent mode".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "theme".to_string(),
+                description: "Cycle theme tier (dark / ansi / watcher)".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "new".to_string(),
+                description: "Start a fresh ACP session".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "sessions".to_string(),
+                description: "Open fuzzy session switcher (Ctrl+P)".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "help".to_string(),
+                description: "Show keybindings & shortcuts".to_string(),
+                is_local: true,
+            },
+        ];
+        for cmd in &self.available_commands {
+            if !items.iter().any(|i| i.name == cmd.name) {
+                items.push(SlashCommandItem {
+                    name: cmd.name.clone(),
+                    description: cmd.description.clone(),
+                    is_local: false,
+                });
+            }
+        }
+        items
+    }
+
+    pub fn filtered_slash_commands(&self) -> Vec<SlashCommandItem> {
+        let q = self.composer.cmd_popup.query.as_str();
+        let all = self.all_slash_commands();
+        let mut scored: Vec<(i32, SlashCommandItem)> = all
+            .into_iter()
+            .filter_map(|item| fuzzy_score(q, &item.name).map(|sc| (sc, item)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        scored.into_iter().take(10).map(|(_, item)| item).collect()
+    }
+
+    pub fn filtered_sessions(&self) -> Vec<&SessionSummary> {
+        let q = self.session_query.as_str();
+        let mut scored: Vec<(i32, &SessionSummary)> = self
+            .session_list
+            .iter()
+            .filter_map(|s| {
+                let title = s.title.as_deref().unwrap_or(&s.session_id);
+                fuzzy_score(q, title).map(|sc| (sc, s))
+            })
+            .collect();
+        if q.is_empty() {
+            return self.session_list.iter().collect();
+        }
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        scored.into_iter().map(|(_, s)| s).collect()
+    }
+
+    pub fn toggle_latest_thinking(&mut self) {
+        for turn in self.turns.iter_mut().rev() {
+            if let Turn::Assistant {
+                thinking,
+                thinking_expanded,
+                ..
+            } = turn
+                && !thinking.trim().is_empty()
+            {
+                *thinking_expanded = !*thinking_expanded;
+                self.render_dirty = true;
+                return;
+            }
+        }
+    }
+
+    pub fn rebuild_conversation_cache(&mut self, width: usize) {
+        if !self.render_dirty && self.last_render_width == width {
+            return;
+        }
+        self.last_render_width = width;
+        self.render_dirty = false;
+        self.rendered_lines.clear();
+        self.prompt_line_offsets.clear();
+        self.code_blocks.clear();
+
+        if self.turns.is_empty() {
+            use ratatui::style::{Modifier, Style};
+            use ratatui::text::Span;
+            self.rendered_lines.push(Line::default());
+            self.rendered_lines.push(Line::from(vec![
+                Span::styled(
+                    "  ◆ xagy ",
+                    Style::default()
+                        .fg(self.palette.accent_primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("connected to {}", self.agent_name),
+                    Style::default().fg(self.palette.fg_secondary),
+                ),
+            ]));
+            self.rendered_lines.push(Line::from(Span::styled(
+                "  Type a prompt below, use @file to attach context, / for commands, or Ctrl+P to resume a session.",
+                Style::default().fg(self.palette.fg_muted),
+            )));
+            return;
+        }
+
+        use ratatui::style::{Modifier, Style};
+        use ratatui::text::Span;
+
+        let inner_w = width.saturating_sub(4).max(24);
+        let mut next_code_idx = 1usize;
+
+        for turn in &self.turns {
+            match turn {
+                Turn::User { prompt_index, text } => {
+                    self.prompt_line_offsets.push(self.rendered_lines.len());
+                    self.rendered_lines.push(Line::from(vec![
+                        Span::styled(
+                            "▎ ".to_string(),
+                            Style::default()
+                                .fg(self.palette.accent_primary)
+                                .bg(self.palette.bg_user_card),
+                        ),
+                        Span::styled(
+                            format!("YOU #{prompt_index} "),
+                            Style::default()
+                                .fg(self.palette.accent_primary)
+                                .bg(self.palette.bg_user_card)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    for raw_line in text.lines() {
+                        for chunk in wrap_plain(raw_line, inner_w.saturating_sub(2)) {
+                            self.rendered_lines.push(Line::from(vec![
+                                Span::styled(
+                                    "▎ ".to_string(),
+                                    Style::default()
+                                        .fg(self.palette.accent_primary)
+                                        .bg(self.palette.bg_user_card),
+                                ),
+                                Span::styled(
+                                    chunk,
+                                    Style::default()
+                                        .fg(self.palette.fg_primary)
+                                        .bg(self.palette.bg_user_card),
+                                ),
+                            ]));
+                        }
+                    }
+                    self.rendered_lines.push(Line::default());
+                }
+                Turn::Assistant {
+                    thinking,
+                    thinking_expanded,
+                    thinking_duration_ms,
+                    text,
+                    tool_call_ids,
+                    streaming,
+                    ..
+                } => {
+                    if !thinking.trim().is_empty() {
+                        let secs = *thinking_duration_ms as f32 / 1000.0;
+                        let preview: String = thinking
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(inner_w.saturating_sub(32))
+                            .collect();
+                        let toggle_hint = if *thinking_expanded {
+                            "[t] collapse"
+                        } else {
+                            "[t] expand"
+                        };
+                        self.rendered_lines.push(Line::from(vec![
+                            Span::styled(
+                                "◈ Thinking ".to_string(),
+                                Style::default()
+                                    .fg(self.palette.accent_secondary)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("({secs:.1}s) "),
+                                Style::default().fg(self.palette.fg_muted),
+                            ),
+                            Span::styled(
+                                format!("{preview} "),
+                                Style::default().fg(self.palette.thinking_fg),
+                            ),
+                            Span::styled(
+                                toggle_hint.to_string(),
+                                Style::default().fg(self.palette.fg_dim),
+                            ),
+                        ]));
+                        if *thinking_expanded {
+                            for tline in thinking.lines() {
+                                for chunk in wrap_plain(tline, inner_w.saturating_sub(4)) {
+                                    self.rendered_lines.push(Line::from(vec![
+                                        Span::styled(
+                                            "  ┊ ".to_string(),
+                                            Style::default().fg(self.palette.thinking_border),
+                                        ),
+                                        Span::styled(
+                                            chunk,
+                                            Style::default().fg(self.palette.thinking_fg),
+                                        ),
+                                    ]));
+                                }
+                            }
+                        }
+                        self.rendered_lines.push(Line::default());
+                    }
+
+                    if !tool_call_ids.is_empty() {
+                        for id in tool_call_ids {
+                            if let Some(&idx) = self.tool_index.get(id) {
+                                let tc = &self.tool_calls[idx];
+                                let (sym, col) = match tc.status {
+                                    ToolStatus::Completed => ("✓", self.palette.success),
+                                    ToolStatus::Failed => ("✗", self.palette.error),
+                                    ToolStatus::InProgress | ToolStatus::Pending => {
+                                        ("⋯", self.palette.warning)
+                                    }
+                                };
+                                self.rendered_lines.push(Line::from(vec![
+                                    Span::styled(
+                                        format!("  {sym} "),
+                                        Style::default().fg(col).add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::styled(
+                                        format!("{} ", tc.name),
+                                        Style::default()
+                                            .fg(self.palette.accent_secondary)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::styled(
+                                        tc.title.clone(),
+                                        Style::default().fg(self.palette.fg_muted),
+                                    ),
+                                ]));
+                            }
+                        }
+                        self.rendered_lines.push(Line::default());
+                    }
+
+                    if !text.trim().is_empty() || *streaming {
+                        let role_badge = if *streaming {
+                            "◆ AGY · streaming…"
+                        } else {
+                            "◆ AGY"
+                        };
+                        self.rendered_lines.push(Line::from(Span::styled(
+                            role_badge.to_string(),
+                            Style::default()
+                                .fg(self.palette.accent_secondary)
+                                .add_modifier(Modifier::BOLD),
+                        )));
+                        let md = render_markdown(
+                            text,
+                            inner_w,
+                            &self.palette,
+                            self.config.ui.show_line_numbers,
+                            &self.config.ui.syntax_theme,
+                            next_code_idx,
+                        );
+                        let base_offset = self.rendered_lines.len();
+                        for mut cb in md.code_blocks {
+                            cb.line_offset += base_offset;
+                            next_code_idx = cb.index + 1;
+                            self.code_blocks.push(cb);
+                        }
+                        self.rendered_lines.extend(md.lines);
+                        self.rendered_lines.push(Line::default());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn wrap_plain(s: &str, max_w: usize) -> Vec<String> {
+    if s.is_empty() {
+        return vec![String::new()];
+    }
+    let w = max_w.max(12);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    for word in s.split_inclusive(char::is_whitespace) {
+        let wl = unicode_width::UnicodeWidthStr::width(word);
+        if cur_len > 0 && cur_len + wl > w {
+            out.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+        cur.push_str(word);
+        cur_len += wl;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}

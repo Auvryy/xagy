@@ -1,0 +1,129 @@
+# `xagy`
+
+[![CI](https://github.com/Auvryy/xagy/actions/workflows/ci.yml/badge.svg)](https://github.com/Auvryy/xagy/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
+A crisp, structured, ultra-readable Terminal TUI client in Rust (`ratatui` + `crossterm`) for **Google Antigravity CLI (`agy`)** over the **Agent Client Protocol (`agy acp`)** — designed for Kitty and modern terminals to eliminate the "wall-of-text" problem.
+
+---
+
+## Features
+
+- **Native `agy acp` Backend:** Spawns `agy acp` over stdio JSON-RPC 2.0 so you keep your existing `agy` authentication, models, MCP servers, skills, rules, and conversation history. Decoupled behind an `AcpBackend` trait so other ACP-compatible agents work too.
+- **Structured, Ultra-Readable Conversation Pane:**
+  - Clear visual separation between User Prompts (`YOU #N` cards) and Assistant Responses.
+  - Collapsible **Thinking** blocks (1-line live summary by default, `[t]` / `Ctrl+T` to expand/collapse).
+  - Syntax-highlighted code blocks (`syntect`) with language header, line numbers, and one-key copy (`Ctrl+Y` via OSC 52 + `wl-copy`/`xclip`/`xsel`).
+  - Jump between prompts with `[` / `]` (or `Alt+[` / `Alt+]`).
+- **Toggleable Right Sidebar (`[Tab]`):**
+  - Open by default on wide terminals (`>= 96` columns), showing a live **Tool Calls** (`✓`, `✗`, spinner) and **Changed Files** (`+N -M`) tree.
+  - Press `Enter` or `d` to open the inline **Diff Inspector** (`s` toggles Unified vs. Side-by-Side; `n`/`p` cycles files).
+  - Includes a compact **Gargantua** Braille visualizer slot (`[v]` cycles `mini` → `full` → `off`).
+- **Multi-line Composer:**
+  - Kitty keyboard protocol support (`Shift+Enter` newline, `Enter` send; `Alt+Enter` / `Ctrl+J` fallback).
+  - `.gitignore`-aware `@file` fuzzy picker and `/` slash-command menu (live from `agy` + local `/model`, `/mode`, `/theme`, `/new`, `/sessions`, `/help`).
+- **Power & Performance:**
+  - Fuzzy session switcher (`Ctrl+P`), interactive tool permission approval modal, and low-CPU event-driven idle loop.
+- **3-Tier Readability-First Theming:**
+  1. **Tier 1 (`dark`, default):** Built-in high-contrast dark theme with optional `scrim = true` for transparent terminals.
+  2. **Tier 2 (`ansi`):** Terminal-native ANSI 0–15 + `Color::Reset` so Kitty themes (`catppuccin`, `tokyo-night`, etc.) match automatically.
+  3. **Tier 3 (`watcher`):** Opt-in live watcher for `caelestia` (`~/.local/state/caelestia/scheme.json`), `matugen`, or `pywal` (`~/.cache/wal/colors.json`) that pulls only 1–2 WCAG contrast-clamped accent colors while keeping body text, code, and diffs strictly legible.
+
+---
+
+## Installation
+
+### From Source (`cargo install`)
+```bash
+cargo install --git https://github.com/Auvryy/xagy
+```
+
+### Pre-built Binaries (GitHub Releases)
+Download the latest static archive from [Releases](https://github.com/Auvryy/xagy/releases) and place `xagy` in your `$PATH`.
+
+### Arch Linux (`PKGBUILD`)
+```bash
+cd packaging/arch
+makepkg -si
+```
+
+---
+
+## Quick Start
+
+```bash
+# Launch connected to your local `agy acp`
+xagy
+
+# Try the offline scripted demo (no `agy` subprocess required)
+xagy --demo
+
+# Write default config to ~/.config/xagy/config.toml
+xagy --init-config
+
+# Use terminal-native ANSI colors (inherits your Kitty theme)
+xagy --theme ansi
+
+# Verify live `agy acp` handshake
+xagy --smoke-test
+```
+
+---
+
+## Configuration (`~/.config/xagy/config.toml`)
+
+```toml
+[backend]
+command = "agy"
+args = ["acp", "--disable-telemetry"]
+dangerously_skip_permissions = false
+sandbox = false
+
+[theme]
+mode = "dark"             # "dark" | "ansi" | "watcher"
+scrim = true              # false = transparent background in dark/watcher modes
+watcher_source = "caelestia" # "caelestia" | "matugen" | "pywal"
+# watcher_path = "/path/to/colors.json"
+
+[ui]
+sidebar_open = true
+sidebar_width_percent = 32
+visualizer = "mini"       # "mini" | "full" | "off"
+expand_thinking_by_default = false
+diff_style = "unified"    # "unified" | "split"
+show_line_numbers = true
+syntax_theme = "base16-ocean.dark"
+```
+
+---
+
+## Keybindings
+
+| Key | Action |
+| :--- | :--- |
+| `Enter` / `Shift+Enter` | Send prompt / insert newline (Kitty) |
+| `@` / `/` | Trigger `@file` fuzzy picker / `/` command menu |
+| `Tab` | Toggle Right Sidebar |
+| `Enter` / `d` | Open inline Diff Inspector (`s` = unified/split, `n`/`p` = next/prev file) |
+| `t` / `Ctrl+T` | Expand or collapse Thinking block |
+| `Ctrl+Y` | Copy latest code block (OSC 52 + clipboard) |
+| `[` / `]` or `Alt+[` / `Alt+]` | Jump to previous / next User Prompt |
+| `Ctrl+P` | Fuzzy Session Switcher |
+| `v` / `Ctrl+V` | Cycle Gargantua visualizer (`mini` / `full` / `off`) |
+| `Esc` / `i` | Switch focus between Composer and Conversation |
+| `Ctrl+C` | Cancel active generation (or quit when idle) |
+| `?` | Show keybindings help modal |
+
+---
+
+## Development & Testing
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
