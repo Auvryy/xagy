@@ -75,6 +75,8 @@ pub fn render_markdown(
     let mut code_lang = String::new();
     let mut code_buf = String::new();
     let mut list_stack: Vec<Option<u64>> = Vec::new();
+    let mut item_style_pushed: Vec<bool> = Vec::new();
+    let mut list_style_pushed: Vec<bool> = Vec::new();
     let mut in_blockquote = false;
     let mut heading_level: Option<HeadingLevel> = None;
     let mut next_code_idx = code_block_start_idx;
@@ -131,24 +133,48 @@ pub fn render_markdown(
                 }
                 Tag::List(start) => {
                     flush_wrapped(&mut current_spans, &mut out.lines, "", Style::default());
+                    if start.is_none() {
+                        style_stack.push(Style::default().fg(palette.fg_primary));
+                        list_style_pushed.push(true);
+                    } else {
+                        list_style_pushed.push(false);
+                    }
                     list_stack.push(start);
                 }
                 Tag::Item => {
                     let indent = "  ".repeat(list_stack.len().saturating_sub(1));
-                    let bullet = match list_stack.last_mut() {
+                    match list_stack.last_mut() {
                         Some(Some(n)) => {
-                            let b = format!("{indent}{n}. ");
+                            if *n > 1
+                                && out
+                                    .lines
+                                    .last()
+                                    .is_some_and(|l| l.spans.iter().any(|s| !s.content.is_empty()))
+                            {
+                                out.lines.push(Line::default());
+                            }
+                            let bullet = format!("{indent}{n}. ");
                             *n += 1;
-                            b
+                            current_spans.push(Span::styled(
+                                bullet,
+                                Style::default()
+                                    .fg(palette.warning)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                            style_stack.push(Style::default().fg(palette.warning));
+                            item_style_pushed.push(true);
                         }
-                        _ => format!("{indent}• "),
-                    };
-                    current_spans.push(Span::styled(
-                        bullet,
-                        Style::default()
-                            .fg(palette.accent_secondary)
-                            .add_modifier(Modifier::BOLD),
-                    ));
+                        _ => {
+                            let bullet = format!("{indent}• ");
+                            current_spans.push(Span::styled(
+                                bullet,
+                                Style::default()
+                                    .fg(palette.accent_secondary)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                            item_style_pushed.push(false);
+                        }
+                    }
                 }
                 Tag::Emphasis => {
                     let top = *style_stack.last().unwrap();
@@ -251,12 +277,18 @@ pub fn render_markdown(
                 }
                 TagEnd::List(_) => {
                     list_stack.pop();
+                    if list_style_pushed.pop() == Some(true) {
+                        style_stack.pop();
+                    }
                     if list_stack.is_empty() {
                         out.lines.push(Line::default());
                     }
                 }
                 TagEnd::Item => {
                     flush_wrapped(&mut current_spans, &mut out.lines, "", Style::default());
+                    if item_style_pushed.pop() == Some(true) {
+                        style_stack.pop();
+                    }
                 }
                 TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
                     style_stack.pop();
@@ -651,5 +683,27 @@ mod tests {
         );
         assert!(text.iter().any(|l| l.contains("Toggle sidebar")));
         assert!(text.iter().any(|l| l.starts_with('└') && l.contains('┴')));
+    }
+
+    #[test]
+    fn renders_ordered_list_items_in_distinct_warning_color_without_coloring_nested_bullets() {
+        let pal = ThemePalette::dark(true);
+        let md = "1. **First Point**\n   - Nested bullet detail\n2. **Second Point**\n";
+        let rendered = render_markdown(md, 80, &pal, true, "base16-ocean.dark", 1);
+
+        let find_fg = |needle: &str| {
+            rendered.lines.iter().find_map(|l| {
+                l.spans
+                    .iter()
+                    .find(|s| s.content.contains(needle))
+                    .and_then(|s| s.style.fg)
+            })
+        };
+
+        assert_eq!(find_fg("1."), Some(pal.warning));
+        assert_eq!(find_fg("First"), Some(pal.warning));
+        assert_eq!(find_fg("Nested"), Some(pal.fg_primary));
+        assert_eq!(find_fg("2."), Some(pal.warning));
+        assert_eq!(find_fg("Second"), Some(pal.warning));
     }
 }
