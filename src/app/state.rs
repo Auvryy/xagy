@@ -428,6 +428,17 @@ impl AppState {
         self.set_toast(format!("Theme: {}", self.config.theme.mode.label()));
     }
 
+    pub fn toggle_glass(&mut self) {
+        self.config.theme.glass = !self.config.theme.glass;
+        self.reload_theme();
+        let label = if self.palette.glass {
+            "Glass transparency ON"
+        } else {
+            "Solid deep-space void"
+        };
+        self.set_toast(label);
+    }
+
     pub fn apply_session_init(&mut self, init: SessionStateInit, clear_turns: bool) {
         self.session_id = Some(init.session_id);
         if clear_turns {
@@ -489,6 +500,7 @@ impl AppState {
             || has_running_tool
             || has_toast
             || self.modal == ActiveModal::VisualizerFull
+            || (self.turns.is_empty() && self.visualizer_mode != VisualizerMode::Off)
             || (self.visualizer_mode == VisualizerMode::Mini && self.visualizer.needs_animation())
     }
 
@@ -778,6 +790,11 @@ impl AppState {
                 is_local: true,
             },
             SlashCommandItem {
+                name: "glass".to_string(),
+                description: "Toggle glass transparency vs solid void".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
                 name: "new".to_string(),
                 description: "Start a fresh ACP session".to_string(),
                 is_local: true,
@@ -894,16 +911,13 @@ impl AppState {
                     self.prompt_line_offsets.push(self.rendered_lines.len());
                     self.rendered_lines.push(Line::from(vec![
                         Span::styled(
-                            "▎ ".to_string(),
-                            Style::default()
-                                .fg(self.palette.accent_primary)
-                                .bg(self.palette.bg_user_card),
+                            "┃ ".to_string(),
+                            Style::default().fg(self.palette.accent_primary),
                         ),
                         Span::styled(
-                            format!("YOU #{prompt_index} "),
+                            format!("YOU #{prompt_index}"),
                             Style::default()
                                 .fg(self.palette.accent_primary)
-                                .bg(self.palette.bg_user_card)
                                 .add_modifier(Modifier::BOLD),
                         ),
                     ]));
@@ -911,17 +925,10 @@ impl AppState {
                         for chunk in wrap_plain(raw_line, inner_w.saturating_sub(2)) {
                             self.rendered_lines.push(Line::from(vec![
                                 Span::styled(
-                                    "▎ ".to_string(),
-                                    Style::default()
-                                        .fg(self.palette.accent_primary)
-                                        .bg(self.palette.bg_user_card),
+                                    "┃ ".to_string(),
+                                    Style::default().fg(self.palette.accent_primary),
                                 ),
-                                Span::styled(
-                                    chunk,
-                                    Style::default()
-                                        .fg(self.palette.fg_primary)
-                                        .bg(self.palette.bg_user_card),
-                                ),
+                                Span::styled(chunk, Style::default().fg(self.palette.fg_primary)),
                             ]));
                         }
                     }

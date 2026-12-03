@@ -59,9 +59,36 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let screen = buffer_to_string(&term);
-        assert!(screen.contains("xagy"));
-        assert!(screen.contains("Conversation"));
+        assert!(screen.contains("XAGY //"));
+        assert!(screen.contains("GLASS"));
     }
+
+    // Verify true glass transparency (Color::Reset) on background cells and Ctrl+G toggle
+    let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(
+        term.backend().buffer()[(0, 0)].bg,
+        ratatui::style::Color::Reset
+    );
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    )
+    .await;
+    assert!(!app.palette.glass);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(
+        term.backend().buffer()[(0, 0)].bg,
+        ratatui::style::Color::Rgb(4, 4, 6)
+    );
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    )
+    .await;
+    assert!(app.palette.glass);
 
     // Jump up to YOU #1 using '[' from Conversation focus
     handle_key_event(
@@ -93,9 +120,9 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let wide = buffer_to_string(&term);
-    assert!(wide.contains("Tools & Files"));
-    assert!(wide.contains("Changed Files"));
-    assert!(wide.contains("Gargantua"));
+    assert!(wide.contains("OPS // TOOLS"));
+    assert!(wide.contains("DIFFS // FILES"));
+    assert!(wide.contains("VEL"));
 
     // Toggle thinking block with Ctrl+T
     let was_expanded = match &app.turns[1] {
@@ -151,7 +178,7 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     assert!(app.diff_inspector_open);
     assert_eq!(app.diff_style, DiffStyle::Unified);
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
-    assert!(buffer_to_string(&term).contains("Diff: src/acp/stdio.rs"));
+    assert!(buffer_to_string(&term).contains("DIFF // src/acp/stdio.rs"));
 
     handle_key_event(
         &mut app,
@@ -255,4 +282,21 @@ async fn composer_supports_multiline_and_file_picker() {
     )
     .await;
     assert_eq!(app.composer.lines.len(), 2);
+}
+
+#[tokio::test]
+async fn empty_session_renders_gargantua_hero_across_sizes() {
+    let mut app = AppState::new(Config::default(), "/tmp".to_string());
+    app.agent_name = "Antigravity ACP Server".to_string();
+    for (w, h) in [(80, 24), (140, 42), (180, 50)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let screen = buffer_to_string(&term);
+        assert!(screen.contains("HORIZON"));
+        assert!(screen.contains("ACP // ANTIGRAVITY ACP SERVER"));
+        assert_eq!(
+            term.backend().buffer()[(0, 0)].bg,
+            ratatui::style::Color::Reset
+        );
+    }
 }

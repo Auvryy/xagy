@@ -1,35 +1,76 @@
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::AppState;
 use crate::config::DiffStyle;
 use crate::diff::{DiffLineKind, SplitDiffCell};
+use crate::ui::layout::draw_hline;
 
 pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &AppState) {
     let p = &app.palette;
+    let bg = p.bg_base;
     let Some(file) = app.changed_files.get(app.diff_selected_file) else {
         return;
     };
     let doc = &file.latest_diff;
-    let title = format!(
-        " Diff: {} (+{} -{}) · [{}] [s] toggle · [n/p] file · [Esc] close ",
-        doc.path,
-        doc.additions,
-        doc.deletions,
-        app.diff_style.label()
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(area);
+
+    let hdr = Line::from(vec![
+        Span::styled(
+            "  DIFF // ",
+            Style::default()
+                .fg(p.accent_primary)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            doc.path.clone(),
+            Style::default()
+                .fg(p.fg_primary)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  +{}", doc.additions),
+            Style::default().fg(p.diff_add_fg).bg(bg),
+        ),
+        Span::styled(
+            format!(" -{}", doc.deletions),
+            Style::default().fg(p.diff_del_fg).bg(bg),
+        ),
+        Span::styled(
+            format!(
+                "   [{}]  [s] split  [n/p] file  [Esc] close",
+                app.diff_style.label().to_uppercase()
+            ),
+            Style::default().fg(p.fg_dim).bg(bg),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(hdr).style(Style::default().bg(bg)),
+        chunks[0],
     );
+    draw_hline(chunks[1], frame.buffer_mut(), p.divider, bg, None);
 
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(p.border_focus))
-        .style(Style::default().bg(p.bg_base));
+    let inner = Rect {
+        x: chunks[2].x.saturating_add(2),
+        y: chunks[2].y,
+        width: chunks[2].width.saturating_sub(4).max(16),
+        height: chunks[2].height,
+    };
 
-    let inner_w = area.width.saturating_sub(3) as usize;
+    let inner_w = inner.width as usize;
     let lines: Vec<Line<'static>> = match app.diff_style {
         DiffStyle::Unified => doc
             .unified
@@ -39,6 +80,7 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &AppState) {
                     l.text.clone(),
                     Style::default()
                         .fg(p.diff_hunk_fg)
+                        .bg(bg)
                         .add_modifier(Modifier::BOLD),
                 )),
                 DiffLineKind::Context => {
@@ -49,8 +91,11 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &AppState) {
                         .new_line
                         .map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
                     Line::from(vec![
-                        Span::styled(format!("{old_s} {new_s}   "), Style::default().fg(p.fg_dim)),
-                        Span::styled(l.text.clone(), Style::default().fg(p.fg_secondary)),
+                        Span::styled(
+                            format!("{old_s} {new_s}   "),
+                            Style::default().fg(p.fg_dim).bg(bg),
+                        ),
+                        Span::styled(l.text.clone(), Style::default().fg(p.fg_secondary).bg(bg)),
                     ])
                 }
                 DiffLineKind::Add => {
@@ -95,12 +140,13 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &AppState) {
                             row.header_text.clone(),
                             Style::default()
                                 .fg(p.diff_hunk_fg)
+                                .bg(bg)
                                 .add_modifier(Modifier::BOLD),
                         ));
                     }
                     let mut spans = Vec::new();
                     push_split_cell(&mut spans, row.left.as_ref(), half_w, p);
-                    spans.push(Span::styled(" │ ", Style::default().fg(p.border)));
+                    spans.push(Span::styled(" │ ", Style::default().fg(p.divider).bg(bg)));
                     push_split_cell(&mut spans, row.right.as_ref(), half_w, p);
                     Line::from(spans)
                 })
@@ -108,10 +154,12 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     };
 
-    let para = Paragraph::new(lines)
-        .block(block)
-        .scroll((app.diff_scroll as u16, 0));
-    frame.render_widget(para, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(bg))
+            .scroll((app.diff_scroll as u16, 0)),
+        inner,
+    );
 }
 
 fn push_split_cell(
@@ -121,7 +169,10 @@ fn push_split_cell(
     p: &crate::theme::ThemePalette,
 ) {
     let Some(c) = cell else {
-        out.push(Span::styled(" ".repeat(col_w), Style::default()));
+        out.push(Span::styled(
+            " ".repeat(col_w),
+            Style::default().bg(p.bg_base),
+        ));
         return;
     };
     let (fg, bg, prefix) = match c.kind {

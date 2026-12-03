@@ -49,6 +49,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 cycle_visualizer(app);
                 return;
             }
+            KeyCode::Char('g') => {
+                app.toggle_glass();
+                return;
+            }
             _ => {}
         }
     }
@@ -98,6 +102,8 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 app.visualizer_mode = app.visualizer_mode.cycle();
                 app.modal = ActiveModal::None;
                 app.set_toast(format!("Visualizer: {}", app.visualizer_mode.label()));
+            } else if key.code == KeyCode::Char('g') {
+                app.toggle_glass();
             }
             return;
         }
@@ -212,12 +218,15 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             app.conv_follow_tail = false;
             app.conv_scroll = app.conv_scroll.saturating_sub(18);
         }
-        KeyCode::Char('G') => {
+        KeyCode::Char('G') | KeyCode::End => {
             app.conv_follow_tail = true;
         }
-        KeyCode::Char('g') => {
+        KeyCode::Home => {
             app.conv_follow_tail = false;
             app.conv_scroll = 0;
+        }
+        KeyCode::Char('g') => {
+            app.toggle_glass();
         }
         KeyCode::Left | KeyCode::Char('h') if app.focus == Focus::Sidebar => {
             app.focus = Focus::Conversation;
@@ -434,7 +443,7 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         let cmd_name = cmd.split_whitespace().next().unwrap_or("");
         if matches!(
             cmd_name,
-            "model" | "mode" | "theme" | "new" | "sessions" | "help"
+            "model" | "mode" | "theme" | "glass" | "new" | "sessions" | "help"
         ) {
             app.composer.clear();
             execute_local_command(app, backend, cmd_name).await;
@@ -478,6 +487,9 @@ async fn execute_local_command(app: &mut AppState, backend: &Arc<dyn AcpBackend>
         }
         "theme" => {
             app.cycle_theme_mode();
+        }
+        "glass" => {
+            app.toggle_glass();
         }
         "sessions" => {
             open_session_switcher(app, backend).await;

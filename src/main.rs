@@ -71,6 +71,22 @@ struct Cli {
     #[arg(long)]
     sandbox: bool,
 
+    /// Disable glass transparency (use solid deep-space void background)
+    #[arg(long)]
+    solid: bool,
+
+    /// Render a headless snapshot frame to stdout for visual inspection and exit
+    #[arg(long)]
+    snapshot: bool,
+
+    /// Snapshot viewport width
+    #[arg(long, default_value_t = 130)]
+    width: u16,
+
+    /// Snapshot viewport height
+    #[arg(long, default_value_t = 36)]
+    height: u16,
+
     /// Write default config to ~/.config/xagy/config.toml and exit
     #[arg(long)]
     init_config: bool,
@@ -108,6 +124,9 @@ async fn main() -> Result<()> {
     if cli.no_sidebar {
         config.ui.sidebar_open = false;
     }
+    if cli.solid {
+        config.theme.glass = false;
+    }
     if let Some(cmd) = cli.backend_cmd {
         config.backend.command = cmd;
     }
@@ -143,7 +162,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let backend: Arc<dyn AcpBackend> = if cli.demo {
+    let backend: Arc<dyn AcpBackend> = if cli.demo || cli.snapshot {
         Arc::new(MockAcpBackend::new(backend_tx))
     } else {
         Arc::new(StdioAcpBackend::spawn(&config.backend, backend_tx).await?)
@@ -163,12 +182,36 @@ async fn main() -> Result<()> {
         let sess = backend.load_session("demo-session-001", &cwd_str).await?;
         app.apply_session_init(sess, false);
         app.session_title = "Demo: Structured ACP TUI".to_string();
+        while let Ok(ev) = backend_rx.try_recv() {
+            app.handle_backend_event(ev);
+        }
+    } else if cli.snapshot {
+        let sess = backend.new_session(&cwd_str).await?;
+        app.apply_session_init(sess, true);
     } else if let Some(sid) = cli.session {
         let sess = backend.load_session(&sid, &cwd_str).await?;
         app.apply_session_init(sess, false);
     } else {
         let sess = backend.new_session(&cwd_str).await?;
         app.apply_session_init(sess, true);
+    }
+
+    if cli.snapshot {
+        for _ in 0..45 {
+            app.visualizer.tick(1.0 / 30.0);
+        }
+        let test_backend = ratatui::backend::TestBackend::new(cli.width, cli.height);
+        let mut term = Terminal::new(test_backend)?;
+        term.draw(|f| ui::draw(f, &mut app))?;
+        let buf = term.backend().buffer();
+        for y in 0..cli.height {
+            let mut line = String::new();
+            for x in 0..cli.width {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            println!("{line}");
+        }
+        return Ok(());
     }
 
     // Background workspace file indexer for @file fuzzy picker
@@ -226,7 +269,15 @@ async fn run_event_loop(
 
         let animating = app.is_animating();
         let tick_sleep = if animating {
-            tokio::time::sleep(Duration::from_millis(38))
+            let ms = if app.turns.is_empty()
+                && !app.streaming
+                && app.modal != xagy::app::ActiveModal::VisualizerFull
+            {
+                62
+            } else {
+                36
+            };
+            tokio::time::sleep(Duration::from_millis(ms))
         } else {
             // Low-CPU idle: wake infrequently only if needed, zero 60Hz spin
             tokio::time::sleep(Duration::from_secs(300))

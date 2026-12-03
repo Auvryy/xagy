@@ -127,11 +127,16 @@ impl Default for BackendConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
     pub mode: ThemeMode,
-    pub scrim: bool,
+    #[serde(default = "default_true")]
+    pub glass: bool,
     pub watcher_source: WatcherSource,
     pub watcher_path: Option<PathBuf>,
 }
@@ -140,7 +145,7 @@ impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            scrim: true,
+            glass: true,
             watcher_source: WatcherSource::Caelestia,
             watcher_path: None,
         }
@@ -228,10 +233,10 @@ dangerously_skip_permissions = false
 sandbox = false
 
 [theme]
-# "dark" (built-in high-contrast), "ansi" (inherit Kitty/terminal palette), or "watcher"
+# "dark" (Interstellar Gargantua tungsten + amber), "ansi" (terminal palette), or "watcher"
 mode = "dark"
-# Set scrim = false to use transparent terminal background in dark/watcher modes
-scrim = true
+# Transparent glass background by default ([g] / Ctrl+G toggles solid deep-space void)
+glass = true
 # Accent watcher source when mode = "watcher": "caelestia", "matugen", or "pywal"
 watcher_source = "caelestia"
 # Optional override path for the accent JSON file:

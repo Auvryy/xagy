@@ -1,19 +1,41 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::widgets::{
-    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-};
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
-use crate::app::{AppState, Focus};
+use crate::app::AppState;
+use crate::visualizer::render_gargantua_hero;
 
 pub fn render_conversation(frame: &mut Frame, area: Rect, app: &mut AppState) {
-    let inner_w = area.width.saturating_sub(3) as usize;
-    app.rebuild_conversation_cache(inner_w);
+    if app.turns.is_empty() {
+        let model = app.current_model_label();
+        let mode = app.current_mode_label();
+        render_gargantua_hero(
+            area,
+            frame.buffer_mut(),
+            &app.visualizer,
+            &app.palette,
+            &app.agent_name,
+            &model,
+            &mode,
+        );
+        return;
+    }
+
+    // Generous horizontal breathing room (2 cols left, 2 cols right)
+    let inner = Rect {
+        x: area.x.saturating_add(2),
+        y: area.y,
+        width: area.width.saturating_sub(4).max(16),
+        height: area.height,
+    };
+
+    let render_w = (inner.width as usize).min(98);
+    app.rebuild_conversation_cache(render_w);
 
     let p = &app.palette;
     let total_lines = app.rendered_lines.len();
-    let view_h = area.height.saturating_sub(2) as usize;
+    let view_h = inner.height as usize;
     let max_scroll = total_lines.saturating_sub(view_h);
 
     if app.conv_follow_tail {
@@ -22,30 +44,11 @@ pub fn render_conversation(frame: &mut Frame, area: Rect, app: &mut AppState) {
         app.conv_scroll = app.conv_scroll.min(max_scroll);
     }
 
-    let border_col = if app.focus == Focus::Conversation {
-        p.border_focus
-    } else {
-        p.border
-    };
-
-    let title = if app.streaming {
-        " Conversation (streaming) "
-    } else {
-        " Conversation "
-    };
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_col))
-        .style(Style::default().bg(p.bg_base));
-
     let para = Paragraph::new(app.rendered_lines.clone())
-        .block(block)
+        .style(Style::default().bg(p.bg_base))
         .scroll((app.conv_scroll as u16, 0));
 
-    frame.render_widget(para, area);
+    frame.render_widget(para, inner);
 
     if total_lines > view_h {
         let mut sb_state = ScrollbarState::new(total_lines).position(app.conv_scroll);

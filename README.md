@@ -25,7 +25,7 @@ A crisp, structured, ultra-readable Terminal TUI client in Rust (`ratatui` + `cr
 - **Power & Performance:**
   - Fuzzy session switcher (`Ctrl+P`), interactive tool permission approval modal, and low-CPU event-driven idle loop.
 - **3-Tier Readability-First Theming:**
-  1. **Tier 1 (`dark`, default):** Built-in high-contrast dark theme with optional `scrim = true` for transparent terminals.
+  1. **Tier 1 (`dark`, default):** Interstellar Gargantua tungsten-silver + blackbody amber palette with true **glass transparency (`Color::Reset`)** by default (`[g]` / `Ctrl+G` toggles solid `(4, 4, 6)` deep-space void).
   2. **Tier 2 (`ansi`):** Terminal-native ANSI 0–15 + `Color::Reset` so Kitty themes (`catppuccin`, `tokyo-night`, etc.) match automatically.
   3. **Tier 3 (`watcher`):** Opt-in live watcher for `caelestia` (`~/.local/state/caelestia/scheme.json`), `matugen`, or `pywal` (`~/.cache/wal/colors.json`) that pulls only 1–2 WCAG contrast-clamped accent colors while keeping body text, code, and diffs strictly legible.
 
@@ -81,7 +81,7 @@ sandbox = false
 
 [theme]
 mode = "dark"             # "dark" | "ansi" | "watcher"
-scrim = true              # false = transparent background in dark/watcher modes
+glass = true              # true = transparent terminal; false = solid deep-space void
 watcher_source = "caelestia" # "caelestia" | "matugen" | "pywal"
 # watcher_path = "/path/to/colors.json"
 
@@ -110,6 +110,7 @@ syntax_theme = "base16-ocean.dark"
 | `[` / `]` or `Alt+[` / `Alt+]` | Jump to previous / next User Prompt |
 | `Ctrl+P` | Fuzzy Session Switcher |
 | `v` / `Ctrl+V` | Cycle Gargantua visualizer (`mini` / `full` / `off`) |
+| `g` / `Ctrl+G` | Toggle Glass Transparency vs Solid Deep-Space Void |
 | `Esc` / `i` | Switch focus between Composer and Conversation |
 | `Ctrl+C` | Cancel active generation (or quit when idle) |
 | `?` | Show keybindings help modal |

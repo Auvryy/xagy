@@ -33,6 +33,121 @@ fn braille_char(mask: u8) -> char {
     char::from_u32(0x2800 + mask as u32).unwrap_or(' ')
 }
 
+/// Empty-session Gargantua centerpiece rendered over transparent glass with floating FUI captions.
+pub fn render_gargantua_hero(
+    area: Rect,
+    buf: &mut Buffer,
+    engine: &VisualizerEngine,
+    palette: &ThemePalette,
+    agent_name: &str,
+    model_label: &str,
+    mode_label: &str,
+) {
+    render_shader(area, buf, engine, palette, ShaderMode::Hero);
+    if area.width < 40 || area.height < 12 {
+        return;
+    }
+
+    // Subtle corner crosshairs (+) just like agy-pulse
+    let bg = palette.bg_base;
+    put_str(
+        area.x + 2,
+        area.y + 1,
+        "+",
+        palette.border,
+        bg,
+        false,
+        1,
+        buf,
+    );
+    put_str(
+        area.x + area.width - 3,
+        area.y + 1,
+        "+",
+        palette.border,
+        bg,
+        false,
+        1,
+        buf,
+    );
+    put_str(
+        area.x + 2,
+        area.y + area.height - 2,
+        "+",
+        palette.border,
+        bg,
+        false,
+        1,
+        buf,
+    );
+    put_str(
+        area.x + area.width - 3,
+        area.y + area.height - 2,
+        "+",
+        palette.border,
+        bg,
+        false,
+        1,
+        buf,
+    );
+
+    // Upper-left floating telemetry
+    put_str(
+        area.x + 4,
+        area.y + 1,
+        "HORIZON   1.000 Rs · PHOTON 1.50 Rs",
+        palette.fg_dim,
+        bg,
+        false,
+        36,
+        buf,
+    );
+    put_str(
+        area.x + 4,
+        area.y + 2,
+        &format!("ACP // {}", agent_name.to_uppercase()),
+        palette.accent_primary,
+        bg,
+        true,
+        36,
+        buf,
+    );
+
+    // Upper-right model/mode tag
+    let right_tag = format!("{model_label} · {mode_label}");
+    let rw = right_tag.chars().count();
+    if area.width as usize > rw + 46 {
+        put_str(
+            area.x + area.width - rw as u16 - 4,
+            area.y + 1,
+            &right_tag,
+            palette.fg_muted,
+            bg,
+            false,
+            rw,
+            buf,
+        );
+    }
+
+    // Bottom floating quick-start hints (no clipping!)
+    let hint = "Type a prompt · @file attach · / commands · Ctrl+P sessions · [g] glass";
+    let hw = hint
+        .chars()
+        .count()
+        .min(area.width.saturating_sub(8) as usize);
+    let hx = area.x + (area.width.saturating_sub(hw as u16)) / 2;
+    put_str(
+        hx,
+        area.y + area.height - 2,
+        hint,
+        palette.fg_muted,
+        bg,
+        false,
+        hw,
+        buf,
+    );
+}
+
 /// Compact Gargantua Braille canvas for the right sidebar slot.
 pub fn render_gargantua_mini(
     area: Rect,
@@ -40,7 +155,7 @@ pub fn render_gargantua_mini(
     engine: &VisualizerEngine,
     palette: &ThemePalette,
 ) {
-    render_shader(area, buf, engine, palette, false);
+    render_shader(area, buf, engine, palette, ShaderMode::Mini);
 }
 
 /// Full-screen Gargantua overlay (`[v]` mode).
@@ -50,36 +165,85 @@ pub fn render_gargantua_full(
     engine: &VisualizerEngine,
     palette: &ThemePalette,
 ) {
-    render_shader(area, buf, engine, palette, true);
+    render_shader(area, buf, engine, palette, ShaderMode::Full);
     if area.width >= 48 && area.height >= 12 {
+        let bg = palette.bg_base;
+        put_str(
+            area.x + 1,
+            area.y + 1,
+            "+",
+            palette.border,
+            bg,
+            false,
+            1,
+            buf,
+        );
+        put_str(
+            area.x + area.width - 2,
+            area.y + 1,
+            "+",
+            palette.border,
+            bg,
+            false,
+            1,
+            buf,
+        );
+        put_str(
+            area.x + 1,
+            area.y + area.height - 2,
+            "+",
+            palette.border,
+            bg,
+            false,
+            1,
+            buf,
+        );
+        put_str(
+            area.x + area.width - 2,
+            area.y + area.height - 2,
+            "+",
+            palette.border,
+            bg,
+            false,
+            1,
+            buf,
+        );
+
         let hdr = format!(
-            " GARGANTUA // XAGY  ·  VEL {:>5.1} t/s (PEAK {:>5.1})  ·  ENERGY {:>3.0}% ",
+            "GARGANTUA // XAGY  ·  VEL {:>5.1} t/s (PEAK {:>5.1})  ·  ENERGY {:>3.0}%",
             engine.tok_per_sec,
             engine.peak_tok_per_sec,
             engine.energy * 100.0
         );
         put_str(
-            area.x + 2,
-            area.y + 1,
+            area.x + 3,
+            area.y,
             &hdr,
             palette.accent_primary,
-            palette.bg_base,
+            bg,
             true,
-            area.width.saturating_sub(4) as usize,
+            area.width.saturating_sub(6) as usize,
             buf,
         );
-        let footer = "[v] cycle visualizer  ·  [Esc] return to conversation";
+        let footer = "[v] cycle visualizer  ·  [g] toggle glass  ·  [Esc] return to chat";
         put_str(
-            area.x + 2,
-            area.y + area.height - 2,
+            area.x + 3,
+            area.y + area.height - 1,
             footer,
-            palette.fg_muted,
-            palette.bg_base,
+            palette.fg_dim,
+            bg,
             false,
-            area.width.saturating_sub(4) as usize,
+            area.width.saturating_sub(6) as usize,
             buf,
         );
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShaderMode {
+    Mini,
+    Hero,
+    Full,
 }
 
 fn render_shader(
@@ -87,7 +251,7 @@ fn render_shader(
     buf: &mut Buffer,
     engine: &VisualizerEngine,
     palette: &ThemePalette,
-    full: bool,
+    mode: ShaderMode,
 ) {
     if area.width < 12 || area.height < 5 {
         return;
@@ -99,11 +263,11 @@ fn render_shader(
     let by_max = (h * 4) as f32;
 
     let cx = bx_max * 0.50;
-    let cy = by_max * 0.50;
-    let scale = if full {
-        (bx_max * 0.145).min(by_max * 0.255).max(8.0)
-    } else {
-        (bx_max * 0.175).min(by_max * 0.285).max(6.0)
+    let cy = by_max * 0.49;
+    let scale = match mode {
+        ShaderMode::Full => (bx_max * 0.145).min(by_max * 0.255).max(8.0),
+        ShaderMode::Hero => (bx_max * 0.155).min(by_max * 0.275).max(8.0),
+        ShaderMode::Mini => (bx_max * 0.165).min(by_max * 0.285).max(6.5),
     };
 
     let tilt = -0.11_f32;
@@ -151,14 +315,14 @@ fn render_shader(
             if (-0.04..=0.64).contains(&y_front) {
                 let y_disk = y_front / 0.155;
                 let r_disk = (ux * ux + y_disk * y_disk).sqrt();
-                if r_disk > 1.03 && r_disk < 3.6 {
+                if r_disk > 1.03 && r_disk < 3.65 {
                     let inner_fade = ((r_disk - 1.03) / 0.16).clamp(0.0, 1.0);
-                    let outer_fade = ((3.6 - r_disk) / 2.25).clamp(0.0, 1.0).powf(1.6);
+                    let outer_fade = ((3.65 - r_disk) / 2.30).clamp(0.0, 1.0).powf(1.65);
                     let front_seam = ((y_front + 0.04) / 0.08).clamp(0.0, 1.0);
                     let phi = y_disk.atan2(ux);
                     let omega = 2.4 / r_disk.max(1.0).powf(1.15);
                     let swirl = (r_disk * 14.0 - (phi - phase * omega) * 2.0).sin() * 0.5 + 0.5;
-                    let filament = 0.65 + 0.35 * swirl;
+                    let filament = 0.62 + 0.38 * swirl;
                     let dir_x = (ux / r_disk.max(0.5)).clamp(-1.0, 1.0);
                     let doppler = (1.0 - 0.38 * dir_x).clamp(0.48, 1.55);
                     doppler_front = (-0.14 * dir_x).clamp(-0.14, 0.18);
@@ -167,7 +331,7 @@ fn render_shader(
                         * front_seam
                         * filament
                         * doppler
-                        * (1.10 + energy * 0.42 + engine.thinking_heat * 0.20);
+                        * (1.12 + energy * 0.42 + engine.thinking_heat * 0.20);
                 }
             }
 
@@ -178,9 +342,9 @@ fn render_shader(
                 let sin_th = uy / r.max(0.001);
                 let pole_mix = (1.0 - sin_th.abs()).powf(2.0);
                 let max_r_halo = if sin_th < 0.0 {
-                    1.84 + 1.5 * pole_mix
+                    1.86 + 1.52 * pole_mix
                 } else {
-                    1.46 + 1.85 * pole_mix
+                    1.48 + 1.88 * pole_mix
                 };
                 if r <= max_r_halo {
                     let u_halo = ((r - 0.99) / (max_r_halo - 0.99)).clamp(0.0, 1.0);
@@ -191,16 +355,16 @@ fn render_shader(
                     let doppler = (1.0 - 0.34 * dir_x).clamp(0.52, 1.48);
                     doppler_halo = (-0.12 * dir_x).clamp(-0.12, 0.16);
                     let hemi_gain = if sin_th < 0.0 { 1.05 } else { 0.86 };
-                    i_halo = inner_edge * radial * doppler * hemi_gain * (0.92 + energy * 0.36);
+                    i_halo = inner_edge * radial * doppler * hemi_gain * (0.95 + energy * 0.38);
                 }
             }
 
-            // Photon ring
+            // Blinding razor-thin photon ring
             let i_photon = if r >= 0.985 {
                 let d_ring = (r - 1.025) / 0.036;
                 let dir_x = (ux / r.max(0.5)).clamp(-1.0, 1.0);
                 let doppler_p = (1.0 - 0.22 * dir_x).clamp(0.75, 1.30);
-                (1.60 + energy * 0.55 + flare * 0.40) * (-d_ring * d_ring).exp() * doppler_p
+                (1.65 + energy * 0.55 + flare * 0.40) * (-d_ring * d_ring).exp() * doppler_p
             } else {
                 0.0
             };
@@ -230,7 +394,7 @@ fn render_shader(
             };
 
             let mut is_star = false;
-            if full && r > 2.05 && radiance < 0.04 {
+            if mode != ShaderMode::Mini && r > 2.05 && radiance < 0.04 {
                 let h_star = ((bx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                     ^ (by as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
                 .rotate_left(17);
@@ -279,11 +443,11 @@ fn render_shader(
         }
     }
 
-    let space_bg = palette.bg_panel;
+    let space_bg = palette.bg_base;
     let shadow_bg = if palette.is_ansi {
         Color::Black
     } else {
-        palette.bg_base
+        rgb(palette.shadow_rgb)
     };
 
     for cy_c in 0..h {

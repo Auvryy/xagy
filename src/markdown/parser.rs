@@ -358,19 +358,22 @@ fn render_code_block_box(
     show_line_numbers: bool,
     syntax_theme: &str,
 ) {
-    let box_w = max_width.clamp(28, 110);
-    let inner_w = box_w.saturating_sub(2);
-
-    let left_hdr = format!("─ {lang} ");
-    let right_hdr = format!(" #{block_idx} [Ctrl+Y] copy ─");
-    let fill_len = inner_w
+    let box_w = max_width.clamp(28, 98);
+    let left_hdr = format!("── {lang} ");
+    let right_hdr = format!(" #{block_idx} · [Ctrl+Y] copy ──");
+    let fill_len = box_w
         .saturating_sub(left_hdr.width() + right_hdr.width())
-        .max(1);
-    let top_bar = format!("┌{left_hdr}{}{right_hdr}┐", "─".repeat(fill_len));
-    out.push(Line::from(Span::styled(
-        top_bar,
-        Style::default().fg(palette.border),
-    )));
+        .max(2);
+    out.push(Line::from(vec![
+        Span::styled(
+            left_hdr,
+            Style::default()
+                .fg(palette.accent_primary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("─".repeat(fill_len), Style::default().fg(palette.divider)),
+        Span::styled(right_hdr, Style::default().fg(palette.fg_dim)),
+    ]));
 
     let highlighted = highlight_code_lines(code, lang, palette, syntax_theme);
     let total_lines = highlighted.len();
@@ -378,18 +381,19 @@ fn render_code_block_box(
 
     for (idx, spans) in highlighted.into_iter().enumerate() {
         let mut line_spans = Vec::new();
-        line_spans.push(Span::styled(
-            "│ ".to_string(),
-            Style::default().fg(palette.border).bg(palette.bg_code),
-        ));
         if show_line_numbers {
             line_spans.push(Span::styled(
-                format!("{:>num_w$} │ ", idx + 1),
+                format!(" {:>num_w$} │ ", idx + 1),
                 Style::default().fg(palette.fg_dim).bg(palette.bg_code),
             ));
+        } else {
+            line_spans.push(Span::styled(
+                " │ ".to_string(),
+                Style::default().fg(palette.divider).bg(palette.bg_code),
+            ));
         }
-        let prefix_w = 2 + if show_line_numbers { num_w + 3 } else { 0 };
-        let avail = inner_w.saturating_sub(prefix_w);
+        let prefix_w = if show_line_numbers { num_w + 4 } else { 3 };
+        let avail = box_w.saturating_sub(prefix_w);
         let mut used = 0usize;
         for sp in spans {
             let sw = sp.content.width();
@@ -409,29 +413,16 @@ fn render_code_block_box(
                         st = st.bg(palette.bg_code);
                     }
                     line_spans.push(Span::styled(format!("{truncated}…"), st));
-                    used += truncated.width() + 1;
                 }
                 break;
             }
         }
-        let pad = avail.saturating_sub(used);
-        if pad > 0 {
-            line_spans.push(Span::styled(
-                " ".repeat(pad),
-                Style::default().bg(palette.bg_code),
-            ));
-        }
-        line_spans.push(Span::styled(
-            "│".to_string(),
-            Style::default().fg(palette.border).bg(palette.bg_code),
-        ));
         out.push(Line::from(line_spans));
     }
 
-    let bottom_bar = format!("└{}┘", "─".repeat(inner_w));
     out.push(Line::from(Span::styled(
-        bottom_bar,
-        Style::default().fg(palette.border),
+        "─".repeat(box_w),
+        Style::default().fg(palette.divider),
     )));
 }
 
