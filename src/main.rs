@@ -27,6 +27,7 @@ use xagy::app::state::{AppState, UiAsyncEvent};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
 use xagy::theme::AccentWatcher;
 use xagy::ui;
+use xagy::ui::clipboard::{supports_kitty_graphics, write_kitty_clear, write_kitty_image};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -175,6 +176,7 @@ async fn main() -> Result<()> {
 
     let mut app = AppState::new(config.clone(), cwd_str.clone());
     app.is_demo = cli.demo || cli.snapshot;
+    app.kitty_graphics = !cli.snapshot && supports_kitty_graphics();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiAsyncEvent>();
     app.ui_tx = Some(ui_tx);
     if let Some(info) = init_res.agent_info {
@@ -261,12 +263,30 @@ async fn run_event_loop(
     let mut reader = EventStream::new();
     let mut last_tick = Instant::now();
     let mut dirty = true;
+    let mut last_kitty_keys: Vec<(u32, ratatui::layout::Rect)> = Vec::new();
+    let mut kitty_resized = false;
 
     loop {
         if dirty {
             // DEC Mode 2026 Synchronized Output prevents cursor strobe & tearing in Kitty
             let _ = io::stdout().write_all(b"\x1b[?2026h");
             let draw_res = terminal.draw(|f| ui::draw(f, app));
+            if app.kitty_graphics {
+                let cur_keys: Vec<(u32, ratatui::layout::Rect)> = app
+                    .kitty_placements
+                    .iter()
+                    .map(|p| (p.id, p.rect))
+                    .collect();
+                if cur_keys != last_kitty_keys || (kitty_resized && !cur_keys.is_empty()) {
+                    let mut stdout = io::stdout();
+                    let _ = write_kitty_clear(&mut stdout);
+                    for p in &app.kitty_placements {
+                        let _ = write_kitty_image(&mut stdout, p.id, p.rect, &p.png_base64);
+                    }
+                    last_kitty_keys = cur_keys;
+                }
+                kitty_resized = false;
+            }
             let _ = io::stdout().write_all(b"\x1b[?2026l");
             let _ = io::stdout().flush();
             draw_res?;
@@ -306,6 +326,7 @@ async fn run_event_loop(
                     }
                     Some(Ok(Event::Resize(_, _))) => {
                         app.render_dirty = true;
+                        kitty_resized = true;
                         dirty = true;
                     }
                     Some(Err(_)) | None => break,
@@ -371,6 +392,7 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    let _ = write_kitty_clear(&mut io::stdout());
     let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     disable_raw_mode()?;
     execute!(
@@ -386,6 +408,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
 fn install_panic_hook() {
     let orig = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let _ = write_kitty_clear(&mut io::stdout());
         let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
         let _ = disable_raw_mode();
         let _ = execute!(

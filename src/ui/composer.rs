@@ -6,7 +6,9 @@ use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use crate::app::files::fuzzy_filter;
+use crate::app::state::KittyImagePlacement;
 use crate::app::{ActiveModal, AppState, Focus};
+use crate::ui::clipboard::fit_kitty_cells;
 use crate::ui::layout::draw_hline;
 
 pub fn render_halfblock_pixels(
@@ -105,7 +107,7 @@ pub fn composer_height(app: &AppState, area_width: u16) -> u16 {
     );
     let lines = visual.len().clamp(1, 6) as u16;
     let attach_h = if app.composer.images.is_empty() { 0 } else { 5 };
-    lines + 2 + attach_h // 1 top hairline + optional attachments + N input lines + 1 bottom hint line
+    lines + 3 + attach_h // 1 top hairline + optional attachments + N input lines + 1 bottom hairline + 1 hint line
 }
 
 pub fn render_composer(
@@ -121,8 +123,9 @@ pub fn render_composer(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Clean uninterrupted hairline
+            Constraint::Length(1), // Top hairline
             Constraint::Min(1),    // Attachments (optional) + transparent prompt lines
+            Constraint::Length(1), // Bottom hairline separating input from key legend
             Constraint::Length(1), // Minimalist key legend
         ])
         .split(area);
@@ -232,6 +235,7 @@ pub fn render_composer(
     } else {
         String::new()
     };
+    draw_hline(chunks[2], frame.buffer_mut(), p.divider, bg, None);
     let legend = format!(
         "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · C-S-V paste · /usage · /settings · Tab inspector · ? help"
     );
@@ -241,7 +245,7 @@ pub fn render_composer(
             Style::default().fg(p.fg_dim).bg(bg),
         )))
         .style(Style::default().bg(bg)),
-        chunks[2],
+        chunks[3],
     );
 
     // Floating @file or /command autocomplete popup
@@ -320,9 +324,15 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let right_edge = area.x + area.width.saturating_sub(2);
     let mut remove_rects = Vec::new();
     let mut preview_rects = Vec::new();
+    let mut kitty_out = Vec::new();
+    let use_kitty = app.kitty_graphics && app.modal == ActiveModal::None;
 
     for (idx, img) in app.composer.images.iter().enumerate() {
-        let thumb_w = img.thumb_rgb.first().map_or(8, |r| r.len()).clamp(4, 16) as u16;
+        let thumb_w = if use_kitty {
+            16u16
+        } else {
+            img.thumb_rgb.first().map_or(8, |r| r.len()).clamp(4, 16) as u16
+        };
         let info_w = 15u16;
         if cur_x + thumb_w + 1 + info_w > right_edge {
             break;
@@ -334,7 +344,23 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
             width: thumb_w,
             height: 4,
         };
-        render_halfblock_pixels(buf, thumb_rect, &img.thumb_rgb);
+        if use_kitty {
+            for ry in thumb_rect.y..thumb_rect.y + thumb_rect.height {
+                for rx in thumb_rect.x..thumb_rect.x + thumb_rect.width {
+                    if let Some(c) = buf.cell_mut((rx, ry)) {
+                        c.set_char(' ').set_style(Style::default().bg(bg));
+                    }
+                }
+            }
+            let fit = fit_kitty_cells(img.width, img.height, thumb_rect);
+            kitty_out.push(KittyImagePlacement {
+                id: img.id as u32,
+                rect: fit,
+                png_base64: img.thumb_png_base64.clone(),
+            });
+        } else {
+            render_halfblock_pixels(buf, thumb_rect, &img.thumb_rgb);
+        }
         preview_rects.push((idx, thumb_rect));
 
         let info_x = cur_x + thumb_w + 1;
@@ -402,6 +428,7 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     app.image_remove_rects = remove_rects;
     app.image_preview_rects = preview_rects;
+    app.kitty_placements.extend(kitty_out);
 }
 
 fn render_floating_popup(

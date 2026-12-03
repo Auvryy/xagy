@@ -301,7 +301,12 @@ pub fn render_markdown(
                     let st = Style::default()
                         .fg(palette.accent_primary)
                         .bg(palette.bg_code);
-                    current_spans.push(Span::styled(format!(" {inline} "), st));
+                    let content = if palette.bg_code == ratatui::style::Color::Reset {
+                        inline.to_string()
+                    } else {
+                        format!(" {inline} ")
+                    };
+                    current_spans.push(Span::styled(content, st));
                 }
             }
             Event::SoftBreak => {

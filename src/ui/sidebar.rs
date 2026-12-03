@@ -531,17 +531,40 @@ fn wrap_sidebar_text(s: &str, max_w: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0usize;
-    for ch in s.chars() {
-        let cw = ch.to_string().width();
-        if cur_w + cw > w && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
+
+    for token in s.split_inclusive(char::is_whitespace) {
+        let trimmed_tok = token.trim_end_matches('\n');
+        let tw = trimmed_tok.width();
+        if cur_w > 0 && cur_w + tw > w {
+            out.push(cur.trim_end().to_string());
+            cur.clear();
             cur_w = 0;
         }
-        cur.push(ch);
-        cur_w += cw;
+        if tw > w {
+            for ch in trimmed_tok.chars() {
+                let cw = ch.to_string().width();
+                if cur_w + cw > w && !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                }
+                cur.push(ch);
+                cur_w += cw;
+            }
+        } else {
+            let add = if cur.is_empty() {
+                trimmed_tok.trim_start()
+            } else {
+                trimmed_tok
+            };
+            cur.push_str(add);
+            cur_w += add.width();
+        }
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    if !cur.trim().is_empty() {
+        out.push(cur.trim_end().to_string());
+    }
+    if out.is_empty() {
+        out.push(String::new());
     }
     out
 }

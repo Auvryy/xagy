@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, Cursor, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -6,6 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use image::ImageFormat;
 use image::imageops::FilterType;
+use ratatui::layout::Rect;
 
 #[derive(Debug, Clone)]
 pub struct ImageAttachment {
@@ -18,6 +19,100 @@ pub struct ImageAttachment {
     pub byte_len: usize,
     /// Pre-rendered compact thumbnail RGB rows (even row count: 2 pixel rows per terminal row)
     pub thumb_rgb: Vec<Vec<(u8, u8, u8)>>,
+    /// Crisp downscaled PNG base64 for fast Kitty Graphics Protocol display
+    pub thumb_png_base64: String,
+}
+
+/// Detect whether the active terminal supports the Kitty Graphics Protocol.
+pub fn supports_kitty_graphics() -> bool {
+    std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var("TERM").is_ok_and(|t| t.contains("kitty") || t.contains("ghostty"))
+        || std::env::var("TERM_PROGRAM")
+            .is_ok_and(|t| t.eq_ignore_ascii_case("WezTerm") || t.eq_ignore_ascii_case("ghostty"))
+}
+
+/// Resize an image preserving aspect ratio (no upscaling) and encode as base64 PNG for Kitty.
+pub fn encode_resized_png_base64(raw_bytes: &[u8], max_w: u32, max_h: u32) -> Option<String> {
+    let dyn_img = image::load_from_memory(raw_bytes).ok()?;
+    let (ow, oh) = (dyn_img.width().max(1), dyn_img.height().max(1));
+    let out_img = if ow > max_w || oh > max_h {
+        dyn_img.resize(max_w, max_h, FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    let mut buf = Vec::new();
+    out_img
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .ok()?;
+    Some(STANDARD.encode(&buf))
+}
+
+/// Compute aspect-ratio-preserving cell bounds centered within `area` (assuming cell W:H ≈ 1:2).
+pub fn fit_kitty_cells(img_w: u32, img_h: u32, area: Rect) -> Rect {
+    if area.width == 0 || area.height == 0 {
+        return area;
+    }
+    let iw = img_w.max(1) as f32;
+    let ih = img_h.max(1) as f32;
+    let max_cols = area.width as f32;
+    let max_rows = area.height as f32;
+    // In standard monospace fonts, 1 col ≈ 0.5 * 1 row height -> visual ratio = cols / (rows * 2)
+    let target_ratio = iw / ih;
+    let (cols, rows) = if target_ratio * (max_rows * 2.0) <= max_cols {
+        let r = max_rows;
+        let c = (target_ratio * r * 2.0).round().clamp(1.0, max_cols);
+        (c as u16, r as u16)
+    } else {
+        let c = max_cols;
+        let r = (c / (target_ratio * 2.0)).round().clamp(1.0, max_rows);
+        (c as u16, r as u16)
+    };
+    Rect {
+        x: area.x + area.width.saturating_sub(cols) / 2,
+        y: area.y + area.height.saturating_sub(rows) / 2,
+        width: cols.max(1),
+        height: rows.max(1),
+    }
+}
+
+/// Delete all active Kitty graphics placements quietly (`q=2` prevents stdin responses).
+pub fn write_kitty_clear<W: Write>(w: &mut W) -> io::Result<()> {
+    w.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\")
+}
+
+/// Transmit and display a PNG image via the Kitty Graphics Protocol at `rect`.
+/// Uses `C=1` (do not move cursor) and `q=2` (suppress responses), wrapped in cursor save/restore.
+pub fn write_kitty_image<W: Write>(
+    w: &mut W,
+    id: u32,
+    rect: Rect,
+    png_b64: &str,
+) -> io::Result<()> {
+    if png_b64.is_empty() || rect.width == 0 || rect.height == 0 {
+        return Ok(());
+    }
+    let row = rect.y.saturating_add(1);
+    let col = rect.x.saturating_add(1);
+    write!(w, "\x1b[s\x1b[{row};{col}H")?;
+
+    let bytes = png_b64.as_bytes();
+    let chunks: Vec<&[u8]> = bytes.chunks(4096).collect();
+    let total = chunks.len();
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let more = if idx + 1 < total { 1 } else { 0 };
+        if idx == 0 {
+            write!(
+                w,
+                "\x1b_Ga=T,f=100,i={id},p=1,c={},r={},C=1,q=2,m={more};",
+                rect.width, rect.height
+            )?;
+        } else {
+            write!(w, "\x1b_Gm={more},q=2;")?;
+        }
+        w.write_all(chunk)?;
+        w.write_all(b"\x1b\\")?;
+    }
+    w.write_all(b"\x1b[u")
 }
 
 /// Render an encoded image into an even-height grid of RGB pixels for `▀` half-block display.
@@ -85,6 +180,8 @@ pub fn decode_image_attachment(
 
     let thumb_rgb = render_image_halfblocks(&bytes, 16, 4).unwrap_or_default();
     let data_base64 = STANDARD.encode(&bytes);
+    let thumb_png_base64 =
+        encode_resized_png_base64(&bytes, 360, 180).unwrap_or_else(|| data_base64.clone());
     let byte_len = bytes.len();
 
     Ok(ImageAttachment {
@@ -96,6 +193,7 @@ pub fn decode_image_attachment(
         height,
         byte_len,
         thumb_rgb,
+        thumb_png_base64,
     })
 }
 
@@ -259,7 +357,31 @@ mod tests {
         assert_eq!(att.width, 4);
         assert_eq!(att.height, 4);
         assert!(!att.data_base64.is_empty());
+        assert!(!att.thumb_png_base64.is_empty());
         assert!(!att.thumb_rgb.is_empty());
         assert_eq!(att.thumb_rgb.len() % 2, 0);
+    }
+
+    #[test]
+    fn kitty_fit_and_escape_sequence_preserve_aspect_and_quiet_flags() {
+        let box_rect = Rect::new(2, 20, 16, 4);
+        let fitted = fit_kitty_cells(1440, 900, box_rect);
+        assert_eq!(fitted.height, 4);
+        assert!(fitted.width >= 12 && fitted.width <= 14);
+        assert!(fitted.x >= box_rect.x);
+
+        let portrait = fit_kitty_cells(900, 1440, box_rect);
+        assert_eq!(portrait.height, 4);
+        assert!(portrait.width <= 6);
+
+        let mut out = Vec::new();
+        let payload = "A".repeat(5000);
+        write_kitty_image(&mut out, 7, fitted, &payload).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("\x1b[s\x1b["));
+        assert!(s.contains("a=T,f=100,i=7,p=1"));
+        assert!(s.contains("C=1,q=2,m=1;"));
+        assert!(s.contains("\x1b_Gm=0,q=2;"));
+        assert!(s.ends_with("\x1b[u"));
     }
 }

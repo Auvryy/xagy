@@ -15,6 +15,7 @@ use crate::ui::sidebar::render_sidebar;
 
 pub fn draw(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
+    app.kitty_placements.clear();
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);
@@ -106,8 +107,31 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
 
     if let Some(sel) = app.selection {
         let clamp = app.selection_clamp_rect(&sel);
+        let x_lo = clamp.map_or(0, |r| r.x);
+        let x_hi = clamp
+            .map_or(area.width.saturating_sub(1), |r| {
+                r.x + r.width.saturating_sub(1)
+            })
+            .min(area.width.saturating_sub(1));
         for y in 0..area.height {
-            for x in 0..area.width {
+            let Some(row_cells) = app.screen_cells.get(y as usize) else {
+                continue;
+            };
+            let mut first_ch: Option<u16> = None;
+            let mut last_ch: Option<u16> = None;
+            for x in x_lo..=x_hi {
+                let sym = row_cells.get(x as usize).map_or("", String::as_str);
+                if !sym.trim().is_empty() {
+                    if first_ch.is_none() {
+                        first_ch = Some(x);
+                    }
+                    last_ch = Some(x);
+                }
+            }
+            let (Some(lo), Some(hi)) = (first_ch, last_ch) else {
+                continue;
+            };
+            for x in lo..=hi {
                 if sel.contains(x, y, clamp)
                     && let Some(c) = buf.cell_mut((x, y))
                 {

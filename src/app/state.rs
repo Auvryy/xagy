@@ -62,6 +62,13 @@ impl TextSelection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyImagePlacement {
+    pub id: u32,
+    pub rect: Rect,
+    pub png_base64: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Composer,
@@ -486,6 +493,8 @@ pub struct AppState {
     pub info_modal_title: String,
     pub info_modal_lines: Vec<String>,
     pub info_modal_scroll: usize,
+    pub kitty_graphics: bool,
+    pub kitty_placements: Vec<KittyImagePlacement>,
 }
 
 impl AppState {
@@ -581,6 +590,8 @@ impl AppState {
             info_modal_title: String::new(),
             info_modal_lines: Vec::new(),
             info_modal_scroll: 0,
+            kitty_graphics: false,
+            kitty_placements: Vec::new(),
         }
     }
 
@@ -628,7 +639,7 @@ impl AppState {
         }
         let clamp = self.selection_clamp_rect(sel);
         let ((sx, sy), (ex, ey)) = sel.ordered();
-        let mut lines_out: Vec<String> = Vec::new();
+        let mut raw_lines: Vec<String> = Vec::new();
         let max_y = self.screen_cells.len().saturating_sub(1) as u16;
         let y_start = sy.min(max_y);
         let y_end = ey.min(max_y);
@@ -656,15 +667,46 @@ impl AppState {
             for x in x_start..=x_end {
                 line.push_str(&row[x as usize]);
             }
-            lines_out.push(line.trim_end().to_string());
+            raw_lines.push(line.trim_end().to_string());
         }
-        while lines_out.first().is_some_and(|l| l.is_empty()) {
-            lines_out.remove(0);
+        while raw_lines.first().is_some_and(|l| l.trim().is_empty()) {
+            raw_lines.remove(0);
         }
-        while lines_out.last().is_some_and(|l| l.is_empty()) {
-            lines_out.pop();
+        while raw_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            raw_lines.pop();
         }
-        lines_out.join("\n")
+
+        let mut merged: Vec<(bool, String)> = Vec::new();
+        for raw in raw_lines {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                if merged.last().is_some_and(|(_, s)| !s.is_empty()) {
+                    merged.push((false, String::new()));
+                }
+                continue;
+            }
+            if is_code_or_table_line(trimmed) {
+                merged.push((false, raw.trim_start().to_string()));
+                continue;
+            }
+            let clean = collapse_prose_spaces(trimmed);
+            if !starts_new_block(&clean)
+                && let Some((true, prev)) = merged.last_mut()
+                && !prev.is_empty()
+            {
+                if !prev.ends_with('-') {
+                    prev.push(' ');
+                }
+                prev.push_str(&clean);
+            } else {
+                merged.push((true, clean));
+            }
+        }
+        merged
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub fn cycle_theme_mode(&mut self) {
@@ -1380,7 +1422,6 @@ impl AppState {
                     thinking_expanded,
                     thinking_duration_ms,
                     text,
-                    tool_call_ids,
                     streaming,
                     ..
                 } => {
@@ -1437,38 +1478,6 @@ impl AppState {
                         self.rendered_lines.push(Line::default());
                     }
 
-                    if !tool_call_ids.is_empty() {
-                        for id in tool_call_ids {
-                            if let Some(&idx) = self.tool_index.get(id) {
-                                let tc = &self.tool_calls[idx];
-                                let (sym, col) = match tc.status {
-                                    ToolStatus::Completed => ("✓", self.palette.success),
-                                    ToolStatus::Failed => ("✗", self.palette.error),
-                                    ToolStatus::InProgress | ToolStatus::Pending => {
-                                        ("⋯", self.palette.warning)
-                                    }
-                                };
-                                self.rendered_lines.push(Line::from(vec![
-                                    Span::styled(
-                                        format!("  {sym} "),
-                                        Style::default().fg(col).add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::styled(
-                                        format!("{} ", tc.name),
-                                        Style::default()
-                                            .fg(self.palette.accent_secondary)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::styled(
-                                        tc.title.clone(),
-                                        Style::default().fg(self.palette.fg_muted),
-                                    ),
-                                ]));
-                            }
-                        }
-                        self.rendered_lines.push(Line::default());
-                    }
-
                     if !text.trim().is_empty() || *streaming {
                         let role_badge = if *streaming {
                             "◆ AGY · streaming…"
@@ -1502,6 +1511,35 @@ impl AppState {
             }
         }
     }
+}
+
+fn is_code_or_table_line(trimmed: &str) -> bool {
+    if trimmed.starts_with('│')
+        || trimmed.starts_with('┌')
+        || trimmed.starts_with('├')
+        || trimmed.starts_with('└')
+        || trimmed.starts_with("──")
+    {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && trimmed[digits..].starts_with(" │")
+}
+
+fn starts_new_block(trimmed: &str) -> bool {
+    const PREFIXES: [&str; 17] = [
+        "• ", "- ", "* ", "[✓]", "[ ]", "▌ ", "▸ ", "· ", "◆ ", "◈ ", "┃ ", "▎ ", "┊ ", "✓ ", "✗ ",
+        "⋯ ", "$ ",
+    ];
+    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && trimmed[digits..].starts_with(". ")
+}
+
+fn collapse_prose_spaces(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn extract_command_line(tc: &ToolCallData) -> Option<String> {

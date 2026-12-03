@@ -33,11 +33,6 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ·  ", Style::default().fg(p.fg_dim).bg(bg)),
-        Span::styled(
-            truncate_str(&app.session_title, 30),
-            Style::default().fg(p.fg_secondary).bg(bg),
-        ),
     ];
 
     if let Some(toast) = &app.toast
@@ -85,13 +80,4 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
         area,
     );
-}
-
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{head}…")
-    }
 }

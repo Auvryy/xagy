@@ -5,9 +5,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Clear;
 
 use crate::app::models::{ModelPickerFocus, effort_description};
+use crate::app::state::KittyImagePlacement;
 use crate::app::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
-use crate::ui::clipboard::render_image_halfblocks;
+use crate::ui::clipboard::{encode_resized_png_base64, fit_kitty_cells, render_image_halfblocks};
 use crate::ui::composer::render_halfblock_pixels;
 use crate::ui::layout::{adjust_scroll, render_sleek_scrollbar};
 
@@ -961,10 +962,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     }
 }
 
-fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &AppState) {
-    let p = &app.palette;
+fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    let p = app.palette.clone();
     let popup = centered_rect(80, 80, area);
     frame.render_widget(Clear, popup);
+    app.kitty_placements.clear();
     let buf = frame.buffer_mut();
 
     let total = app.composer.images.len();
@@ -978,7 +980,7 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         " Image Preview · Esc close ".to_string()
     };
-    draw_cinema_modal_box(popup, buf, &title, p);
+    draw_cinema_modal_box(popup, buf, &title, &p);
 
     let scrim = p.bg_elevated;
     let mw = popup.width.saturating_sub(4);
@@ -998,6 +1000,38 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let img = &app.composer.images[idx];
     let inner_w = popup.width.saturating_sub(4);
     let inner_h = popup.height.saturating_sub(4);
+    let inner_rect = Rect {
+        x: popup.x + 2,
+        y: popup.y + 2,
+        width: inner_w,
+        height: inner_h,
+    };
+    if app.kitty_graphics {
+        let fit = fit_kitty_cells(img.width, img.height, inner_rect);
+        let png_b64 = encode_resized_png_base64(&img.raw_bytes, 1280, 800)
+            .unwrap_or_else(|| img.data_base64.clone());
+        let id = 10_000 + img.id as u32;
+        let kb = (img.byte_len as f64 / 1024.0).max(0.1);
+        let footer = format!(
+            "Image #{} · {} · {}×{} · {kb:.1} KB",
+            img.id, img.mime_type, img.width, img.height
+        );
+        put_str(
+            buf,
+            popup.x + 2,
+            popup.y + popup.height.saturating_sub(2),
+            &footer,
+            Style::default().fg(p.fg_secondary).bg(scrim),
+            mw,
+        );
+        app.kitty_placements.push(KittyImagePlacement {
+            id,
+            rect: fit,
+            png_base64: png_b64,
+        });
+        return;
+    }
+
     if let Some(pixels) = render_image_halfblocks(&img.raw_bytes, inner_w, inner_h) {
         let pw = pixels.first().map_or(0, |r| r.len()) as u16;
         let ph = (pixels.len() / 2) as u16;

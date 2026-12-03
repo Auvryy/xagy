@@ -65,7 +65,7 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let screen = buffer_to_string(&term);
         assert!(screen.contains("xagy"));
-        assert!(screen.contains("Demo: Structured ACP TUI"));
+        assert!(screen.contains("Gemini 4 Neon"));
     }
 
     // Verify true glass transparency (Color::Reset on all non-modal background cells)
@@ -446,9 +446,9 @@ async fn scrollbar_thumb_matches_top_and_bottom_and_clamps_cleanly() {
     assert_eq!(app.conv_scroll, app.conv_max_scroll);
 
     // At the bottom, the scrollbar thumb '┃' MUST be on the very last row of the conversation pane
-    // (row 0 = header, row 1 = hairline, rows 2..15 = conversation, rows 15..18 = composer)
+    let last_conv_y = app.main_pane_rect.y + app.main_pane_rect.height - 1;
     let buf = term.backend().buffer();
-    assert_eq!(buf[(89, 14)].symbol(), "┃");
+    assert_eq!(buf[(89, last_conv_y)].symbol(), "┃");
 
     // Scroll to the very top with Home -> thumb '┃' MUST be on the first row of the conversation pane (row 2)
     handle_key_event(
@@ -479,7 +479,7 @@ async fn scrollbar_thumb_matches_top_and_bottom_and_clamps_cleanly() {
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     assert_eq!(app.conv_scroll, app.conv_max_scroll);
     assert!(app.conv_follow_tail);
-    assert_eq!(term.backend().buffer()[(89, 14)].symbol(), "┃");
+    assert_eq!(term.backend().buffer()[(89, last_conv_y)].symbol(), "┃");
 }
 
 #[tokio::test]
@@ -1051,4 +1051,163 @@ async fn usage_and_settings_modals_render_and_persist_agy_settings() {
     assert_eq!(saved["customKeep"], "yes");
     assert_eq!(saved["toolPermission"], "always-proceed");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn kitty_graphics_placements_emit_for_inline_and_zoom_and_clear_on_other_modals() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.kitty_graphics = true;
+    app.composer
+        .images
+        .push(decode_image_attachment(1, sample_png_bytes(), None).unwrap());
+
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.kitty_placements.len(), 1);
+    assert_eq!(app.kitty_placements[0].id, 1);
+    assert!(app.kitty_placements[0].rect.width > 0);
+    assert!(app.kitty_placements[0].rect.height > 0);
+
+    // Zoomed modal emits a high-res zoomed placement
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+    )
+    .await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.kitty_placements.len(), 1);
+    assert_eq!(app.kitty_placements[0].id, 10_001);
+
+    // Other modals clear Kitty placements so images never bleed over dialogs
+    app.modal = ActiveModal::Help;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(app.kitty_placements.is_empty());
+}
+
+#[tokio::test]
+async fn selection_hugs_text_without_trailing_white_and_copies_connected_line() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    app.sidebar_open = false;
+    app.turns.clear();
+    app.turns.push(Turn::Assistant {
+        text: "Alpha `inline_code` beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega."
+            .to_string(),
+        thinking: String::new(),
+        thinking_expanded: false,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+        tool_call_ids: Vec::new(),
+        streaming: false,
+    });
+    app.render_dirty = true;
+
+    let mut term = Terminal::new(TestBackend::new(72, 24)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    // Locate the first line ("Alpha inline_code ...") and second wrapped line ("...omega.")
+    let mut y1 = None;
+    let mut y2 = None;
+    for y in app.main_pane_rect.y..app.main_pane_rect.y + app.main_pane_rect.height {
+        let row: String = app.screen_cells[y as usize].concat();
+        if row.contains("Alpha inline_code") {
+            y1 = Some(y);
+        }
+        if row.contains("omega.") {
+            y2 = Some(y);
+        }
+    }
+    let y1 = y1.expect("first wrapped line should render without double inline-code spaces");
+    let y2 = y2.expect("second wrapped line should render");
+    assert!(y2 > y1, "sentence should soft-wrap across multiple lines");
+
+    // Drag from start of y1 all the way past the end of y2 (x = 70)
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: y1,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 70,
+            row: y2,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    // Trailing blank cell far right of y2 must NOT be reversed-highlighted
+    assert!(
+        !term.backend().buffer()[(69, y2)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    );
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 70,
+            row: y2,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+
+    let copied = app.last_copied_text.as_deref().unwrap_or("");
+    assert!(
+        !copied.contains('\n'),
+        "wrapped prose must join into one line: {copied:?}"
+    );
+    assert!(!copied.starts_with(' '));
+    assert!(
+        !copied.contains("  "),
+        "must not have double spaces: {copied:?}"
+    );
+    assert!(copied.contains("Alpha inline_code beta"));
+    assert!(copied.ends_with("omega."));
+}
+
+#[tokio::test]
+async fn conversation_hides_tool_checkmark_clutter_header_clean_and_composer_divided() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    let mut term = Terminal::new(TestBackend::new(130, 36)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    // Header (row 0) should NOT contain the long session title
+    let header_row: String = (0..130)
+        .map(|x| term.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(header_row.contains("xagy"));
+    assert!(!header_row.contains("Demo: Structured ACP TUI"));
+
+    // Main conversation pane should NOT show cluttered "✓ read_file" / "✓ edit_file" lines
+    let conv_text: String = (app.main_pane_rect.y
+        ..app.main_pane_rect.y + app.main_pane_rect.height)
+        .map(|y| {
+            (app.main_pane_rect.x..app.main_pane_rect.x + app.main_pane_rect.width)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!conv_text.contains("✓ read_file"));
+    assert!(!conv_text.contains("✓ edit_file"));
+
+    // Composer has a horizontal hairline '─' directly above the bottom key legend row
+    let legend_y = app.composer_rect.y + app.composer_rect.height - 1;
+    let divider_y = legend_y - 1;
+    let legend_row: String = (0..130)
+        .map(|x| term.backend().buffer()[(x, legend_y)].symbol())
+        .collect();
+    let divider_row: String = (0..130)
+        .map(|x| term.backend().buffer()[(x, divider_y)].symbol())
+        .collect();
+    assert!(legend_row.contains("Enter send"));
+    assert!(divider_row.chars().all(|c| c == '─'));
 }
