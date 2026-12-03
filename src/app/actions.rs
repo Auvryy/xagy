@@ -13,8 +13,10 @@ use crate::app::models::{
     ModelPickerFocus, load_last_model_from, resolve_orchestrator_model_id,
     save_agy_orchestrator_settings_to, save_last_model_to,
 };
-use crate::app::state::{ActiveModal, AppState, Focus, SidebarTab, TextSelection, UiAsyncEvent};
-use crate::config::ThemeMode;
+use crate::app::state::{
+    ActiveModal, AppState, Focus, SidebarTab, TextSelection, ThemeCategory, ThemePickerPane,
+    UiAsyncEvent,
+};
 use crate::ui::clipboard::{
     ImageAttachment, copy_to_clipboard, read_clipboard_image, read_clipboard_text,
 };
@@ -96,6 +98,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 open_settings_modal(app);
                 return;
             }
+            KeyCode::Char('t') => {
+                app.open_theme_picker();
+                return;
+            }
             KeyCode::Char('p') => {
                 if app.modal == ActiveModal::ImagePreview {
                     app.modal = ActiveModal::None;
@@ -139,6 +145,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         }
         ActiveModal::ModePicker => {
             handle_mode_picker_key(app, backend, key).await;
+            return;
+        }
+        ActiveModal::ThemePicker => {
+            handle_theme_picker_key(app, key);
             return;
         }
         ActiveModal::Help => {
@@ -697,7 +707,7 @@ async fn execute_local_command(
             open_info_modal(app, "Installed Plugins", &["plugin", "list"]);
         }
         "theme" => {
-            app.cycle_theme_mode();
+            app.open_theme_picker();
         }
         "glass" => {
             app.toggle_glass();
@@ -1196,6 +1206,9 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             ActiveModal::ModePicker => {
                 app.picker_selected = app.picker_selected.saturating_sub(1);
             }
+            ActiveModal::ThemePicker => {
+                step_theme_picker(app, false);
+            }
             ActiveModal::InfoModal => {
                 app.info_modal_scroll = app.info_modal_scroll.saturating_sub(3);
             }
@@ -1242,6 +1255,9 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                     app.picker_selected = (app.picker_selected + 1).min(app.modes.len() - 1);
                 }
             }
+            ActiveModal::ThemePicker => {
+                step_theme_picker(app, true);
+            }
             ActiveModal::InfoModal => {
                 app.info_modal_scroll = app
                     .info_modal_scroll
@@ -1284,6 +1300,29 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                     || !app.preview_modal_rect.is_some_and(hit)
                 {
                     app.modal = ActiveModal::None;
+                }
+                return;
+            }
+            if app.modal == ActiveModal::ThemePicker {
+                if let Some(&(cat_idx, _)) = app.theme_left_rects.iter().find(|(_, r)| hit(*r)) {
+                    app.theme_picker_pane = ThemePickerPane::Left;
+                    app.theme_picker_category = cat_idx;
+                    app.sync_theme_picker_item_for_category();
+                    app.preview_theme_picker_selection();
+                } else if let Some(&(item_idx, _)) =
+                    app.theme_right_rects.iter().find(|(_, r)| hit(*r))
+                {
+                    if app.theme_picker_pane == ThemePickerPane::Right
+                        && app.theme_picker_item == item_idx
+                    {
+                        app.commit_theme_picker();
+                    } else {
+                        app.theme_picker_pane = ThemePickerPane::Right;
+                        app.theme_picker_item = item_idx;
+                        app.preview_theme_picker_selection();
+                    }
+                } else if !app.theme_modal_rect.is_some_and(hit) {
+                    app.cancel_theme_picker();
                 }
                 return;
             }
@@ -1607,30 +1646,7 @@ fn apply_setting_step(app: &mut AppState, forward: bool) {
         }
         9 => {
             agy_dirty = false;
-            app.config.theme.mode = match app.config.theme.mode {
-                ThemeMode::Dark => {
-                    if forward {
-                        ThemeMode::Ansi
-                    } else {
-                        ThemeMode::Watcher
-                    }
-                }
-                ThemeMode::Ansi => {
-                    if forward {
-                        ThemeMode::Watcher
-                    } else {
-                        ThemeMode::Dark
-                    }
-                }
-                ThemeMode::Watcher => {
-                    if forward {
-                        ThemeMode::Dark
-                    } else {
-                        ThemeMode::Ansi
-                    }
-                }
-            };
-            app.reload_theme();
+            app.open_theme_picker();
         }
         10 => {
             agy_dirty = false;
@@ -1720,5 +1736,63 @@ fn open_diff_inspector(app: &mut AppState) {
 impl AppState {
     pub fn sidebar_item_count(&self) -> usize {
         self.tool_calls.len() + self.changed_files.len()
+    }
+}
+
+fn step_theme_picker(app: &mut AppState, down: bool) {
+    match app.theme_picker_pane {
+        ThemePickerPane::Left => {
+            let total = ThemeCategory::ALL.len();
+            if down {
+                app.theme_picker_category = (app.theme_picker_category + 1).min(total - 1);
+            } else {
+                app.theme_picker_category = app.theme_picker_category.saturating_sub(1);
+            }
+            app.sync_theme_picker_item_for_category();
+        }
+        ThemePickerPane::Right => {
+            let cat =
+                ThemeCategory::ALL[app.theme_picker_category.min(ThemeCategory::ALL.len() - 1)];
+            let total = cat.right_item_count().max(1);
+            if down {
+                app.theme_picker_item = (app.theme_picker_item + 1).min(total - 1);
+            } else {
+                app.theme_picker_item = app.theme_picker_item.saturating_sub(1);
+            }
+        }
+    }
+    app.preview_theme_picker_selection();
+}
+
+fn handle_theme_picker_key(app: &mut AppState, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.cancel_theme_picker(),
+        KeyCode::Enter => app.commit_theme_picker(),
+        KeyCode::Left | KeyCode::Char('h') => {
+            app.theme_picker_pane = ThemePickerPane::Left;
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            app.theme_picker_pane = ThemePickerPane::Right;
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            app.theme_picker_pane = match app.theme_picker_pane {
+                ThemePickerPane::Left => ThemePickerPane::Right,
+                ThemePickerPane::Right => ThemePickerPane::Left,
+            };
+        }
+        KeyCode::Char(' ') => match app.theme_picker_pane {
+            ThemePickerPane::Left => app.theme_picker_pane = ThemePickerPane::Right,
+            ThemePickerPane::Right => app.commit_theme_picker(),
+        },
+        KeyCode::Char('g') => {
+            app.config.theme.glass = !app.config.theme.glass;
+            if matches!(app.theme_picker_category, 1..=3) {
+                app.theme_picker_item = if app.config.theme.glass { 0 } else { 1 };
+            }
+            app.reload_theme();
+        }
+        KeyCode::Up | KeyCode::Char('k') => step_theme_picker(app, false),
+        KeyCode::Down | KeyCode::Char('j') => step_theme_picker(app, true),
+        _ => {}
     }
 }

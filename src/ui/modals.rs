@@ -6,9 +6,11 @@ use ratatui::widgets::Clear;
 
 use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
 use crate::app::models::{ModelPickerFocus, effort_description};
-use crate::app::state::KittyImagePlacement;
+use crate::app::state::{KittyImagePlacement, ThemeCategory, ThemePickerPane};
 use crate::app::{ActiveModal, AppState};
+use crate::config::ThemePreset;
 use crate::theme::ThemePalette;
+use crate::theme::palette::{inspect_watcher_source, preset_accents};
 use crate::ui::clipboard::{encode_resized_png_base64, fit_kitty_cells, render_image_halfblocks};
 use crate::ui::composer::render_halfblock_pixels;
 use crate::ui::layout::{adjust_scroll, render_sleek_scrollbar};
@@ -20,6 +22,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ActiveModal::PermissionPrompt => render_permission_modal(frame, area, app),
         ActiveModal::ModelPicker => render_model_picker(frame, area, app),
         ActiveModal::ModePicker => render_mode_picker(frame, area, app),
+        ActiveModal::ThemePicker => render_theme_picker(frame, area, app),
         ActiveModal::Help => render_help_modal(frame, area, app),
         ActiveModal::ImagePreview => render_image_preview_modal(frame, area, app),
         ActiveModal::UsageModal => render_usage_modal(frame, area, app),
@@ -898,7 +901,7 @@ fn render_mode_picker(frame: &mut Frame, area: Rect, app: &AppState) {
 
 fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let p = &app.palette;
-    let popup = centered_rect(68, 62, area);
+    let popup = centered_rect(68, 66, area);
     frame.render_widget(Clear, popup);
     let buf = frame.buffer_mut();
 
@@ -925,6 +928,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         ),
         ("Enter / d", "Inspect file diff (s = unified / split)"),
         ("Ctrl+Y", "Copy latest code block (or mouse-drag to copy)"),
+        ("Alt+T / /theme", "Theme presets & Matugen/Caelestia sync"),
         ("Alt+U / /usage", "View session tokens & agy account quota"),
         (
             "Alt+S / /settings",
@@ -1339,10 +1343,7 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         ("External Editor", app.agy_settings.editor.clone()),
         ("Queued Messages", app.agy_settings.queued_messages.clone()),
         ("xagy Glass Transparency", on_off(app.config.theme.glass)),
-        (
-            "xagy Theme Tier",
-            format!("{:?}", app.config.theme.mode).to_ascii_lowercase(),
-        ),
+        ("xagy Theme (see Alt+T)", app.config.theme.display_label()),
         (
             "xagy Diff Style",
             app.config.ui.diff_style.label().to_string(),
@@ -1448,6 +1449,547 @@ fn render_info_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             line,
             Style::default().fg(p.fg_primary).bg(scrim),
             mw,
+        );
+    }
+}
+
+fn compact_display_path(path: &std::path::Path, max_chars: usize) -> String {
+    let raw = if let Some(home) = dirs::home_dir() {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            format!("~/{}", rel.display())
+        } else {
+            path.display().to_string()
+        }
+    } else {
+        path.display().to_string()
+    };
+    let count = raw.chars().count();
+    if count <= max_chars || max_chars < 6 {
+        return raw;
+    }
+    let tail: String = raw
+        .chars()
+        .skip(count.saturating_sub(max_chars - 1))
+        .collect();
+    format!("…{tail}")
+}
+
+fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    if area.width < 20 || area.height < 10 {
+        return;
+    }
+    let p = app.palette.clone();
+    let scrim = p.bg_elevated;
+    let box_w = area.width.saturating_sub(4).clamp(64, 86).min(area.width);
+    let box_h = 19u16.min(area.height.saturating_sub(2)).max(10);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(box_w) / 2,
+        y: area.y + area.height.saturating_sub(box_h) / 2,
+        width: box_w,
+        height: box_h,
+    };
+    frame.render_widget(Clear, popup);
+    app.theme_modal_rect = Some(popup);
+    app.theme_left_rects.clear();
+    app.theme_right_rects.clear();
+    let buf = frame.buffer_mut();
+
+    draw_cinema_modal_box(
+        popup,
+        buf,
+        " Theme & Color Sync · ←→ box · ↑↓ preview · Enter apply · Esc cancel ",
+        &p,
+    );
+
+    let div_y = popup.y + popup.height.saturating_sub(3);
+    let footer_y = popup.y + popup.height.saturating_sub(2);
+    let left_w = 24u16.min(popup.width / 3).max(16);
+    let split_x = popup.x + 1 + left_w;
+
+    // Interior dividers creating left box, right box, and footer bar
+    for x in (popup.x + 1)..(popup.x + popup.width.saturating_sub(1)) {
+        if let Some(c) = buf.cell_mut((x, div_y)) {
+            c.set_char(if x == split_x { '┴' } else { '─' })
+                .set_style(Style::default().fg(p.border).bg(scrim));
+        }
+    }
+    if let Some(c) = buf.cell_mut((popup.x, div_y)) {
+        c.set_char('├')
+            .set_style(Style::default().fg(p.border).bg(scrim));
+    }
+    if let Some(c) = buf.cell_mut((popup.x + popup.width.saturating_sub(1), div_y)) {
+        c.set_char('┤')
+            .set_style(Style::default().fg(p.border).bg(scrim));
+    }
+    for y in (popup.y + 1)..div_y {
+        if let Some(c) = buf.cell_mut((split_x, y)) {
+            c.set_char('│')
+                .set_style(Style::default().fg(p.border).bg(scrim));
+        }
+    }
+
+    let left_focused = app.theme_picker_pane == ThemePickerPane::Left;
+    let right_focused = app.theme_picker_pane == ThemePickerPane::Right;
+    let header_y = popup.y + 1;
+
+    // Left box: Category / Sync source list
+    let left_hdr_style = if left_focused {
+        Style::default()
+            .fg(p.accent_primary)
+            .bg(scrim)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.fg_muted).bg(scrim)
+    };
+    put_str(
+        buf,
+        popup.x + 2,
+        header_y,
+        if left_focused {
+            "▸ SOURCE"
+        } else {
+            "  SOURCE"
+        },
+        left_hdr_style,
+        left_w.saturating_sub(2),
+    );
+
+    let step_y: u16 = if div_y.saturating_sub(popup.y + 3) >= 10 {
+        2
+    } else {
+        1
+    };
+    let left_start_y = popup.y + 3;
+    let mut left_rects = Vec::new();
+    for (i, &cat) in ThemeCategory::ALL.iter().enumerate() {
+        let y = left_start_y + (i as u16) * step_y;
+        if y >= div_y {
+            break;
+        }
+        let is_sel = i == app.theme_picker_category;
+        let arrow = if is_sel {
+            if left_focused { "▸ " } else { "• " }
+        } else {
+            "  "
+        };
+        let row_style = if is_sel {
+            Style::default()
+                .fg(p.accent_primary)
+                .bg(scrim)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.fg_primary).bg(scrim)
+        };
+        let label_text = format!("{arrow}{}", cat.label());
+        put_str(
+            buf,
+            popup.x + 2,
+            y,
+            &label_text,
+            row_style,
+            left_w.saturating_sub(4),
+        );
+        if let Some(src) = cat.watcher_source() {
+            let insp = inspect_watcher_source(src, None);
+            let (dot, dot_color) = if insp.found {
+                ("●", p.success)
+            } else {
+                ("○", p.fg_dim)
+            };
+            put_str(
+                buf,
+                split_x.saturating_sub(2),
+                y,
+                dot,
+                Style::default().fg(dot_color).bg(scrim),
+                1,
+            );
+        }
+        if step_y == 2 && y + 1 < div_y {
+            let sub_style = Style::default()
+                .fg(if is_sel { p.fg_secondary } else { p.fg_dim })
+                .bg(scrim);
+            put_str(
+                buf,
+                popup.x + 4,
+                y + 1,
+                cat.subtitle(),
+                sub_style,
+                left_w.saturating_sub(4),
+            );
+        }
+        left_rects.push((
+            i,
+            Rect {
+                x: popup.x + 1,
+                y,
+                width: left_w,
+                height: step_y,
+            },
+        ));
+    }
+    app.theme_left_rects = left_rects;
+
+    // Right box: Theme / Sync options for the focused category
+    let rx = split_x + 2;
+    let right_col_w = (popup.x + popup.width.saturating_sub(1)).saturating_sub(split_x + 1);
+    let right_w = right_col_w.saturating_sub(2);
+    let active_cat =
+        ThemeCategory::ALL[app.theme_picker_category.min(ThemeCategory::ALL.len() - 1)];
+
+    let right_hdr_title = match active_cat {
+        ThemeCategory::Builtin => "SELECT THEME · BUILT-IN",
+        ThemeCategory::Matugen => "MATUGEN · WALLPAPER SYNC",
+        ThemeCategory::Caelestia => "CAELESTIA · SHELL SYNC",
+        ThemeCategory::Pywal => "PYWAL · WAL CACHE SYNC",
+        ThemeCategory::Ansi => "TERMINAL ANSI · NATIVE",
+    };
+    let right_hdr_style = if right_focused {
+        Style::default()
+            .fg(p.accent_primary)
+            .bg(scrim)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.fg_muted).bg(scrim)
+    };
+    put_str(
+        buf,
+        rx,
+        header_y,
+        &format!(
+            "{}{right_hdr_title}",
+            if right_focused { "▸ " } else { "  " }
+        ),
+        right_hdr_style,
+        right_w,
+    );
+
+    let mut right_rects = Vec::new();
+    let item_start_y = popup.y + 3;
+    match active_cat {
+        ThemeCategory::Builtin => {
+            for (i, &preset) in ThemePreset::ALL.iter().enumerate() {
+                let y = item_start_y + i as u16;
+                if y >= div_y {
+                    break;
+                }
+                let is_sel = i == app.theme_picker_item;
+                let arrow = if is_sel {
+                    if right_focused { "▸ " } else { "• " }
+                } else {
+                    "  "
+                };
+                let (c1, c2) = preset_accents(preset);
+                let name_style = if is_sel {
+                    Style::default()
+                        .fg(p.accent_primary)
+                        .bg(scrim)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.fg_primary).bg(scrim)
+                };
+                put_str(buf, rx, y, arrow, name_style, 2);
+                put_str(
+                    buf,
+                    rx + 2,
+                    y,
+                    "██",
+                    Style::default().fg(Color::Rgb(c1.0, c1.1, c1.2)).bg(scrim),
+                    2,
+                );
+                put_str(
+                    buf,
+                    rx + 5,
+                    y,
+                    "██",
+                    Style::default().fg(Color::Rgb(c2.0, c2.1, c2.2)).bg(scrim),
+                    2,
+                );
+                let label_part = if preset == ThemePreset::OceanBlue {
+                    format!("{} (default)", preset.label())
+                } else {
+                    preset.label().to_string()
+                };
+                put_str(buf, rx + 8, y, &label_part, name_style, 24);
+                let tag_x = rx + 32;
+                let avail_tag = (rx + right_w).saturating_sub(tag_x);
+                if avail_tag >= 8 {
+                    put_str(
+                        buf,
+                        tag_x,
+                        y,
+                        preset.tagline(),
+                        Style::default().fg(p.fg_muted).bg(scrim),
+                        avail_tag,
+                    );
+                }
+                right_rects.push((
+                    i,
+                    Rect {
+                        x: split_x + 1,
+                        y,
+                        width: right_col_w,
+                        height: 1,
+                    },
+                ));
+            }
+            let tip_y = item_start_y + ThemePreset::ALL.len() as u16 + 1;
+            if tip_y < div_y {
+                put_str(
+                    buf,
+                    rx,
+                    tip_y,
+                    "Tip: [←→] switch pane · [g] toggle glass · [Enter] save",
+                    Style::default().fg(p.fg_dim).bg(scrim),
+                    right_w,
+                );
+            }
+        }
+        ThemeCategory::Matugen | ThemeCategory::Caelestia | ThemeCategory::Pywal => {
+            if let Some(src) = active_cat.watcher_source() {
+                let opts = ["Auto-Sync Live (Glass)", "Auto-Sync Live (Solid)"];
+                for (i, opt_label) in opts.iter().enumerate() {
+                    let y = item_start_y + i as u16;
+                    if y >= div_y {
+                        break;
+                    }
+                    let is_sel = i == app.theme_picker_item;
+                    let arrow = if is_sel {
+                        if right_focused { "▸ " } else { "• " }
+                    } else {
+                        "  "
+                    };
+                    let st = if is_sel {
+                        Style::default()
+                            .fg(p.accent_primary)
+                            .bg(scrim)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(p.fg_primary).bg(scrim)
+                    };
+                    put_str(buf, rx, y, &format!("{arrow}{opt_label}"), st, right_w);
+                    right_rects.push((
+                        i,
+                        Rect {
+                            x: split_x + 1,
+                            y,
+                            width: right_col_w,
+                            height: 1,
+                        },
+                    ));
+                }
+
+                let override_path = if app.config.theme.watcher_source == src {
+                    app.config.theme.watcher_path.as_deref()
+                } else {
+                    None
+                };
+                let insp = inspect_watcher_source(src, override_path);
+                let info_y = item_start_y + 3;
+                if info_y < div_y {
+                    let (status_txt, status_col) = if insp.found {
+                        ("Status: ● Detected (live auto-reload)", p.success)
+                    } else {
+                        ("Status: ○ File not found (uses preset fallback)", p.warning)
+                    };
+                    put_str(
+                        buf,
+                        rx,
+                        info_y,
+                        status_txt,
+                        Style::default().fg(status_col).bg(scrim),
+                        right_w,
+                    );
+                }
+                if info_y + 1 < div_y {
+                    let path_txt = format!(
+                        "File:   {}",
+                        compact_display_path(&insp.path, right_w.saturating_sub(8) as usize)
+                    );
+                    put_str(
+                        buf,
+                        rx,
+                        info_y + 1,
+                        &path_txt,
+                        Style::default().fg(p.fg_muted).bg(scrim),
+                        right_w,
+                    );
+                }
+                if info_y + 3 < div_y {
+                    if let Some((c1, c2)) = insp.accents {
+                        put_str(
+                            buf,
+                            rx,
+                            info_y + 3,
+                            "Colors: ",
+                            Style::default().fg(p.fg_muted).bg(scrim),
+                            8,
+                        );
+                        put_str(
+                            buf,
+                            rx + 8,
+                            info_y + 3,
+                            "██",
+                            Style::default().fg(Color::Rgb(c1.0, c1.1, c1.2)).bg(scrim),
+                            2,
+                        );
+                        put_str(
+                            buf,
+                            rx + 11,
+                            info_y + 3,
+                            &format!("#{:02x}{:02x}{:02x}", c1.0, c1.1, c1.2),
+                            Style::default().fg(p.fg_secondary).bg(scrim),
+                            9,
+                        );
+                        if right_w >= 32 {
+                            put_str(
+                                buf,
+                                rx + 21,
+                                info_y + 3,
+                                "██",
+                                Style::default().fg(Color::Rgb(c2.0, c2.1, c2.2)).bg(scrim),
+                                2,
+                            );
+                            put_str(
+                                buf,
+                                rx + 24,
+                                info_y + 3,
+                                &format!("#{:02x}{:02x}{:02x}", c2.0, c2.1, c2.2),
+                                Style::default().fg(p.fg_secondary).bg(scrim),
+                                9,
+                            );
+                        }
+                    } else {
+                        put_str(
+                            buf,
+                            rx,
+                            info_y + 3,
+                            &format!("Run {} to generate palette colors.", src.label()),
+                            Style::default().fg(p.fg_dim).bg(scrim),
+                            right_w,
+                        );
+                    }
+                }
+                if info_y + 5 < div_y {
+                    put_str(
+                        buf,
+                        rx,
+                        info_y + 5,
+                        "Changes apply immediately & watch file updates live.",
+                        Style::default().fg(p.fg_dim).bg(scrim),
+                        right_w,
+                    );
+                }
+            }
+        }
+        ThemeCategory::Ansi => {
+            if item_start_y < div_y {
+                let arrow = if right_focused { "▸ " } else { "• " };
+                let st = Style::default()
+                    .fg(p.accent_primary)
+                    .bg(scrim)
+                    .add_modifier(Modifier::BOLD);
+                put_str(
+                    buf,
+                    rx,
+                    item_start_y,
+                    &format!("{arrow}Native Terminal ANSI (16-color)"),
+                    st,
+                    right_w,
+                );
+                right_rects.push((
+                    0,
+                    Rect {
+                        x: split_x + 1,
+                        y: item_start_y,
+                        width: right_col_w,
+                        height: 1,
+                    },
+                ));
+            }
+            if item_start_y + 2 < div_y {
+                put_str(
+                    buf,
+                    rx,
+                    item_start_y + 2,
+                    "Palette:",
+                    Style::default().fg(p.fg_muted).bg(scrim),
+                    8,
+                );
+                let ansi_cols = [
+                    Color::Cyan,
+                    Color::Blue,
+                    Color::Green,
+                    Color::Yellow,
+                    Color::Red,
+                    Color::Magenta,
+                ];
+                for (ci, col) in ansi_cols.iter().enumerate() {
+                    let sx = rx + 9 + (ci as u16) * 3;
+                    if sx + 2 <= rx + right_w {
+                        put_str(
+                            buf,
+                            sx,
+                            item_start_y + 2,
+                            "██",
+                            Style::default().fg(*col).bg(scrim),
+                            2,
+                        );
+                    }
+                }
+            }
+            if item_start_y + 4 < div_y {
+                put_str(
+                    buf,
+                    rx,
+                    item_start_y + 4,
+                    "Inherits your Kitty / terminal ANSI 0-15 palette.",
+                    Style::default().fg(p.fg_secondary).bg(scrim),
+                    right_w,
+                );
+            }
+        }
+    }
+    app.theme_right_rects = right_rects;
+
+    // Live active palette footer strip
+    let mut fx = popup.x + 2;
+    let max_fx = popup.x + popup.width.saturating_sub(2);
+    let mut put_foot = |txt: &str, st: Style| {
+        let len = txt.chars().count() as u16;
+        if fx + len <= max_fx {
+            put_str(buf, fx, footer_y, txt, st, len);
+            fx += len;
+        }
+    };
+    put_foot("Preview: ", Style::default().fg(p.fg_muted).bg(scrim));
+    put_foot("██", Style::default().fg(p.accent_primary).bg(scrim));
+    put_foot(" accent  ", Style::default().fg(p.fg_secondary).bg(scrim));
+    put_foot("██", Style::default().fg(p.accent_secondary).bg(scrim));
+    put_foot(
+        " secondary  ",
+        Style::default().fg(p.fg_secondary).bg(scrim),
+    );
+    put_foot("██", Style::default().fg(p.success).bg(scrim));
+    put_foot(" ok  ", Style::default().fg(p.fg_secondary).bg(scrim));
+    put_foot("██", Style::default().fg(p.warning).bg(scrim));
+    put_foot(" list  ", Style::default().fg(p.fg_secondary).bg(scrim));
+    put_foot("██", Style::default().fg(p.error).bg(scrim));
+    put_foot(" err  ", Style::default().fg(p.fg_secondary).bg(scrim));
+    let glass_tag = if app.config.theme.glass {
+        "[g] Glass: ON"
+    } else {
+        "[g] Glass: OFF"
+    };
+    let glass_w = glass_tag.chars().count() as u16;
+    if fx + glass_w < max_fx {
+        put_str(
+            buf,
+            max_fx.saturating_sub(glass_w),
+            footer_y,
+            glass_tag,
+            Style::default().fg(p.fg_muted).bg(scrim),
+            glass_w,
         );
     }
 }

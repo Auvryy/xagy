@@ -9,8 +9,8 @@ use xagy::acp::protocol::{SessionUpdate, ToolCallData, ToolContentBlock};
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
 use xagy::app::actions::{handle_key_event, handle_mouse_event, handle_paste_event};
 use xagy::app::models::ModelPickerFocus;
-use xagy::app::state::{ActiveModal, AppState, Focus, SidebarTab, Turn};
-use xagy::config::{Config, DiffStyle, ThemeMode};
+use xagy::app::state::{ActiveModal, AppState, Focus, SidebarTab, ThemePickerPane, Turn};
+use xagy::config::{Config, DiffStyle, ThemeMode, ThemePreset, WatcherSource};
 use xagy::ui;
 use xagy::ui::clipboard::decode_image_attachment;
 
@@ -31,6 +31,7 @@ async fn setup_demo_app() -> (
     app.is_demo = true;
     app.orch_settings_path = None;
     app.last_model_path = None;
+    app.config_save_path = None;
     app.apply_session_init(sess, false);
     app.session_title = "Demo: Structured ACP TUI".to_string();
     app.workspace_files = vec![
@@ -307,6 +308,7 @@ async fn composer_supports_multiline_and_file_picker() {
 #[tokio::test]
 async fn empty_session_renders_minimal_welcome_across_sizes() {
     let mut app = AppState::new(Config::default(), "/tmp".to_string());
+    app.config_save_path = None;
     app.agent_name = "Antigravity ACP Server".to_string();
     assert!(
         !app.is_animating(),
@@ -844,6 +846,7 @@ async fn image_attachment_inline_preview_modal_removal_and_acp_delivery() {
     app.is_demo = true;
     app.orch_settings_path = None;
     app.last_model_path = None;
+    app.config_save_path = None;
     app.apply_session_init(sess, false);
     while let Ok(ev) = rx.try_recv() {
         app.handle_backend_event(ev);
@@ -1452,4 +1455,150 @@ async fn usage_modal_shows_countdown_never_overflows_and_keeps_cached_bars_while
     assert!(txt.contains("resets in "));
     assert!(txt.contains("refreshing"));
     assert!(!txt.contains("2030-12-"));
+}
+
+#[tokio::test]
+async fn theme_picker_two_pane_preview_cancel_persist_and_sync() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+
+    // 1. Default theme is clean Ocean Blue
+    assert_eq!(app.config.theme.mode, ThemeMode::Dark);
+    assert_eq!(app.config.theme.preset, ThemePreset::OceanBlue);
+    assert_eq!(app.palette.accent_primary_rgb, (108, 178, 255));
+
+    // 2. Open two-pane theme picker via Alt+T
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::ThemePicker);
+    assert_eq!(app.theme_picker_pane, ThemePickerPane::Left);
+
+    let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let screen = buffer_to_string(&term);
+    assert!(screen.contains("Themes"));
+    assert!(screen.contains("Matugen"));
+    assert!(screen.contains("Caelestia"));
+    assert!(screen.contains("Ocean Blue"));
+    assert!(screen.contains("Tokyo Night"));
+    assert!(screen.contains("Glacial Mint"));
+
+    // 3. Move to right pane and preview Tokyo Night, then Esc cancels & reverts
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.theme_picker_pane, ThemePickerPane::Right);
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.config.theme.preset, ThemePreset::TokyoNight);
+    assert_eq!(app.palette.accent_primary_rgb, (122, 162, 247));
+
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(app.config.theme.preset, ThemePreset::OceanBlue);
+    assert_eq!(app.palette.accent_primary_rgb, (108, 178, 255));
+
+    // 4. Open via /theme slash command, select Tokyo Night, press Enter -> persists to config.toml
+    let dir = std::env::temp_dir().join(format!("xagy-theme-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tmp_cfg = dir.join("config.toml");
+    app.config_save_path = Some(tmp_cfg.clone());
+
+    for ch in "/theme".chars() {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        )
+        .await;
+    }
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::ThemePicker);
+
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(app.config.theme.preset, ThemePreset::TokyoNight);
+    let loaded = Config::load_from(&tmp_cfg).unwrap();
+    assert_eq!(loaded.theme.preset, ThemePreset::TokyoNight);
+    assert_eq!(loaded.theme.mode, ThemeMode::Dark);
+
+    // 5. Open via Alt+T, focus Matugen then Caelestia on Left pane, press Enter -> Watcher sync
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.theme_picker_pane, ThemePickerPane::Left);
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.config.theme.mode, ThemeMode::Watcher);
+    assert_eq!(app.config.theme.watcher_source, WatcherSource::Matugen);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let matugen_screen = buffer_to_string(&term);
+    assert!(matugen_screen.contains("MATUGEN"));
+
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.config.theme.watcher_source, WatcherSource::Caelestia);
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(app.config.theme.mode, ThemeMode::Watcher);
+    assert_eq!(app.config.theme.watcher_source, WatcherSource::Caelestia);
+    assert!(app.theme_watcher_dirty);
+
+    let saved = Config::load_from(&tmp_cfg).unwrap();
+    assert_eq!(saved.theme.mode, ThemeMode::Watcher);
+    assert_eq!(saved.theme.watcher_source, WatcherSource::Caelestia);
+    let _ = std::fs::remove_dir_all(&dir);
 }

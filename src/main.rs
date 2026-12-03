@@ -236,11 +236,6 @@ async fn main() -> Result<()> {
         let _ = files_tx.send(files);
     });
 
-    // Optional Tier 3 accent watcher
-    let (theme_tx, mut theme_rx) = mpsc::unbounded_channel::<()>();
-    let watcher_path = config.theme.resolved_watcher_path();
-    let _accent_watcher = AccentWatcher::start(&watcher_path, theme_tx);
-
     // Terminal setup with panic-safe cleanup
     install_panic_hook();
     let mut terminal = setup_terminal()?;
@@ -251,7 +246,6 @@ async fn main() -> Result<()> {
         &backend,
         &mut backend_rx,
         &mut files_rx,
-        &mut theme_rx,
         &mut ui_rx,
     )
     .await;
@@ -266,9 +260,11 @@ async fn run_event_loop(
     backend: &Arc<dyn AcpBackend>,
     backend_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
     files_rx: &mut mpsc::UnboundedReceiver<Vec<String>>,
-    theme_rx: &mut mpsc::UnboundedReceiver<()>,
     ui_rx: &mut mpsc::UnboundedReceiver<UiAsyncEvent>,
 ) -> Result<()> {
+    let (theme_tx, mut theme_rx) = mpsc::unbounded_channel::<()>();
+    let mut _accent_watcher =
+        AccentWatcher::start(&app.config.theme.resolved_watcher_path(), theme_tx.clone());
     let mut reader = EventStream::new();
     let mut last_tick = Instant::now();
     let mut dirty = true;
@@ -276,6 +272,11 @@ async fn run_event_loop(
     let mut kitty_resized = false;
 
     loop {
+        if app.theme_watcher_dirty {
+            app.theme_watcher_dirty = false;
+            _accent_watcher =
+                AccentWatcher::start(&app.config.theme.resolved_watcher_path(), theme_tx.clone());
+        }
         if dirty {
             // DEC Mode 2026 Synchronized Output prevents cursor strobe & tearing in Kitty
             let _ = io::stdout().write_all(b"\x1b[?2026h");

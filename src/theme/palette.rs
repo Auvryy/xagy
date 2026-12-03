@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ratatui::style::Color;
 use serde_json::Value;
 
-use crate::config::{ThemeConfig, ThemeMode, WatcherSource};
+use crate::config::{ThemeConfig, ThemeMode, ThemePreset, WatcherSource};
 use crate::theme::contrast::{ensure_contrast, lerp_rgb, parse_hex_rgb, rgb};
 
 pub type RgbTuple = (u8, u8, u8);
@@ -60,25 +61,80 @@ pub struct ThemePalette {
     pub thinking_border: Color,
 }
 
+#[derive(Debug, Clone)]
+pub struct WatcherInspection {
+    pub path: PathBuf,
+    pub found: bool,
+    pub accents: Option<(RgbTuple, RgbTuple)>,
+}
+
+pub fn preset_accents(preset: ThemePreset) -> (RgbTuple, RgbTuple) {
+    match preset {
+        ThemePreset::OceanBlue => ((108, 178, 255), (164, 208, 255)),
+        ThemePreset::TokyoNight => ((122, 162, 247), (187, 154, 247)),
+        ThemePreset::Catppuccin => ((137, 180, 250), (203, 166, 247)),
+        ThemePreset::Nord => ((136, 192, 208), (129, 161, 193)),
+        ThemePreset::GlacialMint => ((132, 242, 226), (190, 218, 252)),
+        ThemePreset::RosePine => ((196, 167, 231), (235, 188, 186)),
+        ThemePreset::Gruvbox => ((131, 165, 152), (250, 189, 47)),
+        ThemePreset::Emerald => ((110, 231, 183), (147, 197, 253)),
+    }
+}
+
+pub fn inspect_watcher_source(
+    source: WatcherSource,
+    override_path: Option<&Path>,
+) -> WatcherInspection {
+    let path = override_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| source.detect_path());
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return WatcherInspection {
+            path,
+            found: false,
+            accents: None,
+        };
+    };
+    let panel_bg = (30, 36, 50);
+    let accents = extract_accents(source, &raw).map(|(p, s)| {
+        (
+            ensure_contrast(p, panel_bg, 5.5),
+            ensure_contrast(s, panel_bg, 5.0),
+        )
+    });
+    WatcherInspection {
+        path,
+        found: true,
+        accents,
+    }
+}
+
 impl ThemePalette {
     pub fn from_config(cfg: &ThemeConfig) -> Self {
         match cfg.mode {
-            ThemeMode::Dark => Self::dark(cfg.glass),
+            ThemeMode::Dark => Self::from_preset(cfg.preset, cfg.glass),
             ThemeMode::Ansi => Self::ansi(),
             ThemeMode::Watcher => {
                 let path = cfg.resolved_watcher_path();
-                Self::from_watcher_file(cfg.glass, cfg.watcher_source, &path)
+                Self::from_watcher_file_with_preset(
+                    cfg.preset,
+                    cfg.glass,
+                    cfg.watcher_source,
+                    &path,
+                )
             }
         }
     }
 
-    /// Tier 1: Serene, minimalist Glacial Mint-Cyan + Frost Silver palette with true
-    /// glass transparency (`Color::Reset`) by default and lifted foreground legibility.
+    /// Tier 1: Default Ocean Blue glass theme (`Color::Reset` surfaces by default).
     pub fn dark(glass: bool) -> Self {
+        Self::from_preset(ThemePreset::OceanBlue, glass)
+    }
+
+    pub fn from_preset(preset: ThemePreset, glass: bool) -> Self {
         let solid_bg_rgb = (20, 24, 34);
         let bg_panel_rgb = (30, 36, 50);
-        let accent_primary_rgb = (132, 242, 226);
-        let accent_secondary_rgb = (190, 218, 252);
+        let (accent_primary_rgb, accent_secondary_rgb) = preset_accents(preset);
         let error_rgb = (252, 134, 134);
 
         let bg_surface = if glass {
@@ -189,7 +245,16 @@ impl ThemePalette {
     /// Tier 3: Pulls 1-2 contrast-clamped accents from caelestia / matugen / pywal while keeping
     /// luminous typography, code blocks, diffs, and glass transparency readable.
     pub fn from_watcher_file(glass: bool, source: WatcherSource, path: &Path) -> Self {
-        let mut base = Self::dark(glass);
+        Self::from_watcher_file_with_preset(ThemePreset::OceanBlue, glass, source, path)
+    }
+
+    pub fn from_watcher_file_with_preset(
+        preset: ThemePreset,
+        glass: bool,
+        source: WatcherSource,
+        path: &Path,
+    ) -> Self {
+        let mut base = Self::from_preset(preset, glass);
         base.mode = ThemeMode::Watcher;
         let Ok(raw) = fs::read_to_string(path) else {
             return base;
@@ -206,6 +271,7 @@ impl ThemePalette {
         base.accent_primary = rgb(clamped_primary);
         base.accent_secondary = rgb(clamped_secondary);
         base.border_focus = rgb(clamped_primary);
+        base.info = rgb(clamped_secondary);
         base.diff_hunk_fg = rgb(clamped_secondary);
         base
     }
@@ -223,9 +289,32 @@ impl ThemePalette {
 }
 
 pub fn extract_accents(source: WatcherSource, raw: &str) -> Option<(RgbTuple, RgbTuple)> {
-    let val: Value = serde_json::from_str(raw).ok()?;
     match source {
+        WatcherSource::Matugen => {
+            if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                let p = val
+                    .pointer("/colors/dark/primary")
+                    .or_else(|| val.pointer("/colors/primary/dark"))
+                    .or_else(|| val.pointer("/colors/primary"))
+                    .or_else(|| val.get("primary"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_hex_rgb);
+                if let Some(p) = p {
+                    let s = val
+                        .pointer("/colors/dark/secondary")
+                        .or_else(|| val.pointer("/colors/secondary/dark"))
+                        .or_else(|| val.pointer("/colors/secondary"))
+                        .or_else(|| val.get("secondary"))
+                        .and_then(Value::as_str)
+                        .and_then(parse_hex_rgb)
+                        .unwrap_or(p);
+                    return Some((p, s));
+                }
+            }
+            extract_matugen_text_accents(raw)
+        }
         WatcherSource::Caelestia => {
+            let val: Value = serde_json::from_str(raw).ok()?;
             let cols = val.get("colours")?;
             let p = cols
                 .get("primary")
@@ -240,25 +329,8 @@ pub fn extract_accents(source: WatcherSource, raw: &str) -> Option<(RgbTuple, Rg
                 .unwrap_or(p);
             Some((p, s))
         }
-        WatcherSource::Matugen => {
-            let p = val
-                .pointer("/colors/dark/primary")
-                .or_else(|| val.pointer("/colors/primary/dark"))
-                .or_else(|| val.pointer("/colors/primary"))
-                .or_else(|| val.get("primary"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_rgb)?;
-            let s = val
-                .pointer("/colors/dark/secondary")
-                .or_else(|| val.pointer("/colors/secondary/dark"))
-                .or_else(|| val.pointer("/colors/secondary"))
-                .or_else(|| val.get("secondary"))
-                .and_then(Value::as_str)
-                .and_then(parse_hex_rgb)
-                .unwrap_or(p);
-            Some((p, s))
-        }
         WatcherSource::Pywal => {
+            let val: Value = serde_json::from_str(raw).ok()?;
             let p = val
                 .pointer("/colors/color4")
                 .or_else(|| val.pointer("/special/cursor"))
@@ -273,6 +345,74 @@ pub fn extract_accents(source: WatcherSource, raw: &str) -> Option<(RgbTuple, Rg
             Some((p, s))
         }
     }
+}
+
+fn extract_matugen_text_accents(raw: &str) -> Option<(RgbTuple, RgbTuple)> {
+    let mut map: HashMap<String, RgbTuple> = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('#')
+        {
+            continue;
+        }
+        let parsed = if let Some(rest) = trimmed.strip_prefix("@define-color") {
+            let mut parts = rest.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some(name), Some(val)) => Some((name, val)),
+                _ => None,
+            }
+        } else if let Some(rest) = trimmed.strip_prefix('$') {
+            rest.split_once(':').map(|(k, v)| (k.trim(), v.trim()))
+        } else if let Some(rest) = trimmed.strip_prefix("--") {
+            rest.split_once(':').map(|(k, v)| (k.trim(), v.trim()))
+        } else if let Some((k, v)) = trimmed.split_once('=') {
+            Some((k.trim(), v.trim()))
+        } else {
+            None
+        };
+
+        if let Some((name, val)) = parsed {
+            let hex = val
+                .trim_end_matches(';')
+                .trim_end_matches(',')
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if let Some(c) = parse_hex_rgb(hex) {
+                map.insert(name.to_ascii_lowercase(), c);
+            }
+        }
+    }
+
+    let primary_keys = [
+        "primary",
+        "accent",
+        "main-blue",
+        "blue",
+        "cyan",
+        "purple",
+        "color4",
+    ];
+    let secondary_keys = [
+        "tertiary",
+        "secondary",
+        "cyan",
+        "purple",
+        "orange",
+        "blue",
+        "color6",
+    ];
+    let p = primary_keys.iter().find_map(|k| map.get(*k).copied())?;
+    let s = secondary_keys
+        .iter()
+        .filter_map(|k| map.get(*k).copied())
+        .find(|&c| c != p)
+        .or_else(|| secondary_keys.iter().find_map(|k| map.get(*k).copied()))
+        .unwrap_or(p);
+    Some((p, s))
 }
 
 #[cfg(test)]
@@ -322,5 +462,42 @@ mod tests {
         assert!(p.is_ansi);
         assert_eq!(p.bg_base, Color::Reset);
         assert_eq!(p.fg_primary, Color::Reset);
+    }
+
+    #[test]
+    fn default_theme_is_ocean_blue() {
+        let p = ThemePalette::dark(true);
+        assert_eq!(p.accent_primary_rgb, (108, 178, 255));
+        assert_eq!(p.accent_secondary_rgb, (164, 208, 255));
+    }
+
+    #[test]
+    fn all_theme_presets_have_high_contrast() {
+        for preset in ThemePreset::ALL {
+            let p = ThemePalette::from_preset(preset, false);
+            assert!(
+                contrast_ratio(p.accent_primary_rgb, p.bg_panel_rgb) >= 4.5,
+                "preset {:?} primary contrast too low",
+                preset
+            );
+            assert!(
+                contrast_ratio(p.accent_secondary_rgb, p.bg_panel_rgb) >= 4.5,
+                "preset {:?} secondary contrast too low",
+                preset
+            );
+        }
+    }
+
+    #[test]
+    fn matugen_css_and_scss_accents_parse() {
+        let css = "@define-color background #121318;\n@define-color main-blue #b6c4ff;\n@define-color cyan #e3bada;\n";
+        let (p, s) = extract_accents(WatcherSource::Matugen, css).unwrap();
+        assert_eq!(p, (0xb6, 0xc4, 0xff));
+        assert_eq!(s, (0xe3, 0xba, 0xda));
+
+        let scss = "$background: #121318;\n$primary: #a8c7fa;\n";
+        let (p2, s2) = extract_accents(WatcherSource::Matugen, scss).unwrap();
+        assert_eq!(p2, (0xa8, 0xc7, 0xfa));
+        assert_eq!(s2, (0xa8, 0xc7, 0xfa));
     }
 }

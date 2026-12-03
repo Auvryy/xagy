@@ -341,7 +341,7 @@ pub fn render_composer(
     };
     draw_hline(chunks[2], frame.buffer_mut(), p.divider, bg, None);
     let legend = format!(
-        "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · C-S-V paste · /usage · /settings · Tab inspector · ? help"
+        "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · /theme · /usage · /settings · Tab inspector · ? help"
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(

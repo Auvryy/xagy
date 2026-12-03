@@ -15,7 +15,9 @@ use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
     find_active_position, group_models, load_agy_orchestrator_settings, xagy_last_model_path,
 };
-use crate::config::{Config, DiffStyle, VisualizerMode};
+use crate::config::{
+    Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, VisualizerMode, WatcherSource,
+};
 use crate::diff::DiffDocument;
 use crate::markdown::{CodeBlock, render_markdown};
 use crate::theme::ThemePalette;
@@ -98,11 +100,74 @@ pub enum ActiveModal {
     PermissionPrompt,
     ModelPicker,
     ModePicker,
+    ThemePicker,
     Help,
     ImagePreview,
     UsageModal,
     SettingsModal,
     InfoModal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePickerPane {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeCategory {
+    Builtin,
+    Matugen,
+    Caelestia,
+    Pywal,
+    Ansi,
+}
+
+impl ThemeCategory {
+    pub const ALL: [Self; 5] = [
+        Self::Builtin,
+        Self::Matugen,
+        Self::Caelestia,
+        Self::Pywal,
+        Self::Ansi,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Builtin => "Themes",
+            Self::Matugen => "Matugen",
+            Self::Caelestia => "Caelestia",
+            Self::Pywal => "Pywal",
+            Self::Ansi => "Terminal ANSI",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Builtin => "Built-in palettes",
+            Self::Matugen => "Wallpaper sync",
+            Self::Caelestia => "Shell scheme sync",
+            Self::Pywal => "Wal cache sync",
+            Self::Ansi => "16-color native",
+        }
+    }
+
+    pub fn right_item_count(self) -> usize {
+        match self {
+            Self::Builtin => ThemePreset::ALL.len(),
+            Self::Matugen | Self::Caelestia | Self::Pywal => 2,
+            Self::Ansi => 1,
+        }
+    }
+
+    pub fn watcher_source(self) -> Option<WatcherSource> {
+        match self {
+            Self::Matugen => Some(WatcherSource::Matugen),
+            Self::Caelestia => Some(WatcherSource::Caelestia),
+            Self::Pywal => Some(WatcherSource::Pywal),
+            Self::Builtin | Self::Ansi => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,6 +577,15 @@ pub struct AppState {
     pub preview_modal_rect: Option<Rect>,
     pub preview_remove_rect: Option<Rect>,
     pub preview_close_rect: Option<Rect>,
+    pub config_save_path: Option<std::path::PathBuf>,
+    pub theme_watcher_dirty: bool,
+    pub theme_picker_pane: ThemePickerPane,
+    pub theme_picker_category: usize,
+    pub theme_picker_item: usize,
+    pub theme_picker_backup: Option<ThemeConfig>,
+    pub theme_modal_rect: Option<Rect>,
+    pub theme_left_rects: Vec<(usize, Rect)>,
+    pub theme_right_rects: Vec<(usize, Rect)>,
 }
 
 impl AppState {
@@ -615,6 +689,15 @@ impl AppState {
             preview_modal_rect: None,
             preview_remove_rect: None,
             preview_close_rect: None,
+            config_save_path: Some(Config::config_path()),
+            theme_watcher_dirty: false,
+            theme_picker_pane: ThemePickerPane::Left,
+            theme_picker_category: 0,
+            theme_picker_item: 0,
+            theme_picker_backup: None,
+            theme_modal_rect: None,
+            theme_left_rects: Vec::new(),
+            theme_right_rects: Vec::new(),
         }
     }
 
@@ -732,6 +815,12 @@ impl AppState {
             .join("\n")
     }
 
+    pub fn save_config(&self) {
+        if let Some(ref p) = self.config_save_path {
+            let _ = self.config.save_to(p);
+        }
+    }
+
     pub fn cycle_theme_mode(&mut self) {
         self.config.theme.mode = self.config.theme.mode.next();
         self.reload_theme();
@@ -741,12 +830,85 @@ impl AppState {
     pub fn toggle_glass(&mut self) {
         self.config.theme.glass = !self.config.theme.glass;
         self.reload_theme();
+        self.save_config();
         let label = if self.palette.glass {
             "Glass transparency ON"
         } else {
             "Solid deep-space void"
         };
         self.set_toast(label);
+    }
+
+    pub fn open_theme_picker(&mut self) {
+        self.theme_picker_backup = Some(self.config.theme.clone());
+        self.theme_picker_category = match self.config.theme.mode {
+            ThemeMode::Dark => 0,
+            ThemeMode::Watcher => match self.config.theme.watcher_source {
+                WatcherSource::Matugen => 1,
+                WatcherSource::Caelestia => 2,
+                WatcherSource::Pywal => 3,
+            },
+            ThemeMode::Ansi => 4,
+        };
+        self.sync_theme_picker_item_for_category();
+        self.theme_picker_pane = ThemePickerPane::Left;
+        self.modal = ActiveModal::ThemePicker;
+    }
+
+    pub fn sync_theme_picker_item_for_category(&mut self) {
+        let cat = ThemeCategory::ALL[self.theme_picker_category.min(ThemeCategory::ALL.len() - 1)];
+        self.theme_picker_item = match cat {
+            ThemeCategory::Builtin => ThemePreset::ALL
+                .iter()
+                .position(|&p| p == self.config.theme.preset)
+                .unwrap_or(0),
+            ThemeCategory::Matugen | ThemeCategory::Caelestia | ThemeCategory::Pywal => {
+                if self.config.theme.glass { 0 } else { 1 }
+            }
+            ThemeCategory::Ansi => 0,
+        };
+    }
+
+    pub fn preview_theme_picker_selection(&mut self) {
+        let cat = ThemeCategory::ALL[self.theme_picker_category.min(ThemeCategory::ALL.len() - 1)];
+        match cat {
+            ThemeCategory::Builtin => {
+                let idx = self.theme_picker_item.min(ThemePreset::ALL.len() - 1);
+                self.config.theme.mode = ThemeMode::Dark;
+                self.config.theme.preset = ThemePreset::ALL[idx];
+            }
+            ThemeCategory::Matugen | ThemeCategory::Caelestia | ThemeCategory::Pywal => {
+                if let Some(src) = cat.watcher_source() {
+                    if self.config.theme.watcher_source != src {
+                        self.config.theme.watcher_path = None;
+                    }
+                    self.config.theme.mode = ThemeMode::Watcher;
+                    self.config.theme.watcher_source = src;
+                    self.config.theme.glass = self.theme_picker_item == 0;
+                }
+            }
+            ThemeCategory::Ansi => {
+                self.config.theme.mode = ThemeMode::Ansi;
+            }
+        }
+        self.reload_theme();
+    }
+
+    pub fn commit_theme_picker(&mut self) {
+        self.preview_theme_picker_selection();
+        self.theme_picker_backup = None;
+        self.theme_watcher_dirty = true;
+        self.save_config();
+        self.modal = ActiveModal::None;
+        self.set_toast(format!("Theme: {}", self.config.theme.display_label()));
+    }
+
+    pub fn cancel_theme_picker(&mut self) {
+        if let Some(prev) = self.theme_picker_backup.take() {
+            self.config.theme = prev;
+            self.reload_theme();
+        }
+        self.modal = ActiveModal::None;
     }
 
     pub fn open_model_picker(&mut self, initial_query: &str) {
@@ -1292,7 +1454,7 @@ impl AppState {
             },
             SlashCommandItem {
                 name: "theme".to_string(),
-                description: "Cycle theme tier (dark / ansi / watcher)".to_string(),
+                description: "Open Theme & Matugen/Caelestia Sync Picker (Alt+T)".to_string(),
                 is_local: true,
             },
             SlashCommandItem {

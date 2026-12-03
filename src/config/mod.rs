@@ -33,6 +33,59 @@ impl ThemeMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePreset {
+    #[default]
+    OceanBlue,
+    TokyoNight,
+    Catppuccin,
+    Nord,
+    GlacialMint,
+    RosePine,
+    Gruvbox,
+    Emerald,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 8] = [
+        Self::OceanBlue,
+        Self::TokyoNight,
+        Self::Catppuccin,
+        Self::Nord,
+        Self::GlacialMint,
+        Self::RosePine,
+        Self::Gruvbox,
+        Self::Emerald,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OceanBlue => "Ocean Blue",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Catppuccin => "Catppuccin Mocha",
+            Self::Nord => "Nord Frost",
+            Self::GlacialMint => "Glacial Mint",
+            Self::RosePine => "Rose Pine",
+            Self::Gruvbox => "Gruvbox Warm",
+            Self::Emerald => "Emerald Slate",
+        }
+    }
+
+    pub fn tagline(self) -> &'static str {
+        match self {
+            Self::OceanBlue => "Crisp default blue",
+            Self::TokyoNight => "Luminous indigo & lavender",
+            Self::Catppuccin => "Soft sapphire & mauve",
+            Self::Nord => "Arctic frost & slate blue",
+            Self::GlacialMint => "Bright mint-cyan neon",
+            Self::RosePine => "Muted iris & warm rose",
+            Self::Gruvbox => "Warm aqua & amber gold",
+            Self::Emerald => "Seafoam green & sky blue",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WatcherSource {
     #[default]
@@ -42,6 +95,14 @@ pub enum WatcherSource {
 }
 
 impl WatcherSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Caelestia => "Caelestia",
+            Self::Matugen => "Matugen",
+            Self::Pywal => "Pywal",
+        }
+    }
+
     pub fn default_path(self) -> PathBuf {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         match self {
@@ -54,6 +115,82 @@ impl WatcherSource {
                 .join("wal/colors.json"),
         }
     }
+
+    pub fn detect_path(self) -> PathBuf {
+        match self {
+            Self::Caelestia | Self::Pywal => self.default_path(),
+            Self::Matugen => detect_matugen_path().unwrap_or_else(|| self.default_path()),
+        }
+    }
+}
+
+fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else if raw == "~" {
+        home.to_path_buf()
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn detect_matugen_path() -> Option<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
+    let cache_dir = dirs::cache_dir().unwrap_or_else(|| home.join(".cache"));
+    let state_dir = dirs::state_dir().unwrap_or_else(|| home.join(".local/state"));
+
+    let json_candidates = [
+        config_dir.join("matugen/colors.json"),
+        cache_dir.join("matugen/colors.json"),
+        state_dir.join("matugen/colors.json"),
+    ];
+    if let Some(p) = json_candidates.into_iter().find(|p| p.exists()) {
+        return Some(p);
+    }
+
+    let matugen_toml = config_dir.join("matugen/config.toml");
+    if let Ok(raw) = fs::read_to_string(&matugen_toml)
+        && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+        && let Some(templates) = val.get("templates").and_then(|v| v.as_table())
+    {
+        let mut outs: Vec<PathBuf> = templates
+            .values()
+            .filter_map(|tpl| tpl.get("output_path").and_then(|v| v.as_str()))
+            .map(|s| expand_tilde(s, &home))
+            .filter(|p| p.exists())
+            .collect();
+        outs.sort_by_key(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext == "json" {
+                0
+            } else if name == "colors.css" {
+                1
+            } else if ext == "css" {
+                2
+            } else if ext == "scss" {
+                3
+            } else {
+                4
+            }
+        });
+        if let Some(best) = outs.into_iter().find(|p| {
+            matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("json" | "css" | "scss")
+            )
+        }) {
+            return Some(best);
+        }
+    }
+
+    let fallback_candidates = [
+        config_dir.join("colors/colors.css"),
+        config_dir.join("waybar/colors.css"),
+        config_dir.join("gtk-3.0/colors.css"),
+    ];
+    fallback_candidates.into_iter().find(|p| p.exists())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
@@ -131,10 +268,12 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
     pub mode: ThemeMode,
+    #[serde(default)]
+    pub preset: ThemePreset,
     #[serde(default = "default_true")]
     pub glass: bool,
     pub watcher_source: WatcherSource,
@@ -145,6 +284,7 @@ impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             mode: ThemeMode::Dark,
+            preset: ThemePreset::OceanBlue,
             glass: true,
             watcher_source: WatcherSource::Caelestia,
             watcher_path: None,
@@ -156,7 +296,15 @@ impl ThemeConfig {
     pub fn resolved_watcher_path(&self) -> PathBuf {
         self.watcher_path
             .clone()
-            .unwrap_or_else(|| self.watcher_source.default_path())
+            .unwrap_or_else(|| self.watcher_source.detect_path())
+    }
+
+    pub fn display_label(&self) -> String {
+        match self.mode {
+            ThemeMode::Dark => self.preset.label().to_string(),
+            ThemeMode::Ansi => "Terminal ANSI".to_string(),
+            ThemeMode::Watcher => format!("{} Sync", self.watcher_source.label()),
+        }
     }
 }
 
@@ -222,6 +370,17 @@ impl Config {
         Ok(parsed)
     }
 
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+        }
+        let body = toml::to_string_pretty(self).context("failed to serialize config TOML")?;
+        fs::write(path, body)
+            .with_context(|| format!("failed to write config to {}", path.display()))?;
+        Ok(())
+    }
+
     pub fn default_toml() -> String {
         r#"# xagy configuration (~/.config/xagy/config.toml)
 
@@ -233,13 +392,15 @@ dangerously_skip_permissions = false
 sandbox = false
 
 [theme]
-# "dark" (Glacial Mint-Cyan glass), "ansi" (terminal palette), or "watcher"
+# "dark" (built-in preset), "ansi" (terminal palette), or "watcher" (matugen / caelestia / pywal)
 mode = "dark"
+# Built-in preset when mode = "dark": "ocean-blue" (default), "tokyo-night", "catppuccin", "nord", "glacial-mint", "rose-pine", "gruvbox", "emerald"
+preset = "ocean-blue"
 # Transparent glass background by default ([g] / Ctrl+G toggles solid dark mode)
 glass = true
 # Accent watcher source when mode = "watcher": "caelestia", "matugen", or "pywal"
 watcher_source = "caelestia"
-# Optional override path for the accent JSON file:
+# Optional override path for the accent JSON/CSS file:
 # watcher_path = "/home/user/.local/state/caelestia/scheme.json"
 
 [ui]
@@ -266,6 +427,7 @@ mod tests {
         let parsed: Config = toml::from_str(&Config::default_toml()).expect("valid default toml");
         assert_eq!(parsed.backend.command, "agy");
         assert_eq!(parsed.theme.mode, ThemeMode::Dark);
+        assert_eq!(parsed.theme.preset, ThemePreset::OceanBlue);
         assert!(parsed.ui.sidebar_open);
         assert_eq!(parsed.ui.visualizer, VisualizerMode::Mini);
         assert_eq!(parsed.ui.diff_style, DiffStyle::Unified);
