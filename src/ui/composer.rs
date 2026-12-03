@@ -35,9 +35,60 @@ pub fn render_halfblock_pixels(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashHighlight {
+    Normal,
+    Valid,
+    Partial,
+    Typo,
+}
+
+pub fn style_composer_line(app: &AppState, row_idx: usize, line: &str) -> Vec<SlashHighlight> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut kinds = vec![SlashHighlight::Normal; chars.len()];
+    let mut i = 0usize;
+    while i < chars.len() {
+        let at_word_start = i == 0 || chars[i - 1].is_whitespace();
+        if chars[i] == '/' && at_word_start {
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '-' | '_'))
+            {
+                j += 1;
+            }
+            let followed_by_slash = j < chars.len() && chars[j] == '/';
+            if j > i + 1 && !followed_by_slash {
+                let token: String = chars[i + 1..j].iter().collect();
+                let kind = if app.is_valid_slash_command(&token) {
+                    Some(SlashHighlight::Valid)
+                } else if row_idx == 0 && i == 0 {
+                    if app.is_slash_command_prefix(&token) {
+                        Some(SlashHighlight::Partial)
+                    } else {
+                        Some(SlashHighlight::Typo)
+                    }
+                } else {
+                    None
+                };
+                if let Some(k) = kind {
+                    for slot in &mut kinds[i..j] {
+                        *slot = k;
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    kinds
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrappedLine {
     pub is_prompt_start: bool,
+    pub row_idx: usize,
+    pub char_start: usize,
     pub text: String,
 }
 
@@ -56,16 +107,20 @@ pub fn wrap_composer(
         let mut buf = String::new();
         let mut buf_w = 0usize;
         let mut is_first_wrap = true;
+        let mut seg_start = 0usize;
 
         for (char_idx, ch) in line.chars().enumerate() {
             let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
             if buf_w + ch_w > content_w && !buf.is_empty() {
                 visual.push(WrappedLine {
                     is_prompt_start: row_idx == 0 && is_first_wrap,
+                    row_idx,
+                    char_start: seg_start,
                     text: std::mem::take(&mut buf),
                 });
                 buf_w = 0;
                 is_first_wrap = false;
+                seg_start = char_idx;
             }
             if row_idx == cursor_row && char_idx == cursor_col {
                 cur_vis_row = visual.len();
@@ -82,6 +137,8 @@ pub fn wrap_composer(
 
         visual.push(WrappedLine {
             is_prompt_start: row_idx == 0 && is_first_wrap,
+            row_idx,
+            char_start: seg_start,
             text: buf,
         });
     }
@@ -89,6 +146,8 @@ pub fn wrap_composer(
     if visual.is_empty() {
         visual.push(WrappedLine {
             is_prompt_start: true,
+            row_idx: 0,
+            char_start: 0,
             text: String::new(),
         });
     }
@@ -175,43 +234,88 @@ pub fn render_composer(
         0
     };
 
-    let display_lines: Vec<Line<'static>> =
-        if !app.composer.has_text() && app.composer.images.is_empty() && !is_focused {
-            vec![Line::from(vec![
-                Span::styled("› ", Style::default().fg(p.fg_dim).bg(bg)),
-                Span::styled(
-                    "Press i to compose...",
-                    Style::default().fg(p.fg_dim).bg(bg),
-                ),
-            ])]
-        } else {
-            visual_lines
-                .iter()
-                .skip(scroll_y)
-                .take(max_visible)
-                .map(|vl| {
-                    let prefix = if vl.is_prompt_start {
-                        if is_focused { "▸ " } else { "› " }
+    let row_highlights: Vec<Vec<SlashHighlight>> = app
+        .composer
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(ri, l)| style_composer_line(app, ri, l))
+        .collect();
+
+    let display_lines: Vec<Line<'static>> = if !app.composer.has_text()
+        && app.composer.images.is_empty()
+        && !is_focused
+    {
+        vec![Line::from(vec![
+            Span::styled("› ", Style::default().fg(p.fg_dim).bg(bg)),
+            Span::styled(
+                "Press i to compose...",
+                Style::default().fg(p.fg_dim).bg(bg),
+            ),
+        ])]
+    } else {
+        visual_lines
+            .iter()
+            .skip(scroll_y)
+            .take(max_visible)
+            .map(|vl| {
+                let prefix = if vl.is_prompt_start {
+                    if is_focused { "▸ " } else { "› " }
+                } else {
+                    "  "
+                };
+                let mut spans = vec![Span::styled(
+                    prefix.to_string(),
+                    Style::default()
+                        .fg(if is_focused {
+                            p.accent_primary
+                        } else {
+                            p.fg_dim
+                        })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                )];
+                let line_hl = row_highlights.get(vl.row_idx);
+                let mut run_kind: Option<SlashHighlight> = None;
+                let mut run_text = String::new();
+                let style_for = |k: SlashHighlight| match k {
+                    SlashHighlight::Normal => Style::default().fg(p.fg_primary).bg(bg),
+                    SlashHighlight::Valid => Style::default()
+                        .fg(p.success)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                    SlashHighlight::Partial => Style::default()
+                        .fg(p.warning)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                    SlashHighlight::Typo => Style::default()
+                        .fg(p.error)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                };
+                for (offset, ch) in vl.text.chars().enumerate() {
+                    let k = line_hl
+                        .and_then(|v| v.get(vl.char_start + offset))
+                        .copied()
+                        .unwrap_or(SlashHighlight::Normal);
+                    if run_kind == Some(k) {
+                        run_text.push(ch);
                     } else {
-                        "  "
-                    };
-                    Line::from(vec![
-                        Span::styled(
-                            prefix.to_string(),
-                            Style::default()
-                                .fg(if is_focused {
-                                    p.accent_primary
-                                } else {
-                                    p.fg_dim
-                                })
-                                .bg(bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(vl.text.clone(), Style::default().fg(p.fg_primary).bg(bg)),
-                    ])
-                })
-                .collect()
-        };
+                        if let Some(prev) = run_kind {
+                            spans
+                                .push(Span::styled(std::mem::take(&mut run_text), style_for(prev)));
+                        }
+                        run_kind = Some(k);
+                        run_text.push(ch);
+                    }
+                }
+                if let Some(prev) = run_kind {
+                    spans.push(Span::styled(run_text, style_for(prev)));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    };
 
     frame.render_widget(
         Paragraph::new(display_lines).style(Style::default().bg(bg)),
@@ -426,8 +530,10 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
         cur_x += thumb_w + 1 + info_w + 2;
     }
 
-    app.image_remove_rects = remove_rects;
-    app.image_preview_rects = preview_rects;
+    if app.modal == ActiveModal::None {
+        app.image_remove_rects = remove_rects;
+        app.image_preview_rects = preview_rects;
+    }
     app.kitty_placements.extend(kitty_out);
 }
 
@@ -554,5 +660,22 @@ mod tests {
         assert_eq!(cur_row, 3);
         assert_eq!(cur_col, 40);
         assert!(cur_col <= 70);
+    }
+
+    #[test]
+    fn slash_command_highlighter_distinguishes_valid_partial_typo_and_paths() {
+        let app = AppState::new(crate::config::Config::default(), "/tmp".to_string());
+        let valid = style_composer_line(&app, 0, "/goal fix bug");
+        assert_eq!(&valid[0..5], &[SlashHighlight::Valid; 5]);
+        assert_eq!(valid[5], SlashHighlight::Normal);
+
+        let partial = style_composer_line(&app, 0, "/go");
+        assert_eq!(partial, vec![SlashHighlight::Partial; 3]);
+
+        let typo = style_composer_line(&app, 0, "/gola fix");
+        assert_eq!(&typo[0..5], &[SlashHighlight::Typo; 5]);
+
+        let path = style_composer_line(&app, 0, "/home/andy/file");
+        assert!(path.iter().all(|&k| k == SlashHighlight::Normal));
     }
 }

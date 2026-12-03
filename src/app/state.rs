@@ -9,11 +9,11 @@ use crate::acp::protocol::{
     AvailableCommand, ConfigOption, ModeInfo, ModelInfo, PermissionRequest, SessionStateInit,
     SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
 };
-use crate::app::agy_data::{AgySettingsState, UsageData, load_agy_settings};
+use crate::app::agy_data::{AgySettingsState, UsageData, fetch_agy_usage, load_agy_settings};
 use crate::app::files::fuzzy_score;
 use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
-    find_active_position, group_models, load_agy_orchestrator_settings,
+    find_active_position, group_models, load_agy_orchestrator_settings, xagy_last_model_path,
 };
 use crate::config::{Config, DiffStyle, VisualizerMode};
 use crate::diff::DiffDocument;
@@ -138,11 +138,22 @@ pub struct ChangedFileRecord {
 }
 
 #[derive(Debug, Clone)]
+pub struct ConvImageSlot {
+    pub line_start: usize,
+    pub line_height: usize,
+    pub image_id: usize,
+    pub width: u32,
+    pub height: u32,
+    pub thumb_rgb: Vec<Vec<(u8, u8, u8)>>,
+    pub png_base64: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum Turn {
     User {
         prompt_index: usize,
         text: String,
-        image_labels: Vec<String>,
+        images: Vec<ImageAttachment>,
     },
     Assistant {
         thinking: String,
@@ -495,6 +506,12 @@ pub struct AppState {
     pub info_modal_scroll: usize,
     pub kitty_graphics: bool,
     pub kitty_placements: Vec<KittyImagePlacement>,
+    pub conv_image_slots: Vec<ConvImageSlot>,
+    pub last_model_path: Option<std::path::PathBuf>,
+    pub usage_fetched_at: Option<Instant>,
+    pub preview_modal_rect: Option<Rect>,
+    pub preview_remove_rect: Option<Rect>,
+    pub preview_close_rect: Option<Rect>,
 }
 
 impl AppState {
@@ -592,6 +609,12 @@ impl AppState {
             info_modal_scroll: 0,
             kitty_graphics: false,
             kitty_placements: Vec::new(),
+            conv_image_slots: Vec::new(),
+            last_model_path: xagy_last_model_path(),
+            usage_fetched_at: None,
+            preview_modal_rect: None,
+            preview_remove_rect: None,
+            preview_close_rect: None,
         }
     }
 
@@ -874,12 +897,12 @@ impl AppState {
         self.push_user_turn_with_images(text, Vec::new());
     }
 
-    pub fn push_user_turn_with_images(&mut self, text: String, image_labels: Vec<String>) {
+    pub fn push_user_turn_with_images(&mut self, text: String, images: Vec<ImageAttachment>) {
         self.prompt_count += 1;
         self.turns.push(Turn::User {
             prompt_index: self.prompt_count,
             text,
-            image_labels,
+            images,
         });
         self.conv_follow_tail = true;
         self.thinking_follow_tail = true;
@@ -894,6 +917,7 @@ impl AppState {
                     Ok(data) => {
                         self.usage_data = Some(data);
                         self.usage_error = None;
+                        self.usage_fetched_at = Some(Instant::now());
                     }
                     Err(e) => {
                         self.usage_error = Some(e);
@@ -963,6 +987,18 @@ impl AppState {
                         self.last_error = Some(e.clone());
                         self.set_toast(format!("Error: {e}"));
                     }
+                }
+                if !self.usage_loading
+                    && self
+                        .usage_fetched_at
+                        .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(20))
+                    && let Some(tx) = self.ui_tx.clone()
+                {
+                    let is_demo = self.is_demo;
+                    tokio::spawn(async move {
+                        let res = fetch_agy_usage(is_demo).await;
+                        let _ = tx.send(UiAsyncEvent::UsageLoaded(res));
+                    });
                 }
                 self.render_dirty = true;
             }
@@ -1287,6 +1323,41 @@ impl AppState {
         items
     }
 
+    pub fn known_slash_command_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .all_slash_commands()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        for extra in [
+            "sessions", "config", "plugin", "exit", "goal", "plan", "compact", "learn", "boost",
+            "grill-me", "teamwork", "schedule", "browser", "swarm",
+        ] {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(extra)) {
+                names.push(extra.to_string());
+            }
+        }
+        names
+    }
+
+    pub fn is_valid_slash_command(&self, name: &str) -> bool {
+        !name.is_empty()
+            && self
+                .known_slash_command_names()
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    pub fn is_slash_command_prefix(&self, partial: &str) -> bool {
+        if partial.is_empty() {
+            return true;
+        }
+        let p = partial.to_ascii_lowercase();
+        self.known_slash_command_names()
+            .iter()
+            .any(|n| n.to_ascii_lowercase().starts_with(&p))
+    }
+
     pub fn filtered_slash_commands(&self) -> Vec<SlashCommandItem> {
         let q = self.composer.cmd_popup.query.as_str();
         let all = self.all_slash_commands();
@@ -1340,6 +1411,7 @@ impl AppState {
         self.rendered_lines.clear();
         self.prompt_line_offsets.clear();
         self.code_blocks.clear();
+        self.conv_image_slots.clear();
 
         if self.turns.is_empty() {
             use ratatui::style::{Modifier, Style};
@@ -1369,13 +1441,14 @@ impl AppState {
 
         let inner_w = width.saturating_sub(4).max(24);
         let mut next_code_idx = 1usize;
+        let valid_cmds = self.known_slash_command_names();
 
         for turn in &self.turns {
             match turn {
                 Turn::User {
                     prompt_index,
                     text,
-                    image_labels,
+                    images,
                 } => {
                     self.prompt_line_offsets.push(self.rendered_lines.len());
                     self.rendered_lines.push(Line::from(vec![
@@ -1390,29 +1463,50 @@ impl AppState {
                                 .add_modifier(Modifier::BOLD),
                         ),
                     ]));
-                    for lbl in image_labels {
+                    for img in images {
                         self.rendered_lines.push(Line::from(vec![
                             Span::styled(
                                 "┃ ".to_string(),
                                 Style::default().fg(self.palette.accent_primary),
                             ),
                             Span::styled(
-                                format!("[image] {lbl}"),
+                                format!("🖼 Img #{} ({}×{})", img.id, img.width, img.height),
                                 Style::default()
                                     .fg(self.palette.accent_secondary)
                                     .add_modifier(Modifier::BOLD),
                             ),
                         ]));
+                        let line_start = self.rendered_lines.len();
+                        let line_height = 6usize;
+                        for _ in 0..line_height {
+                            self.rendered_lines.push(Line::from(Span::styled(
+                                "┃ ".to_string(),
+                                Style::default().fg(self.palette.accent_primary),
+                            )));
+                        }
+                        self.conv_image_slots.push(ConvImageSlot {
+                            line_start,
+                            line_height,
+                            image_id: img.id,
+                            width: img.width,
+                            height: img.height,
+                            thumb_rgb: img.thumb_rgb.clone(),
+                            png_base64: img.thumb_png_base64.clone(),
+                        });
                     }
                     for raw_line in text.lines() {
                         for chunk in wrap_plain(raw_line, inner_w.saturating_sub(2)) {
-                            self.rendered_lines.push(Line::from(vec![
-                                Span::styled(
-                                    "┃ ".to_string(),
-                                    Style::default().fg(self.palette.accent_primary),
-                                ),
-                                Span::styled(chunk, Style::default().fg(self.palette.fg_primary)),
-                            ]));
+                            let mut spans = vec![Span::styled(
+                                "┃ ".to_string(),
+                                Style::default().fg(self.palette.accent_primary),
+                            )];
+                            spans.extend(highlight_user_line_spans(
+                                &chunk,
+                                &valid_cmds,
+                                self.palette.fg_primary,
+                                self.palette.success,
+                            ));
+                            self.rendered_lines.push(Line::from(spans));
                         }
                     }
                     self.rendered_lines.push(Line::default());
@@ -1511,6 +1605,70 @@ impl AppState {
             }
         }
     }
+}
+
+fn highlight_user_line_spans(
+    line: &str,
+    valid_cmds: &[String],
+    fg_normal: ratatui::style::Color,
+    fg_valid: ratatui::style::Color,
+) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::Span;
+
+    let mut spans = Vec::new();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    while i < chars.len() {
+        let (byte_pos, ch) = chars[i];
+        let at_word_start = i == 0 || chars[i - 1].1.is_whitespace();
+        if ch == '/' && at_word_start {
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].1.is_ascii_alphanumeric() || matches!(chars[j].1, '-' | '_'))
+            {
+                j += 1;
+            }
+            let followed_by_slash = j < chars.len() && chars[j].1 == '/';
+            if j > i + 1 && !followed_by_slash {
+                let end_byte = if j < chars.len() {
+                    chars[j].0
+                } else {
+                    line.len()
+                };
+                let cmd_name = &line[byte_pos + 1..end_byte];
+                if valid_cmds.iter().any(|c| c.eq_ignore_ascii_case(cmd_name)) {
+                    if plain_start < byte_pos {
+                        spans.push(Span::styled(
+                            line[plain_start..byte_pos].to_string(),
+                            Style::default().fg(fg_normal),
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        line[byte_pos..end_byte].to_string(),
+                        Style::default().fg(fg_valid).add_modifier(Modifier::BOLD),
+                    ));
+                    plain_start = end_byte;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if plain_start < line.len() {
+        spans.push(Span::styled(
+            line[plain_start..].to_string(),
+            Style::default().fg(fg_normal),
+        ));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), Style::default().fg(fg_normal)));
+    }
+    spans
 }
 
 fn is_code_or_table_line(trimmed: &str) -> bool {

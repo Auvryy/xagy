@@ -36,6 +36,85 @@ pub fn agy_settings_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".gemini/antigravity-cli/settings.json"))
 }
 
+pub fn xagy_last_model_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|c| c.join("xagy/last_model.json"))
+}
+
+pub fn save_last_model_to(
+    last_model_path: Option<&std::path::Path>,
+    settings_path: Option<&std::path::Path>,
+    model_id: &str,
+    model_name: &str,
+) {
+    if let Some(p) = last_model_path {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = serde_json::json!({
+            "model_id": model_id,
+            "model_name": model_name,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            let _ = std::fs::write(p, text);
+        }
+    }
+    if let Some(sp) = settings_path {
+        let mut root: serde_json::Value = if let Ok(raw) = std::fs::read_to_string(sp) {
+            serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
+        } else {
+            serde_json::json!({})
+        };
+        if !root.is_object() {
+            root = serde_json::json!({});
+        }
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert("model".to_string(), serde_json::json!(model_name));
+        }
+        if let Some(parent) = sp.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&root) {
+            let _ = std::fs::write(sp, text);
+        }
+    }
+}
+
+pub fn load_last_model_from(
+    last_model_path: Option<&std::path::Path>,
+    settings_path: Option<&std::path::Path>,
+    models: &[ModelInfo],
+) -> Option<String> {
+    if models.is_empty() {
+        return None;
+    }
+    if let Some(p) = last_model_path
+        && let Ok(raw) = std::fs::read_to_string(p)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        if let Some(id) = val.get("model_id").and_then(|v| v.as_str())
+            && let Some(found) = models.iter().find(|m| m.model_id == id)
+        {
+            return Some(found.model_id.clone());
+        }
+        if let Some(name) = val.get("model_name").and_then(|v| v.as_str())
+            && let Some(found) = models.iter().find(|m| m.name.eq_ignore_ascii_case(name))
+        {
+            return Some(found.model_id.clone());
+        }
+    }
+    if let Some(sp) = settings_path
+        && let Ok(raw) = std::fs::read_to_string(sp)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(mname) = val.get("model").and_then(|v| v.as_str())
+        && let Some(found) = models
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(mname) || m.model_id == mname)
+    {
+        return Some(found.model_id.clone());
+    }
+    None
+}
+
 pub fn load_agy_orchestrator_settings() -> OrchestratorConfig {
     let Some(path) = agy_settings_path() else {
         return OrchestratorConfig::default();
@@ -420,6 +499,50 @@ mod tests {
         assert_eq!(
             resolve_orchestrator_model_id(&orch, "Gemini 4 Carbon"),
             "gemini-pro-orchestrator"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_and_restores_last_model_while_preserving_settings_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "xagy_last_model_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lm_path = dir.join("last_model.json");
+        let set_path = dir.join("settings.json");
+        std::fs::write(&set_path, r#"{"keepKey":true}"#).unwrap();
+
+        let models = vec![
+            mk("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            mk("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+        ];
+        save_last_model_to(
+            Some(&lm_path),
+            Some(&set_path),
+            "claude-opus-5-5-medium",
+            "Claude Opus 5.5 (Medium)",
+        );
+
+        assert_eq!(
+            load_last_model_from(Some(&lm_path), Some(&set_path), &models).as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&set_path).unwrap()).unwrap();
+        assert_eq!(saved["keepKey"], true);
+        assert_eq!(saved["model"], "Claude Opus 5.5 (Medium)");
+
+        // Fallback via settings.json when last_model.json is absent
+        let _ = std::fs::remove_file(&lm_path);
+        assert_eq!(
+            load_last_model_from(Some(&lm_path), Some(&set_path), &models).as_deref(),
+            Some("claude-opus-5-5-medium")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

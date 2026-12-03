@@ -181,7 +181,7 @@ pub fn decode_image_attachment(
     let thumb_rgb = render_image_halfblocks(&bytes, 16, 4).unwrap_or_default();
     let data_base64 = STANDARD.encode(&bytes);
     let thumb_png_base64 =
-        encode_resized_png_base64(&bytes, 360, 180).unwrap_or_else(|| data_base64.clone());
+        encode_resized_png_base64(&bytes, 480, 270).unwrap_or_else(|| data_base64.clone());
     let byte_len = bytes.len();
 
     Ok(ImageAttachment {

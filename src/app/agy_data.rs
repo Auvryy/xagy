@@ -1,8 +1,84 @@
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::app::models::agy_settings_path;
+
+pub fn short_bucket_name(name: &str) -> String {
+    match name.trim() {
+        "Weekly Limit Remaining" => "Weekly Limit".to_string(),
+        "Five Hour Limit Remaining" => "5-Hour Limit".to_string(),
+        other => other
+            .strip_suffix(" Remaining")
+            .unwrap_or(other)
+            .to_string(),
+    }
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_rfc3339_utc_secs(iso: &str) -> Option<i64> {
+    let s = iso.trim();
+    if s.len() < 19 || s.starts_with("1970-01-01") {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    let hh: i64 = s[11..13].parse().ok()?;
+    let mm: i64 = s[14..16].parse().ok()?;
+    let ss: i64 = s[17..19].parse().ok()?;
+    let days = days_from_civil(y, m, d);
+    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+pub fn format_reset_countdown(reset_time: &str, description: &str) -> String {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    format_reset_countdown_from(reset_time, description, now_secs)
+}
+
+pub fn format_reset_countdown_from(reset_time: &str, description: &str, now_secs: i64) -> String {
+    if let Some(target_secs) = parse_rfc3339_utc_secs(reset_time) {
+        let diff = target_secs - now_secs;
+        if diff > 0 {
+            let days = diff / 86_400;
+            let hours = (diff % 86_400) / 3_600;
+            let mins = (diff % 3_600) / 60;
+            return if days > 0 && hours > 0 {
+                format!("resets in {days}d {hours}h")
+            } else if days > 0 {
+                format!("resets in {days}d")
+            } else if hours > 0 && mins > 0 {
+                format!("resets in {hours}h {mins}m")
+            } else if hours > 0 {
+                format!("resets in {hours}h")
+            } else {
+                format!("resets in {}m", mins.max(1))
+            };
+        }
+    }
+    if let Some(pos) = description.find(" in ") {
+        let tail = description[pos + 4..].trim_end_matches('.').trim();
+        if !tail.is_empty() && tail.len() <= 24 {
+            return format!("resets in {tail}");
+        }
+    }
+    String::new()
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaBucket {
@@ -381,5 +457,33 @@ mod tests {
         let loaded = load_agy_settings_from(&path);
         assert_eq!(loaded, s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_reset_countdown_and_short_bucket_names() {
+        assert_eq!(short_bucket_name("Weekly Limit Remaining"), "Weekly Limit");
+        assert_eq!(
+            short_bucket_name("Five Hour Limit Remaining"),
+            "5-Hour Limit"
+        );
+
+        assert_eq!(
+            format_reset_countdown_from("1970-01-01T00:00:00Z", "", 1_796_284_463),
+            ""
+        );
+
+        let now = parse_rfc3339_utc_secs("2026-12-03T07:00:00Z").unwrap();
+        assert_eq!(
+            format_reset_countdown_from("2026-12-08T06:00:00Z", "", now),
+            "resets in 4d 23h"
+        );
+        assert_eq!(
+            format_reset_countdown_from("2026-12-03T10:15:00Z", "", now),
+            "resets in 3h 15m"
+        );
+        assert_eq!(
+            format_reset_countdown_from("2026-12-03T07:12:00Z", "", now),
+            "resets in 12m"
+        );
     }
 }

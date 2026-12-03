@@ -4,6 +4,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Clear;
 
+use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
 use crate::app::models::{ModelPickerFocus, effort_description};
 use crate::app::state::KittyImagePlacement;
 use crate::app::{ActiveModal, AppState};
@@ -967,13 +968,14 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
     let popup = centered_rect(80, 80, area);
     frame.render_widget(Clear, popup);
     app.kitty_placements.clear();
+    app.preview_modal_rect = Some(popup);
     let buf = frame.buffer_mut();
 
     let total = app.composer.images.len();
     let title = if total > 0 {
         let idx = app.image_preview_idx.min(total - 1);
         format!(
-            " Image Preview ({}/{}) · ←→ switch · x remove · Esc close ",
+            " Image Preview ({}/{}) · ←→ switch · x/Del remove · Esc/Enter close ",
             idx + 1,
             total
         )
@@ -997,7 +999,7 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
     }
 
     let idx = app.image_preview_idx.min(total - 1);
-    let img = &app.composer.images[idx];
+    let img = app.composer.images[idx].clone();
     let inner_w = popup.width.saturating_sub(4);
     let inner_h = popup.height.saturating_sub(4);
     let inner_rect = Rect {
@@ -1006,33 +1008,18 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
         width: inner_w,
         height: inner_h,
     };
+
     if app.kitty_graphics {
         let fit = fit_kitty_cells(img.width, img.height, inner_rect);
         let png_b64 = encode_resized_png_base64(&img.raw_bytes, 1280, 800)
             .unwrap_or_else(|| img.data_base64.clone());
         let id = 10_000 + img.id as u32;
-        let kb = (img.byte_len as f64 / 1024.0).max(0.1);
-        let footer = format!(
-            "Image #{} · {} · {}×{} · {kb:.1} KB",
-            img.id, img.mime_type, img.width, img.height
-        );
-        put_str(
-            buf,
-            popup.x + 2,
-            popup.y + popup.height.saturating_sub(2),
-            &footer,
-            Style::default().fg(p.fg_secondary).bg(scrim),
-            mw,
-        );
         app.kitty_placements.push(KittyImagePlacement {
             id,
             rect: fit,
             png_base64: png_b64,
         });
-        return;
-    }
-
-    if let Some(pixels) = render_image_halfblocks(&img.raw_bytes, inner_w, inner_h) {
+    } else if let Some(pixels) = render_image_halfblocks(&img.raw_bytes, inner_w, inner_h) {
         let pw = pixels.first().map_or(0, |r| r.len()) as u16;
         let ph = (pixels.len() / 2) as u16;
         let img_area = Rect {
@@ -1044,26 +1031,71 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
         render_halfblock_pixels(buf, img_area, &pixels);
     }
 
+    let footer_y = popup.y + popup.height.saturating_sub(2);
     let kb = (img.byte_len as f64 / 1024.0).max(0.1);
     let footer = format!(
-        "Image #{} · {} · {}×{} · {kb:.1} KB",
+        "Img #{} · {} · {}×{} · {kb:.1} KB",
         img.id, img.mime_type, img.width, img.height
     );
     put_str(
         buf,
         popup.x + 2,
-        popup.y + popup.height.saturating_sub(2),
+        footer_y,
         &footer,
         Style::default().fg(p.fg_secondary).bg(scrim),
-        mw,
+        mw.saturating_sub(24),
     );
+
+    let remove_lbl = "[× Remove]";
+    let close_lbl = "[Esc Close]";
+    let close_w = close_lbl.chars().count() as u16;
+    let remove_w = remove_lbl.chars().count() as u16;
+    let right_x = popup.x + popup.width.saturating_sub(2);
+    if right_x > popup.x + close_w + remove_w + 4 {
+        let close_x = right_x - close_w;
+        let remove_x = close_x - 2 - remove_w;
+        put_str(
+            buf,
+            remove_x,
+            footer_y,
+            remove_lbl,
+            Style::default()
+                .fg(p.error)
+                .bg(scrim)
+                .add_modifier(Modifier::BOLD),
+            remove_w,
+        );
+        put_str(
+            buf,
+            close_x,
+            footer_y,
+            close_lbl,
+            Style::default()
+                .fg(p.accent_primary)
+                .bg(scrim)
+                .add_modifier(Modifier::BOLD),
+            close_w,
+        );
+        app.preview_remove_rect = Some(Rect {
+            x: remove_x,
+            y: footer_y,
+            width: remove_w,
+            height: 1,
+        });
+        app.preview_close_rect = Some(Rect {
+            x: close_x,
+            y: footer_y,
+            width: close_w,
+            height: 1,
+        });
+    }
 }
 
 fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     const SPIN: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
     let p = &app.palette;
-    let box_w = area.width.saturating_sub(4).clamp(50, 76);
-    let box_h = area.height.saturating_sub(4).clamp(16, 24);
+    let box_w = area.width.saturating_sub(2).clamp(56, 80);
+    let box_h = area.height.saturating_sub(2).clamp(16, 24);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(box_w) / 2,
         y: area.y + area.height.saturating_sub(box_h) / 2,
@@ -1114,19 +1146,19 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         0.0
     };
-    let bar_w = 24usize;
-    let filled = (ctx_frac * bar_w as f64).round() as usize;
+    let ctx_bar_w = 20usize;
+    let filled = (ctx_frac * ctx_bar_w as f64).round() as usize;
     let bar = format!(
         "{}{}",
         "━".repeat(filled),
-        "░".repeat(bar_w.saturating_sub(filled))
+        "░".repeat(ctx_bar_w.saturating_sub(filled))
     );
     put_str(
         buf,
         popup.x + 2,
         y,
         &format!(
-            "Context Window   [{bar}]  {:.0}% ({}/{})",
+            "Context Window  [{bar}] {:>3.0}% ({}/{})",
             ctx_frac * 100.0,
             app.context_used,
             app.context_size
@@ -1143,21 +1175,55 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     }
 
+    let status_note = if app.usage_loading && app.usage_data.is_some() {
+        let sp = SPIN[app.spinner_tick % SPIN.len()];
+        format!("  {sp} refreshing…")
+    } else if let Some(ts) = app.usage_fetched_at {
+        let secs = ts.elapsed().as_secs();
+        if secs < 5 {
+            "  live".to_string()
+        } else {
+            format!("  updated {secs}s ago")
+        }
+    } else {
+        String::new()
+    };
+    let hdr_title = "Antigravity Account Quota (`agy usage`)";
     put_str(
         buf,
         popup.x + 2,
         y,
-        "Antigravity Account Quota (`agy usage`)",
+        hdr_title,
         Style::default()
             .fg(p.accent_secondary)
             .bg(scrim)
             .add_modifier(Modifier::BOLD),
         mw,
     );
+    if !status_note.is_empty() {
+        let sx = popup.x + 2 + hdr_title.chars().count() as u16;
+        let rem = (popup.x + popup.width.saturating_sub(2)).saturating_sub(sx);
+        if rem > 2 {
+            put_str(
+                buf,
+                sx,
+                y,
+                &status_note,
+                Style::default()
+                    .fg(if app.usage_loading {
+                        p.warning
+                    } else {
+                        p.fg_dim
+                    })
+                    .bg(scrim),
+                rem,
+            );
+        }
+    }
     y += 1;
 
     let max_y = popup.y + popup.height.saturating_sub(2);
-    if app.usage_loading {
+    if app.usage_data.is_none() && app.usage_loading {
         let sp = SPIN[app.spinner_tick % SPIN.len()];
         put_str(
             buf,
@@ -1167,7 +1233,9 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             Style::default().fg(p.warning).bg(scrim),
             mw,
         );
-    } else if let Some(err) = &app.usage_error {
+    } else if app.usage_data.is_none()
+        && let Some(err) = &app.usage_error
+    {
         put_str(
             buf,
             popup.x + 2,
@@ -1198,7 +1266,15 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
                     break;
                 }
                 let pct = (b.remaining_fraction * 100.0).round() as u32;
-                let bw = 18usize;
+                let short_name = short_bucket_name(&b.name);
+                let reset = format_reset_countdown(&b.reset_time, &b.description);
+                let reset_suffix = if reset.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {reset}")
+                };
+                let fixed_w = 23 + reset_suffix.chars().count();
+                let bw = (mw as usize).saturating_sub(fixed_w).clamp(6, 20);
                 let bf = (b.remaining_fraction * bw as f64).round() as usize;
                 let bbar = format!("{}{}", "━".repeat(bf), "░".repeat(bw.saturating_sub(bf)));
                 let col = if pct <= 20 {
@@ -1208,14 +1284,7 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
                 } else {
                     p.success
                 };
-                let reset_short = b
-                    .reset_time
-                    .split('T')
-                    .next()
-                    .filter(|s| !s.is_empty() && *s != "1970-01-01")
-                    .map(|d| format!(" · resets {d}"))
-                    .unwrap_or_default();
-                let line = format!("  {:<26} [{bbar}] {:>3}%{reset_short}", b.name, pct);
+                let line = format!("  {short_name:<13} [{bbar}] {pct:>3}%{reset_suffix}");
                 put_str(
                     buf,
                     popup.x + 2,

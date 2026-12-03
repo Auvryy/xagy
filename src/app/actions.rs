@@ -10,11 +10,14 @@ use crate::app::agy_data::{
 };
 use crate::app::files::fuzzy_filter;
 use crate::app::models::{
-    ModelPickerFocus, resolve_orchestrator_model_id, save_agy_orchestrator_settings_to,
+    ModelPickerFocus, load_last_model_from, resolve_orchestrator_model_id,
+    save_agy_orchestrator_settings_to, save_last_model_to,
 };
 use crate::app::state::{ActiveModal, AppState, Focus, SidebarTab, TextSelection, UiAsyncEvent};
 use crate::config::ThemeMode;
-use crate::ui::clipboard::{copy_to_clipboard, read_clipboard_image, read_clipboard_text};
+use crate::ui::clipboard::{
+    ImageAttachment, copy_to_clipboard, read_clipboard_image, read_clipboard_text,
+};
 
 pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -94,7 +97,9 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 return;
             }
             KeyCode::Char('p') => {
-                if !app.composer.images.is_empty() {
+                if app.modal == ActiveModal::ImagePreview {
+                    app.modal = ActiveModal::None;
+                } else if !app.composer.images.is_empty() {
                     app.image_preview_idx = app.composer.images.len() - 1;
                     app.modal = ActiveModal::ImagePreview;
                 } else {
@@ -108,6 +113,11 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                         app.composer.images.clear();
                         app.set_toast("Cleared all attached images");
                     }
+                    if app.modal == ActiveModal::ImagePreview {
+                        app.modal = ActiveModal::None;
+                    }
+                } else if app.modal == ActiveModal::ImagePreview {
+                    remove_previewed_image(app);
                 } else if let Some(img) = app.composer.images.pop() {
                     app.set_toast(format!("Removed Img #{}", img.id));
                 }
@@ -623,16 +633,12 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
             data_base64: img.data_base64.clone(),
         })
         .collect();
-    let image_labels: Vec<String> = attached
-        .iter()
-        .map(|img| format!("Img #{} ({}×{})", img.id, img.width, img.height))
-        .collect();
 
     if !trimmed.is_empty() {
         app.composer.history.push(trimmed.clone());
     }
     app.composer.clear();
-    send_prompt_with_images(app, backend, trimmed, prompt_images, image_labels).await;
+    send_prompt_with_images(app, backend, trimmed, prompt_images, attached).await;
 }
 
 async fn send_prompt_text(app: &mut AppState, backend: &Arc<dyn AcpBackend>, text: String) {
@@ -644,14 +650,14 @@ async fn send_prompt_with_images(
     backend: &Arc<dyn AcpBackend>,
     text: String,
     images: Vec<PromptImage>,
-    image_labels: Vec<String>,
+    attachments: Vec<ImageAttachment>,
 ) {
     let Some(sid) = app.session_id.clone() else {
         app.set_toast("No active ACP session");
         return;
     };
 
-    app.push_user_turn_with_images(text.clone(), image_labels);
+    app.push_user_turn_with_images(text.clone(), attachments);
     app.streaming = true;
 
     if let Err(e) = backend.start_prompt(&sid, &text, &images).await {
@@ -708,6 +714,7 @@ async fn execute_local_command(
         "new" | "clear" => match backend.new_session(&app.cwd).await {
             Ok(init) => {
                 app.apply_session_init(init, true);
+                restore_last_model(app, backend).await;
                 app.session_title = "New Session".to_string();
                 app.set_toast("Started new session");
             }
@@ -1047,13 +1054,24 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
                 if fam.is_orchestrator {
                     let target_id =
                         resolve_orchestrator_model_id(&fam, &app.orch_config.planner_family);
+                    let target_name = fam
+                        .variants
+                        .iter()
+                        .find(|v| v.model_id == target_id)
+                        .map_or_else(|| "Orchestrator".to_string(), |v| v.full_name.clone());
                     if let Some(ref path) = app.orch_settings_path {
                         let _ = save_agy_orchestrator_settings_to(path, &app.orch_config);
                     }
                     if let Some(sid) = app.session_id.clone() {
                         match backend.set_model(&sid, &target_id).await {
                             Ok(()) => {
-                                app.current_model_id = Some(target_id);
+                                app.current_model_id = Some(target_id.clone());
+                                save_last_model_to(
+                                    app.last_model_path.as_deref(),
+                                    app.orch_settings_path.as_deref(),
+                                    &target_id,
+                                    &target_name,
+                                );
                                 app.set_toast(format!(
                                     "Orchestrator: {} / {}",
                                     app.orch_config.planner_family, app.orch_config.executor_family
@@ -1062,7 +1080,13 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
                             Err(e) => app.set_toast(format!("Model switch failed: {e}")),
                         }
                     } else {
-                        app.current_model_id = Some(target_id);
+                        app.current_model_id = Some(target_id.clone());
+                        save_last_model_to(
+                            app.last_model_path.as_deref(),
+                            app.orch_settings_path.as_deref(),
+                            &target_id,
+                            &target_name,
+                        );
                     }
                 } else {
                     let var_idx = app.model_picker_variants.get(fi).copied().unwrap_or(0);
@@ -1071,7 +1095,13 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
                     {
                         match backend.set_model(&sid, &variant.model_id).await {
                             Ok(()) => {
-                                app.current_model_id = Some(variant.model_id);
+                                app.current_model_id = Some(variant.model_id.clone());
+                                save_last_model_to(
+                                    app.last_model_path.as_deref(),
+                                    app.orch_settings_path.as_deref(),
+                                    &variant.model_id,
+                                    &variant.full_name,
+                                );
                                 app.set_toast(format!("Model: {}", variant.full_name));
                             }
                             Err(e) => app.set_toast(format!("Model switch failed: {e}")),
@@ -1244,29 +1274,33 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
         MouseEventKind::Down(MouseButton::Left) => {
             let mx = mouse.column;
             let my = mouse.row;
-            if let Some(&(img_id, _)) = app
-                .image_remove_rects
-                .iter()
-                .find(|(_, r)| mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height)
-            {
+            let hit = |r: ratatui::layout::Rect| {
+                mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height
+            };
+            if app.modal == ActiveModal::ImagePreview {
+                if app.preview_remove_rect.is_some_and(hit) {
+                    remove_previewed_image(app);
+                } else if app.preview_close_rect.is_some_and(hit)
+                    || !app.preview_modal_rect.is_some_and(hit)
+                {
+                    app.modal = ActiveModal::None;
+                }
+                return;
+            }
+            if app.modal != ActiveModal::None {
+                return;
+            }
+            if let Some(&(img_id, _)) = app.image_remove_rects.iter().find(|(_, r)| hit(*r)) {
                 app.composer.images.retain(|img| img.id != img_id);
                 app.set_toast(format!("Removed Img #{img_id}"));
                 return;
             }
-            if let Some(&(idx, _)) = app
-                .image_preview_rects
-                .iter()
-                .find(|(_, r)| mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height)
-            {
+            if let Some(&(idx, _)) = app.image_preview_rects.iter().find(|(_, r)| hit(*r)) {
                 app.image_preview_idx = idx;
                 app.modal = ActiveModal::ImagePreview;
                 return;
             }
-            if let Some(&(tab, _)) = app
-                .sidebar_tab_rects
-                .iter()
-                .find(|(_, r)| mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height)
-            {
+            if let Some(&(tab, _)) = app.sidebar_tab_rects.iter().find(|(_, r)| hit(*r)) {
                 app.sidebar_tab = tab;
                 app.sidebar_selected = 0;
                 app.sidebar_scroll = 0;
@@ -1380,37 +1414,74 @@ fn paste_image_from_clipboard(app: &mut AppState) {
     }
 }
 
+fn remove_previewed_image(app: &mut AppState) {
+    let total = app.composer.images.len();
+    if total == 0 {
+        app.modal = ActiveModal::None;
+        return;
+    }
+    let idx = app.image_preview_idx.min(total - 1);
+    let removed = app.composer.images.remove(idx);
+    app.set_toast(format!("Removed Img #{}", removed.id));
+    if app.composer.images.is_empty() {
+        app.modal = ActiveModal::None;
+    } else {
+        app.image_preview_idx = idx.min(app.composer.images.len() - 1);
+    }
+}
+
 fn handle_image_preview_key(app: &mut AppState, key: KeyEvent) {
     let total = app.composer.images.len();
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => {
+        KeyCode::Esc | KeyCode::Char('q' | 'Q' | ' ') | KeyCode::Enter => {
             app.modal = ActiveModal::None;
         }
-        KeyCode::Left if total > 0 => {
+        KeyCode::Left | KeyCode::Char('h') if total > 0 => {
             app.image_preview_idx = (app.image_preview_idx + total - 1) % total;
         }
-        KeyCode::Right if total > 0 => {
+        KeyCode::Right | KeyCode::Char('l') if total > 0 => {
             app.image_preview_idx = (app.image_preview_idx + 1) % total;
         }
-        KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
-            if total > 0 =>
-        {
-            let idx = app.image_preview_idx.min(total - 1);
-            let removed = app.composer.images.remove(idx);
-            app.set_toast(format!("Removed Img #{}", removed.id));
-            if app.composer.images.is_empty() {
-                app.modal = ActiveModal::None;
-            } else {
-                app.image_preview_idx = idx.min(app.composer.images.len() - 1);
-            }
+        KeyCode::Char('x' | 'X' | 'd' | 'D') | KeyCode::Delete | KeyCode::Backspace => {
+            remove_previewed_image(app);
         }
         _ => {}
     }
 }
 
+pub async fn restore_last_model(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+    let Some(saved_id) = load_last_model_from(
+        app.last_model_path.as_deref(),
+        app.orch_settings_path.as_deref(),
+        &app.models,
+    ) else {
+        return;
+    };
+    if app.current_model_id.as_deref() == Some(saved_id.as_str()) {
+        return;
+    }
+    if let Some(sid) = app.session_id.clone()
+        && backend.set_model(&sid, &saved_id).await.is_ok()
+    {
+        app.current_model_id = Some(saved_id);
+    }
+}
+
+pub fn prefetch_usage(app: &mut AppState) {
+    if !app.usage_loading {
+        trigger_usage_fetch(app);
+    }
+}
+
 fn open_usage_modal(app: &mut AppState) {
     app.modal = ActiveModal::UsageModal;
-    trigger_usage_fetch(app);
+    let is_stale = app.usage_data.is_none()
+        || app
+            .usage_fetched_at
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
+    if is_stale && !app.usage_loading {
+        trigger_usage_fetch(app);
+    }
 }
 
 fn trigger_usage_fetch(app: &mut AppState) {
@@ -1426,6 +1497,7 @@ fn trigger_usage_fetch(app: &mut AppState) {
         app.usage_loading = false;
         app.usage_error = None;
         app.usage_data = Some(mock_usage_data());
+        app.usage_fetched_at = Some(std::time::Instant::now());
     }
 }
 

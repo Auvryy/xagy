@@ -16,6 +16,9 @@ use crate::ui::sidebar::render_sidebar;
 pub fn draw(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     app.kitty_placements.clear();
+    app.preview_modal_rect = None;
+    app.preview_remove_rect = None;
+    app.preview_close_rect = None;
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);

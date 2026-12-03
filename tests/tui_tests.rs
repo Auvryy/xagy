@@ -30,6 +30,7 @@ async fn setup_demo_app() -> (
     let mut app = AppState::new(Config::default(), "/tmp".to_string());
     app.is_demo = true;
     app.orch_settings_path = None;
+    app.last_model_path = None;
     app.apply_session_init(sess, false);
     app.session_title = "Demo: Structured ACP TUI".to_string();
     app.workspace_files = vec![
@@ -842,6 +843,7 @@ async fn image_attachment_inline_preview_modal_removal_and_acp_delivery() {
     let mut app = AppState::new(Config::default(), "/tmp".to_string());
     app.is_demo = true;
     app.orch_settings_path = None;
+    app.last_model_path = None;
     app.apply_session_init(sess, false);
     while let Ok(ev) = rx.try_recv() {
         app.handle_backend_event(ev);
@@ -1015,7 +1017,7 @@ async fn usage_and_settings_modals_render_and_persist_agy_settings() {
     let usage_txt = buffer_to_string(&term);
     assert!(usage_txt.contains("Session Token Usage"));
     assert!(usage_txt.contains("Gemini Models"));
-    assert!(usage_txt.contains("Weekly Limit Remaining"));
+    assert!(usage_txt.contains("Weekly Limit"));
 
     handle_key_event(
         &mut app,
@@ -1210,4 +1212,244 @@ async fn conversation_hides_tool_checkmark_clutter_header_clean_and_composer_div
         .collect();
     assert!(legend_row.contains("Enter send"));
     assert!(divider_row.chars().all(|c| c == '─'));
+}
+
+#[tokio::test]
+async fn slash_commands_color_valid_vs_typo_in_composer_and_sent_chat() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.focus = Focus::Composer;
+    app.composer.insert_str("/goal fix bug");
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    // Locate the '/goal fix bug' line in the composer area
+    let mut found_y = None;
+    let mut g_x = None;
+    for y in app.composer_rect.y..app.composer_rect.y + app.composer_rect.height {
+        let row: String = (0..110)
+            .map(|x| term.backend().buffer()[(x, y)].symbol())
+            .collect();
+        if let Some(pos) = row.find("/goal") {
+            found_y = Some(y);
+            g_x = Some(pos as u16);
+            break;
+        }
+    }
+    let y = found_y.expect("/goal should render in composer");
+    let x = g_x.unwrap();
+    let slash_cell = &term.backend().buffer()[(x, y)];
+    assert_eq!(slash_cell.fg, app.palette.success);
+    assert!(slash_cell.modifier.contains(ratatui::style::Modifier::BOLD));
+
+    // Typo '/gola' highlights red + underlined
+    app.composer.clear();
+    app.composer.insert_str("/gola fix bug");
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let typo_cell = &term.backend().buffer()[(x, y)];
+    assert_eq!(typo_cell.fg, app.palette.error);
+    assert!(
+        typo_cell
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    );
+
+    // Send '/goal verify everything' -> sent turn retains green highlight in conversation
+    app.composer.clear();
+    app.composer.insert_str("/goal verify everything");
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let mut chat_goal_fg = None;
+    for cy in app.main_pane_rect.y..app.main_pane_rect.y + app.main_pane_rect.height {
+        let row: String = (0..app.main_pane_rect.x + app.main_pane_rect.width)
+            .map(|cx| term.backend().buffer()[(cx, cy)].symbol())
+            .collect();
+        if let Some(pos) = row.find("/goal verify") {
+            chat_goal_fg = Some(term.backend().buffer()[(pos as u16, cy)].fg);
+            break;
+        }
+    }
+    assert_eq!(chat_goal_fg, Some(app.palette.success));
+}
+
+#[tokio::test]
+async fn pasted_image_renders_in_main_chat_and_zoom_modal_deletes_without_getting_stuck() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.kitty_graphics = true;
+    let img = decode_image_attachment(7, sample_png_bytes(), None).unwrap();
+    app.composer.images.push(img);
+
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+
+    // Open ImagePreview via Alt+P
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::ImagePreview);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(app.preview_remove_rect.is_some());
+    assert!(app.preview_close_rect.is_some());
+
+    // Alt+X while in ImagePreview deletes the image and automatically closes the modal (never stuck!)
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+    )
+    .await;
+    assert!(app.composer.images.is_empty());
+    assert_eq!(app.modal, ActiveModal::None);
+
+    // Re-attach 2 images, open zoom preview, click `[× Remove]` then click outside to close
+    app.composer
+        .images
+        .push(decode_image_attachment(8, sample_png_bytes(), None).unwrap());
+    app.composer
+        .images
+        .push(decode_image_attachment(9, sample_png_bytes(), None).unwrap());
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+    )
+    .await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let rm_rect = app.preview_remove_rect.unwrap();
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rm_rect.x,
+            row: rm_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert_eq!(app.composer.images.len(), 1);
+    assert_eq!(app.modal, ActiveModal::ImagePreview);
+
+    // Click outside popup (0, 0) -> closes ImagePreview cleanly
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert_eq!(app.modal, ActiveModal::None);
+
+    // Send prompt with remaining image -> image renders inside main conversation chat!
+    app.composer.insert_str("look at this image");
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let conv_text = buffer_to_string(&term);
+    assert!(conv_text.contains("Img #8"));
+    assert_eq!(app.conv_image_slots.len(), 1);
+    assert!(
+        app.kitty_placements.iter().any(|p| p.id == 20_008),
+        "expected main chat Kitty placement 20_008, got {:?}",
+        app.kitty_placements
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn model_picker_remembers_and_restores_last_used_model_across_new_sessions() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_persist_model_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lm_path = dir.join("last_model.json");
+    let set_path = dir.join("settings.json");
+    app.last_model_path = Some(lm_path.clone());
+    app.orch_settings_path = Some(set_path.clone());
+
+    // Select Claude Sonnet 5.5 via Alt+M -> Enter
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
+    )
+    .await;
+    for _ in 0..5 {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .await;
+    }
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    let chosen = app.current_model_id.clone().unwrap();
+    assert!(chosen.starts_with("claude-sonnet-5-5"));
+    assert!(lm_path.exists());
+
+    // Run `/new` -> MockAcpBackend initializes with gemini-4-neon-high, restore_last_model restores chosen!
+    app.focus = Focus::Composer;
+    app.composer.insert_str("/new");
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.current_model_id.as_deref(), Some(chosen.as_str()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn usage_modal_shows_countdown_never_overflows_and_keeps_cached_bars_while_refreshing() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    app.usage_data = Some(xagy::app::agy_data::UsageData {
+        description: "Quota".to_string(),
+        groups: vec![xagy::app::agy_data::QuotaGroup {
+            name: "Gemini Models".to_string(),
+            description: String::new(),
+            buckets: vec![xagy::app::agy_data::QuotaBucket {
+                id: "gemini-weekly".to_string(),
+                name: "Weekly Limit Remaining".to_string(),
+                description: "refreshes in 4d".to_string(),
+                window: "weekly".to_string(),
+                remaining_fraction: 0.09,
+                reset_time: "2030-12-08T06:51:30Z".to_string(),
+            }],
+        }],
+    });
+    app.usage_loading = true;
+    app.usage_fetched_at = Some(std::time::Instant::now());
+    app.modal = ActiveModal::UsageModal;
+
+    let mut term = Terminal::new(TestBackend::new(76, 22)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let txt = buffer_to_string(&term);
+    assert!(txt.contains("Weekly Limit"));
+    assert!(txt.contains("resets in "));
+    assert!(txt.contains("refreshing"));
+    assert!(!txt.contains("2030-12-"));
 }

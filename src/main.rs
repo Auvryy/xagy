@@ -21,7 +21,9 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend, StdioAcpBackend};
-use xagy::app::actions::{handle_key_event, handle_mouse_event, handle_paste_event};
+use xagy::app::actions::{
+    handle_key_event, handle_mouse_event, handle_paste_event, prefetch_usage, restore_last_model,
+};
 use xagy::app::files::index_workspace_files;
 use xagy::app::state::{AppState, UiAsyncEvent};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
@@ -199,6 +201,13 @@ async fn main() -> Result<()> {
     } else {
         let sess = backend.new_session(&cwd_str).await?;
         app.apply_session_init(sess, true);
+        if !cli.demo && !cli.snapshot {
+            restore_last_model(&mut app, &backend).await;
+        }
+    }
+
+    if !cli.snapshot {
+        prefetch_usage(&mut app);
     }
 
     if cli.snapshot {
