@@ -752,10 +752,22 @@ fn open_diff_inspector(app: &mut AppState) {
         app.set_toast("No file diffs in this session yet");
         return;
     }
-    let file_idx = app
-        .sidebar_selected
-        .saturating_sub(app.tool_calls.len())
-        .min(app.changed_files.len() - 1);
+    let file_idx = if app.focus == Focus::Sidebar && app.sidebar_selected < app.tool_calls.len() {
+        let tc = &app.tool_calls[app.sidebar_selected];
+        app.changed_files
+            .iter()
+            .position(|f| f.tool_call_id == tc.id)
+            .or_else(|| {
+                app.changed_files
+                    .iter()
+                    .position(|f| tc.locations.iter().any(|loc| loc == &f.path))
+            })
+            .unwrap_or(0)
+    } else {
+        app.sidebar_selected
+            .saturating_sub(app.tool_calls.len())
+            .min(app.changed_files.len() - 1)
+    };
     app.diff_selected_file = file_idx;
     app.diff_scroll = 0;
     app.diff_inspector_open = true;

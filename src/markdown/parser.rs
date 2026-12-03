@@ -78,6 +78,11 @@ pub fn render_markdown(
     let mut in_blockquote = false;
     let mut heading_level: Option<HeadingLevel> = None;
     let mut next_code_idx = code_block_start_idx;
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut table_rows: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut current_cell = String::new();
 
     let flush_wrapped = |spans: &mut Vec<Span<'static>>,
                          lines: &mut Vec<Line<'static>>,
@@ -164,6 +169,22 @@ pub fn render_markdown(
                             .add_modifier(Modifier::UNDERLINED),
                     );
                 }
+                Tag::Table(_) => {
+                    flush_wrapped(&mut current_spans, &mut out.lines, "", Style::default());
+                    in_table = true;
+                    in_table_head = false;
+                    table_rows.clear();
+                }
+                Tag::TableHead => {
+                    in_table_head = true;
+                    current_row.clear();
+                }
+                Tag::TableRow => {
+                    current_row.clear();
+                }
+                Tag::TableCell => {
+                    current_cell.clear();
+                }
                 _ => {}
             },
             Event::End(tag_end) => match tag_end {
@@ -240,21 +261,48 @@ pub fn render_markdown(
                 TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
                     style_stack.pop();
                 }
+                TagEnd::TableCell => {
+                    current_row.push(current_cell.trim().to_string());
+                    current_cell.clear();
+                }
+                TagEnd::TableHead => {
+                    if !current_row.is_empty() {
+                        table_rows.push((true, std::mem::take(&mut current_row)));
+                    }
+                    in_table_head = false;
+                }
+                TagEnd::TableRow => {
+                    if !current_row.is_empty() {
+                        table_rows.push((in_table_head, std::mem::take(&mut current_row)));
+                    }
+                }
+                TagEnd::Table => {
+                    in_table = false;
+                    render_table_box(&mut out.lines, &table_rows, width, palette);
+                    table_rows.clear();
+                    out.lines.push(Line::default());
+                }
                 _ => {}
             },
             Event::Text(text) => {
                 if in_code_block {
                     code_buf.push_str(&text);
+                } else if in_table {
+                    current_cell.push_str(&text);
                 } else {
                     let st = *style_stack.last().unwrap();
                     current_spans.push(Span::styled(text.to_string(), st));
                 }
             }
             Event::Code(inline) => {
-                let st = Style::default()
-                    .fg(palette.accent_primary)
-                    .bg(palette.bg_code);
-                current_spans.push(Span::styled(format!(" {inline} "), st));
+                if in_table {
+                    current_cell.push_str(&inline);
+                } else {
+                    let st = Style::default()
+                        .fg(palette.accent_primary)
+                        .bg(palette.bg_code);
+                    current_spans.push(Span::styled(format!(" {inline} "), st));
+                }
             }
             Event::SoftBreak => {
                 if in_code_block {
@@ -476,6 +524,88 @@ fn split_words_preserve_spaces(s: &str) -> Vec<String> {
     out
 }
 
+fn render_table_box(
+    out: &mut Vec<Line<'static>>,
+    rows: &[(bool, Vec<String>)],
+    max_width: usize,
+    palette: &ThemePalette,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let cols = rows.iter().map(|(_, r)| r.len()).max().unwrap_or(0);
+    if cols == 0 {
+        return;
+    }
+
+    let mut widths = vec![3usize; cols];
+    for (_, row) in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.width());
+        }
+    }
+
+    let overhead = cols * 3 + 1;
+    let avail = max_width.saturating_sub(overhead).max(cols * 3);
+    let total_col_w: usize = widths.iter().sum();
+    if total_col_w > avail {
+        let cap = (avail / cols).max(4);
+        for w in &mut widths {
+            *w = (*w).min(cap);
+        }
+    }
+
+    let make_rule = |left: char, mid: char, right: char| -> Line<'static> {
+        let mut s = String::new();
+        s.push(left);
+        for (i, &w) in widths.iter().enumerate() {
+            s.push_str(&"─".repeat(w + 2));
+            s.push(if i + 1 == cols { right } else { mid });
+        }
+        Line::from(Span::styled(s, Style::default().fg(palette.border)))
+    };
+
+    out.push(make_rule('┌', '┬', '┐'));
+    for (idx, (is_head, row)) in rows.iter().enumerate() {
+        let mut spans = vec![Span::styled(
+            "│".to_string(),
+            Style::default().fg(palette.border),
+        )];
+        for (c, &w) in widths.iter().enumerate() {
+            let raw = row.get(c).map_or("", String::as_str);
+            let cell_w = raw.width();
+            let text = if cell_w > w && w > 1 {
+                let mut t: String = raw.chars().take(w - 1).collect();
+                t.push('…');
+                t
+            } else {
+                raw.to_string()
+            };
+            let pad = w.saturating_sub(text.width());
+            let cell_style = if *is_head {
+                Style::default()
+                    .fg(palette.accent_primary)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.fg_primary)
+            };
+            spans.push(Span::styled(
+                format!(" {text}{} ", " ".repeat(pad)),
+                cell_style,
+            ));
+            spans.push(Span::styled(
+                "│".to_string(),
+                Style::default().fg(palette.border),
+            ));
+        }
+        out.push(Line::from(spans));
+        if *is_head && idx + 1 < rows.len() {
+            out.push(make_rule('├', '┼', '┤'));
+        }
+    }
+    out.push(make_rule('└', '┴', '┘'));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,5 +629,31 @@ mod tests {
         let r2 = render_markdown(streaming, 80, &pal, true, "base16-ocean.dark", 1);
         assert_eq!(r2.code_blocks.len(), 1);
         assert_eq!(r2.code_blocks[0].language, "python");
+    }
+
+    #[test]
+    fn renders_markdown_tables_with_borders_and_headers() {
+        let pal = ThemePalette::dark(true);
+        let md =
+            "| Key | Action |\n| --- | --- |\n| Tab | Toggle sidebar |\n| Ctrl+Y | Copy code |";
+        let rendered = render_markdown(md, 80, &pal, true, "base16-ocean.dark", 1);
+        let text: Vec<String> = rendered
+            .lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(text.iter().any(|l| l.starts_with('┌') && l.contains('┬')));
+        assert!(text.iter().any(|l| l.starts_with('├') && l.contains('┼')));
+        assert!(
+            text.iter()
+                .any(|l| l.contains("│ Key") && l.contains("Action"))
+        );
+        assert!(text.iter().any(|l| l.contains("Toggle sidebar")));
+        assert!(text.iter().any(|l| l.starts_with('└') && l.contains('┴')));
     }
 }
