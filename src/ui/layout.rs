@@ -2,8 +2,10 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use crate::app::{ActiveModal, AppState, Focus};
+use crate::theme::ThemePalette;
 use crate::ui::composer::{composer_height, render_composer};
 use crate::ui::conversation::render_conversation;
 use crate::ui::diff_inspector::render_diff_inspector;
@@ -130,4 +132,51 @@ fn draw_vline(area: Rect, buf: &mut Buffer, fg: Color, bg: Color) {
             c.set_char('│').set_style(Style::default().fg(fg).bg(bg));
         }
     }
+}
+
+/// Adjust a viewport scroll offset so `selected` stays cleanly inside `[scroll, scroll + view_len)`.
+pub fn adjust_scroll(scroll: &mut usize, selected: usize, view_len: usize) {
+    if view_len == 0 {
+        *scroll = 0;
+        return;
+    }
+    if selected < *scroll {
+        *scroll = selected;
+    } else if selected >= *scroll + view_len {
+        *scroll = selected + 1 - view_len;
+    }
+}
+
+/// Render a sleek proportional scrollbar whose thumb reaches 0% at `scroll == 0`
+/// and 100% at `scroll == total_items - view_len`.
+pub fn render_sleek_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    total_items: usize,
+    view_len: usize,
+    scroll_pos: usize,
+    palette: &ThemePalette,
+) {
+    if total_items <= view_len || area.height < 2 || area.width == 0 {
+        return;
+    }
+    let max_scroll = total_items.saturating_sub(view_len);
+    let clamped = scroll_pos.min(max_scroll);
+    let mut state = ScrollbarState::new(max_scroll.saturating_add(1))
+        .viewport_content_length(view_len)
+        .position(clamped);
+
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .thumb_symbol("┃")
+        .track_style(Style::default().fg(palette.divider).bg(palette.bg_base))
+        .thumb_style(
+            Style::default()
+                .fg(palette.accent_primary)
+                .bg(palette.bg_base),
+        );
+
+    frame.render_stateful_widget(scrollbar, area, &mut state);
 }

@@ -7,9 +7,9 @@ use ratatui::widgets::Paragraph;
 use crate::app::AppState;
 use crate::config::DiffStyle;
 use crate::diff::{DiffLineKind, SplitDiffCell};
-use crate::ui::layout::draw_hline;
+use crate::ui::layout::{draw_hline, render_sleek_scrollbar};
 
-pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &AppState) {
+pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let p = &app.palette;
     let bg = p.bg_base;
     let Some(file) = app.changed_files.get(app.diff_selected_file) else {
@@ -154,12 +154,28 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     };
 
+    let total_lines = lines.len();
+    let view_h = inner.height as usize;
+    let max_scroll = total_lines.saturating_sub(view_h);
+    app.diff_max_scroll = max_scroll;
+    app.diff_scroll = app.diff_scroll.min(max_scroll);
+
     frame.render_widget(
         Paragraph::new(lines)
             .style(Style::default().bg(bg))
             .scroll((app.diff_scroll as u16, 0)),
         inner,
     );
+
+    if total_lines > view_h {
+        let sb_area = Rect {
+            x: chunks[2].x + chunks[2].width.saturating_sub(1),
+            y: chunks[2].y,
+            width: 1,
+            height: chunks[2].height,
+        };
+        render_sleek_scrollbar(frame, sb_area, total_lines, view_h, app.diff_scroll, p);
+    }
 }
 
 fn push_split_cell(

@@ -1,13 +1,16 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::Paragraph;
 
 use crate::app::AppState;
+use crate::ui::layout::render_sleek_scrollbar;
 use crate::visualizer::render_welcome_canvas;
 
 pub fn render_conversation(frame: &mut Frame, area: Rect, app: &mut AppState) {
     if app.turns.is_empty() {
+        app.conv_max_scroll = 0;
+        app.conv_scroll = 0;
         render_welcome_canvas(area, frame.buffer_mut(), &app.visualizer, &app.palette);
         return;
     }
@@ -27,6 +30,7 @@ pub fn render_conversation(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let total_lines = app.rendered_lines.len();
     let view_h = inner.height as usize;
     let max_scroll = total_lines.saturating_sub(view_h);
+    app.conv_max_scroll = max_scroll;
 
     if app.conv_follow_tail {
         app.conv_scroll = max_scroll;
@@ -41,9 +45,12 @@ pub fn render_conversation(frame: &mut Frame, area: Rect, app: &mut AppState) {
     frame.render_widget(para, inner);
 
     if total_lines > view_h {
-        let mut sb_state = ScrollbarState::new(total_lines).position(app.conv_scroll);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .style(Style::default().fg(p.fg_dim));
-        frame.render_stateful_widget(scrollbar, area, &mut sb_state);
+        let sb_area = Rect {
+            x: area.x + area.width.saturating_sub(1),
+            y: area.y,
+            width: 1,
+            height: area.height,
+        };
+        render_sleek_scrollbar(frame, sb_area, total_lines, view_h, app.conv_scroll, p);
     }
 }

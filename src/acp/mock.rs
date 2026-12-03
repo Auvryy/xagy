@@ -203,16 +203,80 @@ impl AcpBackend for MockAcpBackend {
                 current_model_id: Some("gemini-4-neon-high".to_string()),
                 available_models: vec![
                     ModelInfo {
+                        model_id: "gemini-4-neon-low".to_string(),
+                        name: "Gemini 4 Neon (Low)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-4-neon-medium".to_string(),
+                        name: "Gemini 4 Neon (Medium)".to_string(),
+                    },
+                    ModelInfo {
                         model_id: "gemini-4-neon-high".to_string(),
                         name: "Gemini 4 Neon (High)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-4-neon-xhigh".to_string(),
+                        name: "Gemini 4 Neon (XHigh)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-4-carbon-low".to_string(),
+                        name: "Gemini 4 Carbon (Low)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-4-carbon-medium".to_string(),
+                        name: "Gemini 4 Carbon (Medium)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-4-carbon-high".to_string(),
+                        name: "Gemini 4 Carbon (High)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-4-hydrogen-low".to_string(),
+                        name: "Gemini 4 Hydrogen (Low)".to_string(),
                     },
                     ModelInfo {
                         model_id: "gemini-4-hydrogen-medium".to_string(),
                         name: "Gemini 4 Hydrogen (Medium)".to_string(),
                     },
                     ModelInfo {
+                        model_id: "gemini-4-hydrogen-high".to_string(),
+                        name: "Gemini 4 Hydrogen (High)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-pro-orchestrator-neon".to_string(),
+                        name: "Orchestrator (Neon)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-pro-orchestrator".to_string(),
+                        name: "Orchestrator (Carbon)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "gemini-pro-orchestrator-argon".to_string(),
+                        name: "Orchestrator (Argon)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "claude-opus-5-5-low".to_string(),
+                        name: "Claude Opus 5.5 (Low)".to_string(),
+                    },
+                    ModelInfo {
                         model_id: "claude-opus-5-5-medium".to_string(),
                         name: "Claude Opus 5.5 (Medium)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "claude-opus-5-5-high".to_string(),
+                        name: "Claude Opus 5.5 (High)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "claude-sonnet-5-5-low".to_string(),
+                        name: "Claude Sonnet 5.5 (Low)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "claude-sonnet-5-5-medium".to_string(),
+                        name: "Claude Sonnet 5.5 (Medium)".to_string(),
+                    },
+                    ModelInfo {
+                        model_id: "claude-sonnet-5-5-high".to_string(),
+                        name: "Claude Sonnet 5.5 (High)".to_string(),
                     },
                 ],
             }),

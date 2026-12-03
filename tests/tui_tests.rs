@@ -312,3 +312,147 @@ async fn empty_session_renders_minimal_welcome_across_sizes() {
         }
     }
 }
+
+#[tokio::test]
+async fn model_picker_supports_arrow_quality_and_orchestrator_tiers_with_scrolling() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    assert_eq!(app.current_model_id.as_deref(), Some("gemini-4-neon-high"));
+
+    // Open Model Picker via Alt+M
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::ModelPicker);
+    assert_eq!(app.model_families.len(), 6);
+    assert_eq!(app.model_picker_family, 0);
+
+    // Right arrow on Gemini 4 Neon moves High -> XHigh
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+    )
+    .await;
+    let mut term = Terminal::new(TestBackend::new(110, 16)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let s1 = buffer_to_string(&term);
+    assert!(s1.contains("Gemini 4 Neon (XHigh)"));
+
+    // Down arrow 3 times reaches Orchestrator (family index 3), scrolling cleanly even on 110x16
+    for _ in 0..3 {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .await;
+    }
+    assert_eq!(app.model_picker_family, 3);
+    assert!(app.model_families[3].is_orchestrator);
+
+    // Right arrow twice selects Orchestrator (Argon)
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+    )
+    .await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let s2 = buffer_to_string(&term);
+    assert!(s2.contains("Orchestrator (Argon)"));
+
+    // Down to the very last family (Claude Sonnet 5.5) and verify it renders in small viewport
+    for _ in 0..2 {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .await;
+    }
+    assert_eq!(app.model_picker_family, 5);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("Claude Sonnet 5.5"));
+
+    // Left arrow selects Low, Enter applies it
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(
+        app.current_model_id.as_deref(),
+        Some("claude-sonnet-5-5-low")
+    );
+}
+
+#[tokio::test]
+async fn scrollbar_thumb_matches_top_and_bottom_and_clamps_cleanly() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+
+    // Render demo conversation on a short 90x18 terminal so it overflows vertically
+    let mut term = Terminal::new(TestBackend::new(90, 18)).unwrap();
+    app.conv_follow_tail = true;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(app.conv_max_scroll > 0);
+    assert_eq!(app.conv_scroll, app.conv_max_scroll);
+
+    // At the bottom, the scrollbar thumb '┃' MUST be on the very last row of the conversation pane
+    // (row 0 = header, row 1 = hairline, rows 2..15 = conversation, rows 15..18 = composer)
+    let buf = term.backend().buffer();
+    assert_eq!(buf[(89, 14)].symbol(), "┃");
+
+    // Scroll to the very top with Home -> thumb '┃' MUST be on the first row of the conversation pane (row 2)
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+    )
+    .await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.conv_scroll, 0);
+    assert_eq!(term.backend().buffer()[(89, 2)].symbol(), "┃");
+
+    // Pressing PageDown past the end clamps to conv_max_scroll and re-enables follow-tail
+    for _ in 0..10 {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        )
+        .await;
+    }
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.conv_scroll, app.conv_max_scroll);
+    assert!(app.conv_follow_tail);
+    assert_eq!(term.backend().buffer()[(89, 14)].symbol(), "┃");
+}

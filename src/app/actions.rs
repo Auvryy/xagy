@@ -67,6 +67,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 jump_prompt(app, true);
                 return;
             }
+            KeyCode::Char('m') => {
+                app.open_model_picker();
+                return;
+            }
             _ => {}
         }
     }
@@ -126,13 +130,13 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 app.set_toast(format!("Diff view: {}", app.diff_style.label()));
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                app.diff_scroll = app.diff_scroll.saturating_add(1);
+                app.diff_scroll = app.diff_scroll.saturating_add(1).min(app.diff_max_scroll);
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 app.diff_scroll = app.diff_scroll.saturating_sub(1);
             }
             KeyCode::PageDown => {
-                app.diff_scroll = app.diff_scroll.saturating_add(16);
+                app.diff_scroll = app.diff_scroll.saturating_add(16).min(app.diff_max_scroll);
             }
             KeyCode::PageUp => {
                 app.diff_scroll = app.diff_scroll.saturating_sub(16);
@@ -180,6 +184,9 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         KeyCode::Char('v') => {
             cycle_visualizer(app);
         }
+        KeyCode::Char('m') => {
+            app.open_model_picker();
+        }
         KeyCode::Char('[') => {
             jump_prompt(app, false);
         }
@@ -198,8 +205,8 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                     app.sidebar_selected = (app.sidebar_selected + 1).min(total - 1);
                 }
             } else {
-                app.conv_follow_tail = false;
-                app.conv_scroll = app.conv_scroll.saturating_add(1);
+                app.conv_scroll = app.conv_scroll.saturating_add(1).min(app.conv_max_scroll);
+                app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
             }
         }
         KeyCode::Char('k') | KeyCode::Up => {
@@ -211,8 +218,8 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             }
         }
         KeyCode::PageDown => {
-            app.conv_follow_tail = false;
-            app.conv_scroll = app.conv_scroll.saturating_add(18);
+            app.conv_scroll = app.conv_scroll.saturating_add(18).min(app.conv_max_scroll);
+            app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
         }
         KeyCode::PageUp => {
             app.conv_follow_tail = false;
@@ -470,12 +477,7 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
 async fn execute_local_command(app: &mut AppState, backend: &Arc<dyn AcpBackend>, name: &str) {
     match name {
         "model" => {
-            app.picker_selected = app
-                .current_model_id
-                .as_ref()
-                .and_then(|id| app.models.iter().position(|m| &m.model_id == id))
-                .unwrap_or(0);
-            app.modal = ActiveModal::ModelPicker;
+            app.open_model_picker();
         }
         "mode" => {
             app.picker_selected = app
@@ -593,27 +595,56 @@ async fn handle_session_switcher_key(
 }
 
 async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
+    let fam_count = app.model_families.len();
     match key.code {
-        KeyCode::Esc => app.modal = ActiveModal::None,
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
         KeyCode::Up | KeyCode::Char('k') => {
-            app.picker_selected = app.picker_selected.saturating_sub(1);
+            app.model_picker_family = app.model_picker_family.saturating_sub(1);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            if !app.models.is_empty() {
-                app.picker_selected = (app.picker_selected + 1).min(app.models.len() - 1);
+            if fam_count > 0 {
+                app.model_picker_family = (app.model_picker_family + 1).min(fam_count - 1);
+            }
+        }
+        KeyCode::Left | KeyCode::Char('h') => {
+            if let Some(var_idx) = app.model_picker_variants.get_mut(app.model_picker_family) {
+                *var_idx = var_idx.saturating_sub(1);
+            }
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            if let Some(fam) = app.model_families.get(app.model_picker_family)
+                && !fam.variants.is_empty()
+                && let Some(var_idx) = app.model_picker_variants.get_mut(app.model_picker_family)
+            {
+                *var_idx = (*var_idx + 1).min(fam.variants.len() - 1);
+            }
+        }
+        KeyCode::Tab => {
+            if let Some(fam) = app.model_families.get(app.model_picker_family)
+                && !fam.variants.is_empty()
+                && let Some(var_idx) = app.model_picker_variants.get_mut(app.model_picker_family)
+            {
+                *var_idx = (*var_idx + 1) % fam.variants.len();
             }
         }
         KeyCode::Enter => {
-            if let (Some(sid), Some(model)) = (
+            if let (Some(sid), Some(fam)) = (
                 app.session_id.clone(),
-                app.models.get(app.picker_selected).cloned(),
+                app.model_families.get(app.model_picker_family),
             ) {
-                match backend.set_model(&sid, &model.model_id).await {
-                    Ok(()) => {
-                        app.current_model_id = Some(model.model_id);
-                        app.set_toast(format!("Model: {}", model.name));
+                let var_idx = app
+                    .model_picker_variants
+                    .get(app.model_picker_family)
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(variant) = fam.variants.get(var_idx).cloned() {
+                    match backend.set_model(&sid, &variant.model_id).await {
+                        Ok(()) => {
+                            app.current_model_id = Some(variant.model_id);
+                            app.set_toast(format!("Model: {}", variant.full_name));
+                        }
+                        Err(e) => app.set_toast(format!("Model switch failed: {e}")),
                     }
-                    Err(e) => app.set_toast(format!("Model switch failed: {e}")),
                 }
             }
             app.modal = ActiveModal::None;
@@ -693,22 +724,52 @@ async fn handle_permission_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>
 
 pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
     match mouse.kind {
-        MouseEventKind::ScrollUp => {
-            if app.diff_inspector_open {
-                app.diff_scroll = app.diff_scroll.saturating_sub(3);
-            } else {
-                app.conv_follow_tail = false;
-                app.conv_scroll = app.conv_scroll.saturating_sub(3);
+        MouseEventKind::ScrollUp => match app.modal {
+            ActiveModal::ModelPicker => {
+                app.model_picker_family = app.model_picker_family.saturating_sub(1);
             }
-        }
-        MouseEventKind::ScrollDown => {
-            if app.diff_inspector_open {
-                app.diff_scroll = app.diff_scroll.saturating_add(3);
-            } else {
-                app.conv_follow_tail = false;
-                app.conv_scroll = app.conv_scroll.saturating_add(3);
+            ActiveModal::SessionSwitcher => {
+                app.session_selected = app.session_selected.saturating_sub(1);
             }
-        }
+            ActiveModal::ModePicker => {
+                app.picker_selected = app.picker_selected.saturating_sub(1);
+            }
+            _ => {
+                if app.diff_inspector_open {
+                    app.diff_scroll = app.diff_scroll.saturating_sub(3);
+                } else {
+                    app.conv_follow_tail = false;
+                    app.conv_scroll = app.conv_scroll.saturating_sub(3);
+                }
+            }
+        },
+        MouseEventKind::ScrollDown => match app.modal {
+            ActiveModal::ModelPicker => {
+                if !app.model_families.is_empty() {
+                    app.model_picker_family =
+                        (app.model_picker_family + 1).min(app.model_families.len() - 1);
+                }
+            }
+            ActiveModal::SessionSwitcher => {
+                let total = app.filtered_sessions().len() + 1;
+                if total > 0 {
+                    app.session_selected = (app.session_selected + 1).min(total - 1);
+                }
+            }
+            ActiveModal::ModePicker => {
+                if !app.modes.is_empty() {
+                    app.picker_selected = (app.picker_selected + 1).min(app.modes.len() - 1);
+                }
+            }
+            _ => {
+                if app.diff_inspector_open {
+                    app.diff_scroll = app.diff_scroll.saturating_add(3).min(app.diff_max_scroll);
+                } else {
+                    app.conv_scroll = app.conv_scroll.saturating_add(3).min(app.conv_max_scroll);
+                    app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
+                }
+            }
+        },
         _ => {}
     }
 }

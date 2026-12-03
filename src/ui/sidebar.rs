@@ -6,12 +6,12 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{AppState, Focus, ToolStatus};
 use crate::config::VisualizerMode;
-use crate::ui::layout::draw_hline;
+use crate::ui::layout::{adjust_scroll, draw_hline, render_sleek_scrollbar};
 use crate::visualizer::render_pulse_mini;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &AppState) {
+pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     // Only show mini pulse ribbon in sidebar once a conversation is active
     // (avoids duplicating the welcome ribbon while the main pane already shows it)
     let show_mini =
@@ -42,7 +42,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &AppState) {
     }
 }
 
-fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_tree_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let p = &app.palette;
     let bg = p.bg_base;
     let is_focused = app.focus == Focus::Sidebar;
@@ -56,6 +56,7 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     let inner_w = inner.width as usize;
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut selected_line_idx: Option<usize> = None;
     let spin = SPINNER[app.spinner_tick % SPINNER.len()];
 
     lines.push(Line::from(vec![
@@ -77,6 +78,9 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         for (idx, tc) in app.tool_calls.iter().enumerate() {
             let selected = is_focused && app.sidebar_selected == idx;
+            if selected {
+                selected_line_idx = Some(lines.len());
+            }
             let (sym, col) = match tc.status {
                 ToolStatus::Completed => ('✓', p.success),
                 ToolStatus::Failed => ('✗', p.error),
@@ -125,6 +129,9 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         let base_idx = app.tool_calls.len();
         for (i, f) in app.changed_files.iter().enumerate() {
             let selected = is_focused && app.sidebar_selected == base_idx + i;
+            if selected {
+                selected_line_idx = Some(lines.len());
+            }
             let cursor = if selected { "▸" } else { " " };
             let name = short_label(&f.path, inner_w.saturating_sub(13));
             lines.push(Line::from(vec![
@@ -158,7 +165,30 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         )));
     }
 
-    frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), inner);
+    let total_lines = lines.len();
+    let view_h = inner.height as usize;
+    if let Some(sel_y) = selected_line_idx {
+        adjust_scroll(&mut app.sidebar_scroll, sel_y, view_h);
+    }
+    let max_scroll = total_lines.saturating_sub(view_h);
+    app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(bg))
+            .scroll((app.sidebar_scroll as u16, 0)),
+        inner,
+    );
+
+    if total_lines > view_h {
+        let sb_area = Rect {
+            x: area.x + area.width.saturating_sub(1),
+            y: area.y,
+            width: 1,
+            height: area.height,
+        };
+        render_sleek_scrollbar(frame, sb_area, total_lines, view_h, app.sidebar_scroll, p);
+    }
 }
 
 fn render_mini_telemetry(frame: &mut Frame, area: Rect, app: &AppState) {

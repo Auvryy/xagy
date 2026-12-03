@@ -9,6 +9,7 @@ use crate::acp::protocol::{
     SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
 };
 use crate::app::files::fuzzy_score;
+use crate::app::models::{ModelFamily, find_active_position, group_models};
 use crate::config::{Config, DiffStyle, VisualizerMode};
 use crate::diff::DiffDocument;
 use crate::markdown::{CodeBlock, render_markdown};
@@ -324,11 +325,14 @@ pub struct AppState {
     pub sidebar_open: bool,
     pub visualizer_mode: VisualizerMode,
     pub conv_scroll: usize,
+    pub conv_max_scroll: usize,
     pub conv_follow_tail: bool,
     pub sidebar_selected: usize,
+    pub sidebar_scroll: usize,
     pub diff_inspector_open: bool,
     pub diff_selected_file: usize,
     pub diff_scroll: usize,
+    pub diff_max_scroll: usize,
     pub diff_style: DiffStyle,
 
     // Composer & modals
@@ -337,6 +341,11 @@ pub struct AppState {
     pub session_list: Vec<SessionSummary>,
     pub session_query: String,
     pub session_selected: usize,
+    pub session_scroll: usize,
+    pub model_families: Vec<ModelFamily>,
+    pub model_picker_family: usize,
+    pub model_picker_variants: Vec<usize>,
+    pub model_picker_scroll: usize,
     pub picker_selected: usize,
     pub pending_permission: Option<PermissionRequest>,
     pub workspace_files: Vec<String>,
@@ -388,17 +397,25 @@ impl AppState {
             sidebar_open,
             visualizer_mode,
             conv_scroll: 0,
+            conv_max_scroll: 0,
             conv_follow_tail: true,
             sidebar_selected: 0,
+            sidebar_scroll: 0,
             diff_inspector_open: false,
             diff_selected_file: 0,
             diff_scroll: 0,
+            diff_max_scroll: 0,
             diff_style,
             composer: ComposerState::default(),
             modal: ActiveModal::None,
             session_list: Vec::new(),
             session_query: String::new(),
             session_selected: 0,
+            session_scroll: 0,
+            model_families: Vec::new(),
+            model_picker_family: 0,
+            model_picker_variants: Vec::new(),
+            model_picker_scroll: 0,
             picker_selected: 0,
             pending_permission: None,
             workspace_files: Vec::new(),
@@ -437,6 +454,49 @@ impl AppState {
             "Solid deep-space void"
         };
         self.set_toast(label);
+    }
+
+    pub fn open_model_picker(&mut self) {
+        self.model_families = group_models(&self.models);
+        let active_pos =
+            find_active_position(&self.model_families, self.current_model_id.as_deref());
+        let active_label = active_pos.and_then(|(fi, vi)| {
+            self.model_families
+                .get(fi)
+                .and_then(|f| f.variants.get(vi))
+                .map(|v| v.label.clone())
+        });
+
+        self.model_picker_variants = self
+            .model_families
+            .iter()
+            .enumerate()
+            .map(|(fi, fam)| {
+                if let Some((afi, avi)) = active_pos
+                    && afi == fi
+                {
+                    return avi;
+                }
+                if let Some(ref lbl) = active_label
+                    && let Some(idx) = fam.variants.iter().position(|v| &v.label == lbl)
+                {
+                    return idx;
+                }
+                fam.variants
+                    .iter()
+                    .position(|v| v.label.eq_ignore_ascii_case("High"))
+                    .or_else(|| {
+                        fam.variants
+                            .iter()
+                            .position(|v| v.label.eq_ignore_ascii_case("Medium"))
+                    })
+                    .unwrap_or(0)
+            })
+            .collect();
+
+        self.model_picker_family = active_pos.map_or(0, |(fi, _)| fi);
+        self.model_picker_scroll = 0;
+        self.modal = ActiveModal::ModelPicker;
     }
 
     pub fn apply_session_init(&mut self, init: SessionStateInit, clear_turns: bool) {
@@ -641,11 +701,22 @@ impl AppState {
                 self.available_commands = available_commands;
             }
             SessionUpdate::ConfigOptionUpdate { config_options } => {
+                let thought_level = config_options
+                    .iter()
+                    .find(|o| o.id == "thought_level")
+                    .and_then(|o| o.current_value.as_deref());
                 for opt in &config_options {
                     if opt.id == "model"
                         && let Some(val) = &opt.current_value
                     {
-                        self.current_model_id = Some(val.clone());
+                        if self.models.iter().any(|m| &m.model_id == val) {
+                            self.current_model_id = Some(val.clone());
+                        } else if let Some(lvl) = thought_level {
+                            let combined = format!("{val}-{lvl}");
+                            if self.models.iter().any(|m| m.model_id == combined) {
+                                self.current_model_id = Some(combined);
+                            }
+                        }
                     } else if opt.id == "mode"
                         && let Some(val) = &opt.current_value
                     {
