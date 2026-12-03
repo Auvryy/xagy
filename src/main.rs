@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -259,7 +259,12 @@ async fn run_event_loop(
 
     loop {
         if dirty {
-            terminal.draw(|f| ui::draw(f, app))?;
+            // DEC Mode 2026 Synchronized Output prevents cursor strobe & tearing in Kitty
+            let _ = io::stdout().write_all(b"\x1b[?2026h");
+            let draw_res = terminal.draw(|f| ui::draw(f, app));
+            let _ = io::stdout().write_all(b"\x1b[?2026l");
+            let _ = io::stdout().flush();
+            draw_res?;
             dirty = false;
         }
 
@@ -269,17 +274,12 @@ async fn run_event_loop(
 
         let animating = app.is_animating();
         let tick_sleep = if animating {
-            let ms = if app.turns.is_empty()
-                && !app.streaming
-                && app.modal != xagy::app::ActiveModal::VisualizerFull
-            {
-                62
-            } else {
-                36
-            };
-            tokio::time::sleep(Duration::from_millis(ms))
+            tokio::time::sleep(Duration::from_millis(36))
+        } else if let Some(rem) = app.toast_remaining() {
+            // One-shot wake when toast expires instead of 28 FPS spin
+            tokio::time::sleep(rem + Duration::from_millis(16))
         } else {
-            // Low-CPU idle: wake infrequently only if needed, zero 60Hz spin
+            // Zero-CPU idle: no cursor blink or background redraws
             tokio::time::sleep(Duration::from_secs(300))
         };
         tokio::pin!(tick_sleep);

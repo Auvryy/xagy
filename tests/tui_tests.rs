@@ -233,7 +233,9 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     .await;
     assert_eq!(app.modal, ActiveModal::SessionSwitcher);
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
-    assert!(buffer_to_string(&term).contains("New Session"));
+    let sess_screen = buffer_to_string(&term);
+    assert!(sess_screen.contains("Resume Session"));
+    assert!(sess_screen.contains("Demo: Structured ACP TUI"));
     handle_key_event(
         &mut app,
         &backend,
@@ -294,6 +296,10 @@ async fn composer_supports_multiline_and_file_picker() {
 async fn empty_session_renders_minimal_welcome_across_sizes() {
     let mut app = AppState::new(Config::default(), "/tmp".to_string());
     app.agent_name = "Antigravity ACP Server".to_string();
+    assert!(
+        !app.is_animating(),
+        "idle welcome screen must not spin/blink cursor"
+    );
     for (w, h) in [(80, 24), (140, 42), (180, 50)] {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
@@ -455,4 +461,87 @@ async fn scrollbar_thumb_matches_top_and_bottom_and_clamps_cleanly() {
     assert_eq!(app.conv_scroll, app.conv_max_scroll);
     assert!(app.conv_follow_tail);
     assert_eq!(term.backend().buffer()[(89, 14)].symbol(), "┃");
+}
+
+#[tokio::test]
+async fn resume_command_shift_tab_and_searchable_model_picker_work() {
+    let (mut app, backend, mut rx) = setup_demo_app().await;
+    app.focus = Focus::Composer;
+
+    // 1. Shift+Tab cycles agent mode Default -> Accept edits
+    assert_eq!(app.current_mode_id.as_deref(), Some("default"));
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+    )
+    .await;
+    assert_eq!(app.current_mode_id.as_deref(), Some("accept-edits"));
+
+    // 2. Typing "/resume" + Enter opens SessionSwitcher with past sessions first (not "+ New Session")
+    for ch in ['/', 'r', 'e', 's', 'u', 'm', 'e'] {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        )
+        .await;
+    }
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+    assert_eq!(app.session_selected, 0);
+
+    // Filter for "Contrast" and press Enter -> resumes demo-session-002
+    for ch in ['C', 'o', 'n', 't', 'r', 'a', 's', 't'] {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        )
+        .await;
+    }
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    while let Ok(ev) = rx.try_recv() {
+        app.handle_backend_event(ev);
+    }
+    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(app.session_id.as_deref(), Some("demo-session-002"));
+
+    // 3. Open Model Picker via Alt+M, type "argon" to filter to Orchestrator & highlight Argon, Enter applies
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::ModelPicker);
+    for ch in ['a', 'r', 'g', 'o', 'n'] {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        )
+        .await;
+    }
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(
+        app.current_model_id.as_deref(),
+        Some("gemini-pro-orchestrator-argon")
+    );
 }

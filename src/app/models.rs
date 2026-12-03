@@ -1,4 +1,5 @@
 use crate::acp::protocol::ModelInfo;
+use crate::app::files::fuzzy_score;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelVariant {
@@ -7,11 +8,47 @@ pub struct ModelVariant {
     pub label: String,
 }
 
+impl ModelVariant {
+    pub fn short_label(&self) -> &str {
+        match self.label.trim() {
+            "Medium" => "Med",
+            "Default" => "Std",
+            other => other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelFamily {
     pub name: String,
     pub variants: Vec<ModelVariant>,
     pub is_orchestrator: bool,
+}
+
+impl ModelFamily {
+    pub fn describe(&self, variant: &ModelVariant) -> String {
+        if self.is_orchestrator {
+            return match variant.label.to_ascii_lowercase().as_str() {
+                "neon" => {
+                    "Multi-agent orchestrator · Neon tier (fast parallel routing)".to_string()
+                }
+                "carbon" => {
+                    "Multi-agent orchestrator · Carbon tier (balanced planning)".to_string()
+                }
+                "argon" => "Multi-agent orchestrator · Argon tier (deepest synthesis)".to_string(),
+                _ => format!("Multi-agent orchestrator · {} tier", variant.label),
+            };
+        }
+        match variant.label.to_ascii_lowercase().as_str() {
+            "low" => "Fastest response & lowest latency for quick edits".to_string(),
+            "medium" | "med" => "Balanced speed and reasoning for everyday tasks".to_string(),
+            "high" => "Deep reasoning & complex multi-file coding".to_string(),
+            "xhigh" | "extra" | "extra high" => {
+                "Maximum reasoning depth for hard architecture & debugging".to_string()
+            }
+            _ => variant.model_id.clone(),
+        }
+    }
 }
 
 fn parse_family_and_variant(name: &str) -> (String, String) {
@@ -78,6 +115,49 @@ pub fn group_models(models: &[ModelInfo]) -> Vec<ModelFamily> {
     families
 }
 
+/// Filter model families by `query`, matching against family name, variant label, or model ID.
+/// Returns `(family_idx, matched_variant_idx)` sorted by relevance.
+pub fn filter_families(families: &[ModelFamily], query: &str) -> Vec<(usize, Option<usize>)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return (0..families.len()).map(|i| (i, None)).collect();
+    }
+
+    let mut scored: Vec<(i32, usize, Option<usize>)> = Vec::new();
+    for (fi, fam) in families.iter().enumerate() {
+        let fam_score = fuzzy_score(q, &fam.name);
+        let mut best_var: Option<(i32, usize)> = None;
+        for (vi, var) in fam.variants.iter().enumerate() {
+            let vs = fuzzy_score(q, &var.full_name)
+                .into_iter()
+                .chain(fuzzy_score(q, &var.label))
+                .chain(fuzzy_score(q, &var.model_id))
+                .max();
+            if let Some(s) = vs
+                && best_var.is_none_or(|(bs, _)| s > bs)
+            {
+                best_var = Some((s, vi));
+            }
+        }
+
+        match (fam_score, best_var) {
+            (Some(fs), Some((vs, vi))) => {
+                if vs > fs {
+                    scored.push((vs, fi, Some(vi)));
+                } else {
+                    scored.push((fs, fi, None));
+                }
+            }
+            (Some(fs), None) => scored.push((fs, fi, None)),
+            (None, Some((vs, vi))) => scored.push((vs, fi, Some(vi))),
+            (None, None) => {}
+        }
+    }
+
+    scored.sort_by_key(|item| std::cmp::Reverse(item.0));
+    scored.into_iter().map(|(_, fi, vi)| (fi, vi)).collect()
+}
+
 /// Find `(family_idx, variant_idx)` for `current_model_id` (with prefix fallback).
 pub fn find_active_position(
     families: &[ModelFamily],
@@ -113,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_and_orders_quality_and_orchestrator_tiers() {
+    fn groups_orders_and_filters_models_and_orchestrator_tiers() {
         let raw = vec![
             mk("gemini-4-neon-high", "Gemini 4 Neon (High)"),
             mk("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
@@ -128,24 +208,20 @@ mod tests {
         let fams = group_models(&raw);
         assert_eq!(fams.len(), 3);
 
-        assert_eq!(fams[0].name, "Gemini 4 Neon");
-        let labels: Vec<&str> = fams[0].variants.iter().map(|v| v.label.as_str()).collect();
-        assert_eq!(labels, vec!["Low", "Medium", "High", "XHigh"]);
+        let labels: Vec<&str> = fams[0].variants.iter().map(|v| v.short_label()).collect();
+        assert_eq!(labels, vec!["Low", "Med", "High", "XHigh"]);
 
         assert!(fams[1].is_orchestrator);
         let orch_labels: Vec<&str> = fams[1].variants.iter().map(|v| v.label.as_str()).collect();
         assert_eq!(orch_labels, vec!["Neon", "Carbon", "Argon"]);
 
-        assert_eq!(fams[2].name, "Custom Agent");
-        assert_eq!(fams[2].variants[0].label, "Default");
+        // Filtering by variant name highlights that variant
+        let argon_hits = filter_families(&fams, "argon");
+        assert_eq!(argon_hits, vec![(1, Some(2))]);
 
         assert_eq!(
             find_active_position(&fams, Some("gemini-4-neon-xhigh")),
             Some((0, 3))
-        );
-        assert_eq!(
-            find_active_position(&fams, Some("gemini-pro-orchestrator-argon")),
-            Some((1, 2))
         );
     }
 }

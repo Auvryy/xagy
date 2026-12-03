@@ -96,21 +96,11 @@ fn put_str(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style, max_w: u16) 
 }
 
 fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
-    let p = &app.palette;
-    let popup = centered_rect(64, 58, area);
+    let p = app.palette.clone();
+    let popup = centered_rect(72, 60, area);
     frame.render_widget(Clear, popup);
-    let buf = frame.buffer_mut();
 
-    draw_cinema_modal_box(popup, buf, " SELECT ACP SESSION [ENTER / ESC] ", p);
-
-    let scrim = p.bg_elevated;
-    let inv_fg = if p.is_ansi {
-        Color::Black
-    } else {
-        Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
-    };
-    let mw = popup.width.saturating_sub(3);
-    let all_filtered: Vec<(String, String)> = app
+    let all_filtered: Vec<(String, String, String, String)> = app
         .filtered_sessions()
         .into_iter()
         .map(|s| {
@@ -120,89 +110,144 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 .filter(|t| !t.is_empty())
                 .unwrap_or(&s.session_id)
                 .to_string();
-            let short_id: String = s.session_id.chars().take(8).collect();
-            (short_id, title)
+            let date = s
+                .updated_at
+                .as_deref()
+                .map(format_short_timestamp)
+                .unwrap_or_else(|| "          ".to_string());
+            let dir = s
+                .cwd
+                .rsplit('/')
+                .next()
+                .filter(|d| !d.is_empty())
+                .unwrap_or("~")
+                .to_string();
+            (s.session_id.clone(), date, dir, title)
         })
         .collect();
 
-    put_str(
-        buf,
-        popup.x + 2,
-        popup.y + 1,
-        &format!(
-            "FILTER: {}_  ({} matches)",
-            app.session_query,
-            all_filtered.len()
-        ),
-        Style::default().fg(p.accent_secondary).bg(scrim),
-        mw.saturating_sub(2),
-    );
-
-    let new_sel = app.session_selected == 0;
-    let new_style = if new_sel {
-        Style::default()
-            .fg(inv_fg)
-            .bg(p.accent_primary)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(p.success).bg(scrim)
-    };
-    put_str(
-        buf,
-        popup.x + 1,
-        popup.y + 3,
-        &format!("{} + New Session", if new_sel { "▶" } else { " " }),
-        new_style,
-        mw,
-    );
-
     let max_rows = popup.height.saturating_sub(5).max(1) as usize;
-    if app.session_selected == 0 {
-        app.session_scroll = 0;
+    if !all_filtered.is_empty() {
+        app.session_selected = app.session_selected.min(all_filtered.len() - 1);
+        adjust_scroll(&mut app.session_scroll, app.session_selected, max_rows);
+        app.session_scroll = app
+            .session_scroll
+            .min(all_filtered.len().saturating_sub(max_rows));
     } else {
-        let sess_cursor = app.session_selected.saturating_sub(1);
-        adjust_scroll(&mut app.session_scroll, sess_cursor, max_rows);
+        app.session_selected = 0;
+        app.session_scroll = 0;
     }
-    let max_scroll = all_filtered.len().saturating_sub(max_rows);
-    app.session_scroll = app.session_scroll.min(max_scroll);
     let scroll_start = app.session_scroll;
 
-    for (i, (short_id, title)) in all_filtered
-        .iter()
-        .skip(scroll_start)
-        .take(max_rows)
-        .enumerate()
     {
-        let abs_idx = scroll_start + i + 1;
-        let sel = app.session_selected == abs_idx;
-        let line = format!("{} {} │ {}", if sel { "▶" } else { " " }, short_id, title);
-        let st = if sel {
-            Style::default()
-                .fg(inv_fg)
-                .bg(p.accent_primary)
-                .add_modifier(Modifier::BOLD)
+        let buf = frame.buffer_mut();
+        draw_cinema_modal_box(
+            popup,
+            buf,
+            " Resume Session · Enter load · Ctrl+N new · Esc close ",
+            &p,
+        );
+
+        let scrim = p.bg_elevated;
+        let inv_fg = if p.is_ansi {
+            Color::Black
         } else {
-            Style::default().fg(p.fg_secondary).bg(scrim)
+            Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
         };
-        put_str(buf, popup.x + 1, popup.y + 4 + i as u16, &line, st, mw);
+        let mw = popup.width.saturating_sub(3);
+
+        put_str(
+            buf,
+            popup.x + 2,
+            popup.y + 1,
+            &format!(
+                "Filter: {}_   ({} conversations)",
+                app.session_query,
+                all_filtered.len()
+            ),
+            Style::default().fg(p.accent_primary).bg(scrim),
+            mw.saturating_sub(2),
+        );
+        for x in popup.x + 1..popup.x + popup.width.saturating_sub(1) {
+            if let Some(c) = buf.cell_mut((x, popup.y + 2)) {
+                c.set_char('─')
+                    .set_style(Style::default().fg(p.divider).bg(scrim));
+            }
+        }
+
+        if all_filtered.is_empty() {
+            put_str(
+                buf,
+                popup.x + 2,
+                popup.y + 3,
+                "No matching conversations. Press Ctrl+N to start a new session.",
+                Style::default().fg(p.fg_muted).bg(scrim),
+                mw.saturating_sub(2),
+            );
+            return;
+        }
+
+        for (i, (sid, date, dir, title)) in all_filtered
+            .iter()
+            .skip(scroll_start)
+            .take(max_rows)
+            .enumerate()
+        {
+            let abs_idx = scroll_start + i;
+            let sel = app.session_selected == abs_idx;
+            let is_cur = app.session_id.as_deref() == Some(sid.as_str());
+            let mark = if is_cur { "●" } else { " " };
+            let line = format!(
+                "{} {mark} {date}  {:<12} │ {title}",
+                if sel { "▶" } else { " " },
+                dir.chars().take(12).collect::<String>()
+            );
+            let st = if sel {
+                Style::default()
+                    .fg(inv_fg)
+                    .bg(p.accent_primary)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.fg_secondary).bg(scrim)
+            };
+            put_str(buf, popup.x + 1, popup.y + 3 + i as u16, &line, st, mw);
+        }
+
+        let footer_y = popup.y + popup.height.saturating_sub(2);
+        put_str(
+            buf,
+            popup.x + 2,
+            footer_y,
+            "↑↓ select · type to filter · Enter resume · Ctrl+N new session",
+            Style::default().fg(p.fg_dim).bg(scrim),
+            mw.saturating_sub(2),
+        );
     }
 
     if all_filtered.len() > max_rows {
         let sb_area = Rect {
             x: popup.x + popup.width.saturating_sub(2),
-            y: popup.y + 4,
+            y: popup.y + 3,
             width: 1,
             height: max_rows as u16,
         };
-        let p_clone = app.palette.clone();
         render_sleek_scrollbar(
             frame,
             sb_area,
             all_filtered.len(),
             max_rows,
             scroll_start,
-            &p_clone,
+            &p,
         );
+    }
+}
+
+fn format_short_timestamp(iso: &str) -> String {
+    // e.g. "2026-12-03T05:13:35Z" -> "12-03 05:13"
+    if iso.len() >= 16 {
+        format!("{} {}", &iso[5..10], &iso[11..16])
+    } else {
+        iso.chars().take(11).collect()
     }
 }
 
@@ -278,21 +323,22 @@ fn render_permission_modal(frame: &mut Frame, area: Rect, app: &AppState) {
 
 fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let p = app.palette.clone();
-    let popup = centered_rect(72, 54, area);
+    let popup = centered_rect(76, 56, area);
     frame.render_widget(Clear, popup);
 
-    let fam_len = app.model_families.len();
-    let max_rows = popup.height.saturating_sub(5).max(1) as usize;
-    let focused = if fam_len == 0 {
+    let filtered = app.filtered_model_families();
+    let vis_len = filtered.len();
+    let max_rows = popup.height.saturating_sub(7).max(1) as usize;
+    let focused_vis = if vis_len == 0 {
         0
     } else {
-        app.model_picker_family.min(fam_len - 1)
+        app.model_picker_family.min(vis_len - 1)
     };
-    if fam_len > 0 {
-        adjust_scroll(&mut app.model_picker_scroll, focused, max_rows);
+    if vis_len > 0 {
+        adjust_scroll(&mut app.model_picker_scroll, focused_vis, max_rows);
         app.model_picker_scroll = app
             .model_picker_scroll
-            .min(fam_len.saturating_sub(max_rows));
+            .min(vis_len.saturating_sub(max_rows));
     } else {
         app.model_picker_scroll = 0;
     }
@@ -303,7 +349,7 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
         draw_cinema_modal_box(
             popup,
             buf,
-            " Select Model · ↑↓ model · ←→ quality/tier · Enter apply ",
+            " Model & Quality · 1-9 jump · ↑↓ model · ←→/Tab tier · Enter apply ",
             &p,
         );
 
@@ -315,41 +361,70 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
         };
         let mw = popup.width.saturating_sub(3);
 
-        if fam_len == 0 {
+        put_str(
+            buf,
+            popup.x + 2,
+            popup.y + 1,
+            &format!(
+                "Filter: {}_   ({}/{} models)",
+                app.model_picker_query,
+                vis_len,
+                app.model_families.len()
+            ),
+            Style::default().fg(p.accent_primary).bg(scrim),
+            mw.saturating_sub(2),
+        );
+        for x in popup.x + 1..popup.x + popup.width.saturating_sub(1) {
+            if let Some(c) = buf.cell_mut((x, popup.y + 2)) {
+                c.set_char('─')
+                    .set_style(Style::default().fg(p.divider).bg(scrim));
+            }
+            if let Some(c) = buf.cell_mut((x, popup.y + popup.height.saturating_sub(3))) {
+                c.set_char('─')
+                    .set_style(Style::default().fg(p.divider).bg(scrim));
+            }
+        }
+
+        if vis_len == 0 {
             put_str(
                 buf,
                 popup.x + 2,
-                popup.y + 2,
-                "No models available from ACP backend.",
+                popup.y + 3,
+                "No models match your filter. Press Esc to clear.",
                 Style::default().fg(p.fg_muted).bg(scrim),
                 mw.saturating_sub(2),
             );
             return;
         }
 
-        for (row_offset, (fi, fam)) in app
-            .model_families
+        for (row_offset, (vis_idx, (fi, _))) in filtered
             .iter()
             .enumerate()
             .skip(scroll_start)
             .take(max_rows)
             .enumerate()
         {
-            let y = popup.y + 2 + row_offset as u16;
-            let is_focused = fi == focused;
+            let fam = &app.model_families[*fi];
+            let y = popup.y + 3 + row_offset as u16;
+            let is_focused = vis_idx == focused_vis;
             let is_active_fam = app
                 .current_model_id
                 .as_deref()
                 .is_some_and(|cid| fam.variants.iter().any(|v| v.model_id == cid));
             let sel_vi = app
                 .model_picker_variants
-                .get(fi)
+                .get(*fi)
                 .copied()
                 .unwrap_or(0)
                 .min(fam.variants.len().saturating_sub(1));
 
             let cursor = if is_focused { "▶" } else { " " };
             let dot = if is_active_fam { "●" } else { " " };
+            let num = if vis_idx < 9 {
+                format!("{}", vis_idx + 1)
+            } else {
+                " ".to_string()
+            };
             let name_col = if is_focused {
                 p.fg_primary
             } else {
@@ -361,12 +436,12 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
             }
 
             let name_str = format!(
-                "{cursor} {dot} {:<20}",
-                fam.name.chars().take(20).collect::<String>()
+                "{cursor} {num} {dot} {:<19}",
+                fam.name.chars().take(19).collect::<String>()
             );
-            put_str(buf, popup.x + 1, y, &name_str, name_st, 25);
+            put_str(buf, popup.x + 1, y, &name_str, name_st, 26);
 
-            let mut x = popup.x + 26;
+            let mut x = popup.x + 27;
             let max_x = popup.x + popup.width.saturating_sub(3);
             if fam.variants.len() > 1 {
                 let arrow_col = if is_focused {
@@ -375,13 +450,11 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     p.fg_dim
                 };
                 put_str(buf, x, y, "◂ ", Style::default().fg(arrow_col).bg(scrim), 2);
-                x += 2;
-            } else {
-                x += 2;
             }
+            x += 2;
 
             for (vi, var) in fam.variants.iter().enumerate() {
-                let pill = format!(" {} ", var.label);
+                let pill = format!(" {} ", var.short_label());
                 let pw = pill.chars().count() as u16;
                 if x + pw + 2 >= max_x {
                     break;
@@ -415,34 +488,34 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
             }
         }
 
-        let sel_vi = app.model_picker_variants.get(focused).copied().unwrap_or(0);
-        if let Some(variant) = app.model_families[focused].variants.get(sel_vi) {
-            let footer_y = popup.y + popup.height.saturating_sub(2);
-            let footer = format!(
-                "Selected: {}  ({}/{})",
-                variant.full_name,
-                focused + 1,
-                fam_len
-            );
-            put_str(
-                buf,
-                popup.x + 2,
-                footer_y,
-                &footer,
-                Style::default().fg(p.fg_muted).bg(scrim),
-                mw.saturating_sub(2),
-            );
+        if let Some((fi, _)) = filtered.get(focused_vis).copied()
+            && let Some(fam) = app.model_families.get(fi)
+        {
+            let sel_vi = app.model_picker_variants.get(fi).copied().unwrap_or(0);
+            if let Some(variant) = fam.variants.get(sel_vi) {
+                let footer_y = popup.y + popup.height.saturating_sub(2);
+                let desc = fam.describe(variant);
+                let footer = format!("{} — {}", variant.full_name, desc);
+                put_str(
+                    buf,
+                    popup.x + 2,
+                    footer_y,
+                    &footer,
+                    Style::default().fg(p.fg_muted).bg(scrim),
+                    mw.saturating_sub(2),
+                );
+            }
         }
     }
 
-    if fam_len > max_rows {
+    if vis_len > max_rows {
         let sb_area = Rect {
             x: popup.x + popup.width.saturating_sub(2),
-            y: popup.y + 2,
+            y: popup.y + 3,
             width: 1,
             height: max_rows as u16,
         };
-        render_sleek_scrollbar(frame, sb_area, fam_len, max_rows, scroll_start, &p);
+        render_sleek_scrollbar(frame, sb_area, vis_len, max_rows, scroll_start, &p);
     }
 }
 
@@ -503,17 +576,17 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         ("t / Ctrl+T", "Expand or collapse Thinking block"),
         ("Ctrl+Y", "Copy latest code block (OSC 52 + clipboard)"),
         ("[ / ]", "Jump to previous / next User Prompt"),
-        ("Ctrl+P", "Fuzzy Session Switcher (resume or new)"),
+        ("Ctrl+P / /resume", "Resume past conversation (Ctrl+N new)"),
+        (
+            "Shift+Tab / /mode",
+            "Cycle agent mode (Default/Accept/Auto/Plan)",
+        ),
         ("g / Ctrl+G", "Toggle Glass Transparency vs Solid Void"),
         (
             "v / Ctrl+V",
             "Cycle Braille Pulse visualizer (mini / full / off)",
         ),
-        (
-            "Alt+M / /model",
-            "Model & quality/Orchestrator tier selector (←→)",
-        ),
-        ("/mode", "Switch agent permission mode"),
+        ("Alt+M / /model", "Searchable 2D model & tier selector (←→)"),
         ("/theme", "Cycle theme tier (dark / ansi / watcher)"),
         ("Ctrl+C", "Cancel generation (or quit when idle)"),
     ];

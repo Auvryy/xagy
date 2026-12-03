@@ -34,7 +34,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 return;
             }
             KeyCode::Char('p') => {
-                open_session_switcher(app, backend).await;
+                open_session_switcher(app, backend, "").await;
                 return;
             }
             KeyCode::Char('y') => {
@@ -68,7 +68,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 return;
             }
             KeyCode::Char('m') => {
-                app.open_model_picker();
+                app.open_model_picker("");
                 return;
             }
             _ => {}
@@ -112,6 +112,12 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             return;
         }
         ActiveModal::PermissionPrompt | ActiveModal::None => {}
+    }
+
+    // Shift+Tab cycles agent permission modes anywhere when no modal is open
+    if key.code == KeyCode::BackTab {
+        cycle_agent_mode(app, backend).await;
+        return;
     }
 
     // 4. Diff Inspector focus
@@ -185,7 +191,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             cycle_visualizer(app);
         }
         KeyCode::Char('m') => {
-            app.open_model_picker();
+            app.open_model_picker("");
         }
         KeyCode::Char('[') => {
             jump_prompt(app, false);
@@ -326,7 +332,12 @@ async fn handle_composer_key(
                     app.composer.cmd_popup.active = false;
                     if picked.is_local {
                         app.composer.clear();
-                        execute_local_command(app, backend, &name).await;
+                        execute_local_command(app, backend, &name, "").await;
+                        return;
+                    }
+                    if matches!(name.as_str(), "compact" | "learn") {
+                        app.composer.clear();
+                        send_prompt_text(app, backend, format!("/{name}")).await;
                         return;
                     }
                     let row = app.composer.cmd_popup.trigger_row;
@@ -390,6 +401,10 @@ async fn handle_composer_key(
         KeyCode::Char('u') if ctrl => {
             app.composer.clear();
         }
+        KeyCode::Char('w') if ctrl => {
+            app.composer.delete_word_before_cursor();
+            refresh_composer_popups(app);
+        }
         KeyCode::Char(ch) if !ctrl && !alt => {
             app.composer.insert_char(ch);
             if ch == '@' {
@@ -447,37 +462,58 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     }
 
     if let Some(cmd) = trimmed.strip_prefix('/') {
-        let cmd_name = cmd.split_whitespace().next().unwrap_or("");
+        let mut parts = cmd.splitn(2, char::is_whitespace);
+        let cmd_name = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("").trim();
         if matches!(
             cmd_name,
-            "model" | "mode" | "theme" | "glass" | "new" | "sessions" | "help"
+            "resume"
+                | "sessions"
+                | "model"
+                | "mode"
+                | "theme"
+                | "glass"
+                | "new"
+                | "clear"
+                | "help"
+                | "quit"
+                | "exit"
         ) {
             app.composer.clear();
-            execute_local_command(app, backend, cmd_name).await;
+            execute_local_command(app, backend, cmd_name, rest).await;
             return;
         }
     }
 
+    app.composer.history.push(trimmed.clone());
+    app.composer.clear();
+    send_prompt_text(app, backend, trimmed).await;
+}
+
+async fn send_prompt_text(app: &mut AppState, backend: &Arc<dyn AcpBackend>, text: String) {
     let Some(sid) = app.session_id.clone() else {
         app.set_toast("No active ACP session");
         return;
     };
 
-    app.composer.history.push(trimmed.clone());
-    app.composer.clear();
-    app.push_user_turn(trimmed.clone());
+    app.push_user_turn(text.clone());
     app.streaming = true;
 
-    if let Err(e) = backend.start_prompt(&sid, &trimmed).await {
+    if let Err(e) = backend.start_prompt(&sid, &text).await {
         app.streaming = false;
         app.set_toast(format!("Send failed: {e}"));
     }
 }
 
-async fn execute_local_command(app: &mut AppState, backend: &Arc<dyn AcpBackend>, name: &str) {
+async fn execute_local_command(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    name: &str,
+    arg: &str,
+) {
     match name {
         "model" => {
-            app.open_model_picker();
+            app.open_model_picker(arg);
         }
         "mode" => {
             app.picker_selected = app
@@ -493,13 +529,16 @@ async fn execute_local_command(app: &mut AppState, backend: &Arc<dyn AcpBackend>
         "glass" => {
             app.toggle_glass();
         }
-        "sessions" => {
-            open_session_switcher(app, backend).await;
+        "resume" | "sessions" => {
+            open_session_switcher(app, backend, arg).await;
         }
         "help" => {
             app.modal = ActiveModal::Help;
         }
-        "new" => match backend.new_session(&app.cwd).await {
+        "quit" | "exit" => {
+            app.should_quit = true;
+        }
+        "new" | "clear" => match backend.new_session(&app.cwd).await {
             Ok(init) => {
                 app.apply_session_init(init, true);
                 app.session_title = "New Session".to_string();
@@ -511,12 +550,13 @@ async fn execute_local_command(app: &mut AppState, backend: &Arc<dyn AcpBackend>
     }
 }
 
-async fn open_session_switcher(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+async fn open_session_switcher(app: &mut AppState, backend: &Arc<dyn AcpBackend>, query: &str) {
     match backend.list_sessions(&app.cwd).await {
         Ok(list) => {
             app.session_list = list;
-            app.session_query.clear();
+            app.session_query = query.trim().to_string();
             app.session_selected = 0;
+            app.session_scroll = 0;
             app.modal = ActiveModal::SessionSwitcher;
         }
         Err(e) => app.set_toast(format!("Failed to list sessions: {e}")),
@@ -528,17 +568,45 @@ async fn handle_session_switcher_key(
     backend: &Arc<dyn AcpBackend>,
     key: KeyEvent,
 ) {
-    let filtered_ids: Vec<String> = app
+    let filtered: Vec<(String, String, String)> = app
         .filtered_sessions()
         .into_iter()
-        .map(|s| s.session_id.clone())
+        .map(|s| {
+            let title = s
+                .title
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .unwrap_or(&s.session_id)
+                .to_string();
+            let cwd = if s.cwd.trim().is_empty() {
+                app.cwd.clone()
+            } else {
+                s.cwd.clone()
+            };
+            (s.session_id.clone(), cwd, title)
+        })
         .collect();
-    let total_rows = filtered_ids.len() + 1; // +1 for "+ New Session"
+    let total_rows = filtered.len();
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     match key.code {
         KeyCode::Esc => {
-            app.modal = ActiveModal::None;
+            if !app.session_query.is_empty() {
+                app.session_query.clear();
+                app.session_selected = 0;
+            } else {
+                app.modal = ActiveModal::None;
+            }
         }
+        KeyCode::Char('n') if ctrl => match backend.new_session(&app.cwd).await {
+            Ok(init) => {
+                app.apply_session_init(init, true);
+                app.session_title = "New Session".to_string();
+                app.modal = ActiveModal::None;
+                app.set_toast("Started new session");
+            }
+            Err(e) => app.set_toast(format!("Failed: {e}")),
+        },
         KeyCode::Up => {
             app.session_selected = app.session_selected.saturating_sub(1);
         }
@@ -552,41 +620,27 @@ async fn handle_session_switcher_key(
             app.session_selected = 0;
         }
         KeyCode::Enter => {
-            if app.session_selected == 0 {
-                match backend.new_session(&app.cwd).await {
-                    Ok(init) => {
-                        app.apply_session_init(init, true);
-                        app.session_title = "New Session".to_string();
-                        app.modal = ActiveModal::None;
-                        app.set_toast("Started new session");
-                    }
-                    Err(e) => app.set_toast(format!("Failed: {e}")),
-                }
-            } else if let Some(sid) = filtered_ids.get(app.session_selected - 1) {
-                let title = app
-                    .session_list
-                    .iter()
-                    .find(|s| &s.session_id == sid)
-                    .and_then(|s| s.title.clone())
-                    .unwrap_or_else(|| sid.clone());
+            if let Some((sid, sess_cwd, title)) = filtered.get(app.session_selected) {
                 app.turns.clear();
                 app.tool_calls.clear();
                 app.tool_index.clear();
                 app.changed_files.clear();
                 app.prompt_count = 0;
                 app.conv_scroll = 0;
-                match backend.load_session(sid, &app.cwd).await {
+                app.conv_follow_tail = true;
+                app.diff_inspector_open = false;
+                match backend.load_session(sid, sess_cwd).await {
                     Ok(init) => {
                         app.apply_session_init(init, false);
-                        app.session_title = title;
+                        app.session_title = title.clone();
                         app.modal = ActiveModal::None;
-                        app.set_toast("Session loaded");
+                        app.set_toast(format!("Resumed: {title}"));
                     }
-                    Err(e) => app.set_toast(format!("Load failed: {e}")),
+                    Err(e) => app.set_toast(format!("Resume failed: {e}")),
                 }
             }
         }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char(c) if !ctrl => {
             app.session_query.push(c);
             app.session_selected = 0;
         }
@@ -595,48 +649,78 @@ async fn handle_session_switcher_key(
 }
 
 async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
-    let fam_count = app.model_families.len();
+    let filtered = app.filtered_model_families();
+    let vis_count = filtered.len();
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.model_picker_family = app.model_picker_family.saturating_sub(1);
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if fam_count > 0 {
-                app.model_picker_family = (app.model_picker_family + 1).min(fam_count - 1);
+        KeyCode::Esc => {
+            if !app.model_picker_query.is_empty() {
+                app.model_picker_query.clear();
+                app.model_picker_family = 0;
+            } else {
+                app.modal = ActiveModal::None;
             }
         }
-        KeyCode::Left | KeyCode::Char('h') => {
-            if let Some(var_idx) = app.model_picker_variants.get_mut(app.model_picker_family) {
+        KeyCode::Up => {
+            app.model_picker_family = app.model_picker_family.saturating_sub(1);
+            app.sync_model_filter_variant();
+        }
+        KeyCode::Down => {
+            if vis_count > 0 {
+                app.model_picker_family = (app.model_picker_family + 1).min(vis_count - 1);
+                app.sync_model_filter_variant();
+            }
+        }
+        KeyCode::Left => {
+            if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
+                && let Some(var_idx) = app.model_picker_variants.get_mut(fi)
+            {
                 *var_idx = var_idx.saturating_sub(1);
             }
         }
-        KeyCode::Right | KeyCode::Char('l') => {
-            if let Some(fam) = app.model_families.get(app.model_picker_family)
+        KeyCode::Right => {
+            if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
+                && let Some(fam) = app.model_families.get(fi)
                 && !fam.variants.is_empty()
-                && let Some(var_idx) = app.model_picker_variants.get_mut(app.model_picker_family)
+                && let Some(var_idx) = app.model_picker_variants.get_mut(fi)
             {
                 *var_idx = (*var_idx + 1).min(fam.variants.len() - 1);
             }
         }
         KeyCode::Tab => {
-            if let Some(fam) = app.model_families.get(app.model_picker_family)
+            if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
+                && let Some(fam) = app.model_families.get(fi)
                 && !fam.variants.is_empty()
-                && let Some(var_idx) = app.model_picker_variants.get_mut(app.model_picker_family)
+                && let Some(var_idx) = app.model_picker_variants.get_mut(fi)
             {
                 *var_idx = (*var_idx + 1) % fam.variants.len();
             }
         }
+        KeyCode::Backspace => {
+            app.model_picker_query.pop();
+            app.model_picker_family = 0;
+            app.sync_model_filter_variant();
+        }
+        KeyCode::Char(d) if app.model_picker_query.is_empty() && ('1'..='9').contains(&d) => {
+            let idx = (d as usize) - ('1' as usize);
+            if idx < vis_count {
+                app.model_picker_family = idx;
+                app.sync_model_filter_variant();
+            }
+        }
+        KeyCode::Char(c) if !ctrl => {
+            app.model_picker_query.push(c);
+            app.model_picker_family = 0;
+            app.sync_model_filter_variant();
+        }
         KeyCode::Enter => {
-            if let (Some(sid), Some(fam)) = (
+            if let (Some(sid), Some((fi, _))) = (
                 app.session_id.clone(),
-                app.model_families.get(app.model_picker_family),
-            ) {
-                let var_idx = app
-                    .model_picker_variants
-                    .get(app.model_picker_family)
-                    .copied()
-                    .unwrap_or(0);
+                filtered.get(app.model_picker_family).copied(),
+            ) && let Some(fam) = app.model_families.get(fi)
+            {
+                let var_idx = app.model_picker_variants.get(fi).copied().unwrap_or(0);
                 if let Some(variant) = fam.variants.get(var_idx).cloned() {
                     match backend.set_model(&sid, &variant.model_id).await {
                         Ok(()) => {
@@ -745,13 +829,14 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
         },
         MouseEventKind::ScrollDown => match app.modal {
             ActiveModal::ModelPicker => {
-                if !app.model_families.is_empty() {
-                    app.model_picker_family =
-                        (app.model_picker_family + 1).min(app.model_families.len() - 1);
+                let vis = app.filtered_model_families().len();
+                if vis > 0 {
+                    app.model_picker_family = (app.model_picker_family + 1).min(vis - 1);
+                    app.sync_model_filter_variant();
                 }
             }
             ActiveModal::SessionSwitcher => {
-                let total = app.filtered_sessions().len() + 1;
+                let total = app.filtered_sessions().len();
                 if total > 0 {
                     app.session_selected = (app.session_selected + 1).min(total - 1);
                 }
@@ -771,6 +856,28 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             }
         },
         _ => {}
+    }
+}
+
+async fn cycle_agent_mode(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+    if app.modes.is_empty() {
+        return;
+    }
+    let cur_idx = app
+        .current_mode_id
+        .as_ref()
+        .and_then(|id| app.modes.iter().position(|m| &m.id == id))
+        .unwrap_or(0);
+    let next_idx = (cur_idx + 1) % app.modes.len();
+    let mode = app.modes[next_idx].clone();
+    if let Some(sid) = app.session_id.clone() {
+        match backend.set_mode(&sid, &mode.id).await {
+            Ok(()) => {
+                app.current_mode_id = Some(mode.id);
+                app.set_toast(format!("Mode: {}", mode.name));
+            }
+            Err(e) => app.set_toast(format!("Mode switch failed: {e}")),
+        }
     }
 }
 

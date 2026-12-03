@@ -9,7 +9,7 @@ use crate::acp::protocol::{
     SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
 };
 use crate::app::files::fuzzy_score;
-use crate::app::models::{ModelFamily, find_active_position, group_models};
+use crate::app::models::{ModelFamily, filter_families, find_active_position, group_models};
 use crate::config::{Config, DiffStyle, VisualizerMode};
 use crate::diff::DiffDocument;
 use crate::markdown::{CodeBlock, render_markdown};
@@ -187,6 +187,28 @@ impl ComposerState {
         }
     }
 
+    pub fn delete_word_before_cursor(&mut self) {
+        if self.col == 0 {
+            if self.row > 0 {
+                self.backspace();
+            }
+            return;
+        }
+        let line = &mut self.lines[self.row];
+        let chars: Vec<char> = line.chars().collect();
+        let mut new_col = self.col.min(chars.len());
+        while new_col > 0 && chars[new_col - 1].is_whitespace() {
+            new_col -= 1;
+        }
+        while new_col > 0 && !chars[new_col - 1].is_whitespace() {
+            new_col -= 1;
+        }
+        let start = char_to_byte_idx(line, new_col);
+        let end = char_to_byte_idx(line, self.col);
+        line.replace_range(start..end, "");
+        self.col = new_col;
+    }
+
     pub fn move_left(&mut self) {
         if self.col > 0 {
             self.col -= 1;
@@ -346,6 +368,7 @@ pub struct AppState {
     pub model_picker_family: usize,
     pub model_picker_variants: Vec<usize>,
     pub model_picker_scroll: usize,
+    pub model_picker_query: String,
     pub picker_selected: usize,
     pub pending_permission: Option<PermissionRequest>,
     pub workspace_files: Vec<String>,
@@ -416,6 +439,7 @@ impl AppState {
             model_picker_family: 0,
             model_picker_variants: Vec::new(),
             model_picker_scroll: 0,
+            model_picker_query: String::new(),
             picker_selected: 0,
             pending_permission: None,
             workspace_files: Vec::new(),
@@ -456,7 +480,7 @@ impl AppState {
         self.set_toast(label);
     }
 
-    pub fn open_model_picker(&mut self) {
+    pub fn open_model_picker(&mut self, initial_query: &str) {
         self.model_families = group_models(&self.models);
         let active_pos =
             find_active_position(&self.model_families, self.current_model_id.as_deref());
@@ -494,13 +518,40 @@ impl AppState {
             })
             .collect();
 
-        self.model_picker_family = active_pos.map_or(0, |(fi, _)| fi);
+        self.model_picker_query = initial_query.trim().to_string();
+        if self.model_picker_query.is_empty() {
+            self.model_picker_family = active_pos.map_or(0, |(fi, _)| fi);
+        } else {
+            self.model_picker_family = 0;
+            self.sync_model_filter_variant();
+        }
         self.model_picker_scroll = 0;
         self.modal = ActiveModal::ModelPicker;
     }
 
+    pub fn filtered_model_families(&self) -> Vec<(usize, Option<usize>)> {
+        filter_families(&self.model_families, &self.model_picker_query)
+    }
+
+    pub fn sync_model_filter_variant(&mut self) {
+        let filtered = self.filtered_model_families();
+        if filtered.is_empty() {
+            self.model_picker_family = 0;
+            return;
+        }
+        self.model_picker_family = self.model_picker_family.min(filtered.len() - 1);
+        if let Some((fi, Some(vi))) = filtered.get(self.model_picker_family).copied()
+            && let Some(slot) = self.model_picker_variants.get_mut(fi)
+        {
+            *slot = vi;
+        }
+    }
+
     pub fn apply_session_init(&mut self, init: SessionStateInit, clear_turns: bool) {
         self.session_id = Some(init.session_id);
+        self.streaming = false;
+        self.diff_inspector_open = false;
+        self.conv_follow_tail = true;
         if clear_turns {
             self.turns.clear();
             self.tool_calls.clear();
@@ -548,20 +599,32 @@ impl AppState {
     }
 
     pub fn is_animating(&self) -> bool {
+        if self.modal != ActiveModal::None && self.modal != ActiveModal::VisualizerFull {
+            return false;
+        }
+        if self.composer.file_popup.active || self.composer.cmd_popup.active {
+            return false;
+        }
         let has_running_tool = self
             .tool_calls
             .iter()
             .any(|t| matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress));
-        let has_toast = self
-            .toast
-            .as_ref()
-            .is_some_and(|t| t.expires_at > Instant::now());
         self.streaming
             || has_running_tool
-            || has_toast
             || self.modal == ActiveModal::VisualizerFull
-            || (self.turns.is_empty() && self.visualizer_mode != VisualizerMode::Off)
-            || (self.visualizer_mode == VisualizerMode::Mini && self.visualizer.needs_animation())
+            || (!self.turns.is_empty()
+                && self.visualizer_mode == VisualizerMode::Mini
+                && self.visualizer.needs_animation())
+    }
+
+    pub fn toast_remaining(&self) -> Option<std::time::Duration> {
+        let toast = self.toast.as_ref()?;
+        let now = Instant::now();
+        if toast.expires_at > now {
+            Some(toast.expires_at - now)
+        } else {
+            None
+        }
     }
 
     pub fn push_user_turn(&mut self, text: String) {
@@ -846,13 +909,28 @@ impl AppState {
     pub fn all_slash_commands(&self) -> Vec<SlashCommandItem> {
         let mut items = vec![
             SlashCommandItem {
+                name: "resume".to_string(),
+                description: "Resume a past agy conversation (Ctrl+P)".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
                 name: "model".to_string(),
-                description: "Switch active AI model".to_string(),
+                description: "Switch AI model, quality & Orchestrator tier (Alt+M)".to_string(),
                 is_local: true,
             },
             SlashCommandItem {
                 name: "mode".to_string(),
-                description: "Switch permission/agent mode".to_string(),
+                description: "Switch agent mode (Shift+Tab)".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "new".to_string(),
+                description: "Start a fresh ACP session".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "clear".to_string(),
+                description: "Clear & start a fresh session".to_string(),
                 is_local: true,
             },
             SlashCommandItem {
@@ -866,18 +944,13 @@ impl AppState {
                 is_local: true,
             },
             SlashCommandItem {
-                name: "new".to_string(),
-                description: "Start a fresh ACP session".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "sessions".to_string(),
-                description: "Open fuzzy session switcher (Ctrl+P)".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
                 name: "help".to_string(),
                 description: "Show keybindings & shortcuts".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "quit".to_string(),
+                description: "Exit xagy".to_string(),
                 is_local: true,
             },
         ];

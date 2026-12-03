@@ -108,8 +108,9 @@ syntax_theme = "base16-ocean.dark"
 | `t` / `Ctrl+T` | Expand or collapse Thinking block |
 | `Ctrl+Y` | Copy latest code block (OSC 52 + clipboard) |
 | `[` / `]` or `Alt+[` / `Alt+]` | Jump to previous / next User Prompt |
-| `Ctrl+P` | Fuzzy Session Switcher |
-| `Alt+M` / `m` / `/model` | 2D Model & quality/Orchestrator tier selector (`↑↓` model, `←→` quality/tier) |
+| `Ctrl+P` / `/resume` | Fuzzy Session Switcher (`Enter` resume, `Ctrl+N` new) |
+| `Shift+Tab` / `/mode` | Cycle agent mode (`Default` / `Accept edits` / `Auto` / `Plan`) |
+| `Alt+M` / `m` / `/model` | Searchable 2D Model & quality/Orchestrator tier selector (`1-9`, `↑↓`, `←→`/`Tab`) |
 | `v` / `Ctrl+V` | Cycle Braille Harmonic Pulse visualizer (`mini` / `full` / `off`) |
 | `g` / `Ctrl+G` | Toggle Glass Transparency vs Solid Deep-Space Void |
 | `Esc` / `i` | Switch focus between Composer and Conversation |
