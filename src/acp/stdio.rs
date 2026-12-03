@@ -12,8 +12,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::acp::backend::{AcpBackend, BackendEvent};
 use crate::acp::protocol::{
-    InitializeResult, PermissionDecision, PermissionRequest, PermissionRequestParams, PromptResult,
-    SessionListResult, SessionStateInit, SessionSummary, SessionUpdateNotification,
+    InitializeResult, PermissionDecision, PermissionRequest, PermissionRequestParams, PromptImage,
+    PromptResult, SessionListResult, SessionStateInit, SessionSummary, SessionUpdateNotification,
 };
 use crate::config::BackendConfig;
 
@@ -258,10 +258,29 @@ impl AcpBackend for StdioAcpBackend {
         Ok(())
     }
 
-    async fn start_prompt(&self, session_id: &str, text: &str) -> Result<()> {
+    async fn start_prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        images: &[PromptImage],
+    ) -> Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
+
+        let mut blocks: Vec<Value> = images
+            .iter()
+            .map(|img| {
+                json!({
+                    "type": "image",
+                    "data": img.data_base64,
+                    "mimeType": img.mime_type,
+                })
+            })
+            .collect();
+        if !text.is_empty() || blocks.is_empty() {
+            blocks.push(json!({ "type": "text", "text": text }));
+        }
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -269,7 +288,7 @@ impl AcpBackend for StdioAcpBackend {
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": text }]
+                "prompt": blocks
             }
         });
         let serialized = serde_json::to_string(&payload)?;

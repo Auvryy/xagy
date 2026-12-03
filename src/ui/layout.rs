@@ -4,7 +4,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
-use crate::app::{ActiveModal, AppState, Focus};
+use crate::app::{AppState, Focus};
 use crate::theme::ThemePalette;
 use crate::ui::composer::{composer_height, render_composer};
 use crate::ui::conversation::render_conversation;
@@ -12,14 +12,9 @@ use crate::ui::diff_inspector::render_diff_inspector;
 use crate::ui::header::render_header;
 use crate::ui::modals::render_modal;
 use crate::ui::sidebar::render_sidebar;
-use crate::visualizer::render_pulse_full;
 
 pub fn draw(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
-    if app.modal == ActiveModal::VisualizerFull {
-        render_pulse_full(area, frame.buffer_mut(), &app.visualizer, &app.palette);
-        return;
-    }
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);
@@ -86,7 +81,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
         sidebar_x.map(|x| (x, '┬')),
     );
 
-    let comp_line_col = if app.focus == Focus::Composer && app.modal == ActiveModal::None {
+    let comp_line_col = if app.focus == Focus::Composer {
         app.palette.border_focus
     } else {
         app.palette.divider

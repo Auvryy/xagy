@@ -7,6 +7,7 @@ use syntect::highlighting::{FontStyle, ThemeSet};
 use syntect::parsing::SyntaxSet;
 
 use crate::theme::ThemePalette;
+use crate::theme::contrast::ensure_contrast;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
@@ -56,7 +57,12 @@ pub fn highlight_code_lines(
                     let fg = if palette.is_ansi {
                         map_rgb_to_ansi(style.foreground.r, style.foreground.g, style.foreground.b)
                     } else {
-                        Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b)
+                        let (r, g, b) = ensure_contrast(
+                            (style.foreground.r, style.foreground.g, style.foreground.b),
+                            palette.bg_panel_rgb,
+                            5.2,
+                        );
+                        Color::Rgb(r, g, b)
                     };
                     let mut st = Style::default().fg(fg);
                     if style.font_style.contains(FontStyle::BOLD) {

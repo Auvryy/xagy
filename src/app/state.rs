@@ -9,6 +9,7 @@ use crate::acp::protocol::{
     AvailableCommand, ConfigOption, ModeInfo, ModelInfo, PermissionRequest, SessionStateInit,
     SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
 };
+use crate::app::agy_data::{AgySettingsState, UsageData, load_agy_settings};
 use crate::app::files::fuzzy_score;
 use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
@@ -18,6 +19,7 @@ use crate::config::{Config, DiffStyle, VisualizerMode};
 use crate::diff::DiffDocument;
 use crate::markdown::{CodeBlock, render_markdown};
 use crate::theme::ThemePalette;
+use crate::ui::clipboard::ImageAttachment;
 use crate::visualizer::{StreamKind, VisualizerEngine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +70,20 @@ pub enum Focus {
     DiffInspector,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarTab {
+    #[default]
+    Thinking,
+    Tools,
+    Files,
+}
+
+#[derive(Debug, Clone)]
+pub enum UiAsyncEvent {
+    UsageLoaded(Result<UsageData, String>),
+    InfoLoaded { title: String, content: String },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
@@ -76,7 +92,10 @@ pub enum ActiveModal {
     ModelPicker,
     ModePicker,
     Help,
-    VisualizerFull,
+    ImagePreview,
+    UsageModal,
+    SettingsModal,
+    InfoModal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +115,10 @@ pub struct ToolCallRecord {
     pub status: ToolStatus,
     pub locations: Vec<String>,
     pub diffs: Vec<DiffDocument>,
+    pub command_line: Option<String>,
+    pub output_preview: String,
+    pub started_at: Instant,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +135,7 @@ pub enum Turn {
     User {
         prompt_index: usize,
         text: String,
+        image_labels: Vec<String>,
     },
     Assistant {
         thinking: String,
@@ -142,6 +166,8 @@ pub struct ComposerState {
     pub history_idx: Option<usize>,
     pub file_popup: PopupState,
     pub cmd_popup: PopupState,
+    pub images: Vec<ImageAttachment>,
+    pub next_image_id: usize,
 }
 
 impl Default for ComposerState {
@@ -154,6 +180,8 @@ impl Default for ComposerState {
             history_idx: None,
             file_popup: PopupState::default(),
             cmd_popup: PopupState::default(),
+            images: Vec::new(),
+            next_image_id: 1,
         }
     }
 }
@@ -163,8 +191,12 @@ impl ComposerState {
         self.lines.join("\n")
     }
 
+    pub fn has_text(&self) -> bool {
+        !(self.lines.len() == 1 && self.lines[0].is_empty())
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.lines.len() == 1 && self.lines[0].is_empty()
+        !self.has_text() && self.images.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -174,6 +206,7 @@ impl ComposerState {
         self.history_idx = None;
         self.file_popup.active = false;
         self.cmd_popup.active = false;
+        self.images.clear();
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -434,6 +467,25 @@ pub struct AppState {
     pub sidebar_rect: Option<Rect>,
     pub composer_rect: Rect,
     pub last_copied_text: Option<String>,
+
+    // Sidebar inspector, inline image controls, & agy modals
+    pub is_demo: bool,
+    pub ui_tx: Option<tokio::sync::mpsc::UnboundedSender<UiAsyncEvent>>,
+    pub sidebar_tab: SidebarTab,
+    pub thinking_scroll: usize,
+    pub thinking_follow_tail: bool,
+    pub sidebar_tab_rects: Vec<(SidebarTab, Rect)>,
+    pub image_remove_rects: Vec<(usize, Rect)>,
+    pub image_preview_rects: Vec<(usize, Rect)>,
+    pub image_preview_idx: usize,
+    pub usage_data: Option<UsageData>,
+    pub usage_loading: bool,
+    pub usage_error: Option<String>,
+    pub agy_settings: AgySettingsState,
+    pub settings_selected: usize,
+    pub info_modal_title: String,
+    pub info_modal_lines: Vec<String>,
+    pub info_modal_scroll: usize,
 }
 
 impl AppState {
@@ -512,6 +564,23 @@ impl AppState {
             sidebar_rect: None,
             composer_rect: Rect::default(),
             last_copied_text: None,
+            is_demo: false,
+            ui_tx: None,
+            sidebar_tab: SidebarTab::Thinking,
+            thinking_scroll: 0,
+            thinking_follow_tail: true,
+            sidebar_tab_rects: Vec::new(),
+            image_remove_rects: Vec::new(),
+            image_preview_rects: Vec::new(),
+            image_preview_idx: 0,
+            usage_data: None,
+            usage_loading: false,
+            usage_error: None,
+            agy_settings: load_agy_settings(),
+            settings_selected: 0,
+            info_modal_title: String::new(),
+            info_modal_lines: Vec::new(),
+            info_modal_scroll: 0,
         }
     }
 
@@ -736,7 +805,7 @@ impl AppState {
     }
 
     pub fn is_animating(&self) -> bool {
-        if self.modal != ActiveModal::None && self.modal != ActiveModal::VisualizerFull {
+        if self.modal != ActiveModal::None && self.modal != ActiveModal::UsageModal {
             return false;
         }
         if self.composer.file_popup.active || self.composer.cmd_popup.active {
@@ -746,12 +815,7 @@ impl AppState {
             .tool_calls
             .iter()
             .any(|t| matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress));
-        self.streaming
-            || has_running_tool
-            || self.modal == ActiveModal::VisualizerFull
-            || (!self.turns.is_empty()
-                && self.visualizer_mode == VisualizerMode::Mini
-                && self.visualizer.needs_animation())
+        self.streaming || has_running_tool || self.usage_loading
     }
 
     pub fn toast_remaining(&self) -> Option<std::time::Duration> {
@@ -765,13 +829,44 @@ impl AppState {
     }
 
     pub fn push_user_turn(&mut self, text: String) {
+        self.push_user_turn_with_images(text, Vec::new());
+    }
+
+    pub fn push_user_turn_with_images(&mut self, text: String, image_labels: Vec<String>) {
         self.prompt_count += 1;
         self.turns.push(Turn::User {
             prompt_index: self.prompt_count,
             text,
+            image_labels,
         });
         self.conv_follow_tail = true;
+        self.thinking_follow_tail = true;
         self.render_dirty = true;
+    }
+
+    pub fn handle_ui_async_event(&mut self, ev: UiAsyncEvent) {
+        match ev {
+            UiAsyncEvent::UsageLoaded(res) => {
+                self.usage_loading = false;
+                match res {
+                    Ok(data) => {
+                        self.usage_data = Some(data);
+                        self.usage_error = None;
+                    }
+                    Err(e) => {
+                        self.usage_error = Some(e);
+                    }
+                }
+            }
+            UiAsyncEvent::InfoLoaded { title, content } => {
+                self.info_modal_title = title;
+                self.info_modal_lines = content.lines().map(str::to_string).collect();
+                if self.info_modal_lines.is_empty() {
+                    self.info_modal_lines.push("(empty output)".to_string());
+                }
+                self.info_modal_scroll = 0;
+            }
+        }
     }
 
     fn ensure_assistant_turn(&mut self) -> usize {
@@ -974,10 +1069,12 @@ impl AppState {
             }
         }
 
+        let cmd_extracted = extract_command_line(&tc);
+        let out_snippet = extract_output_snippet(&tc);
         let locations: Vec<String> = tc.locations.iter().map(|l| l.path.clone()).collect();
-        let target_hint = locations
-            .first()
-            .cloned()
+        let target_hint = cmd_extracted
+            .clone()
+            .or_else(|| locations.first().cloned())
             .or_else(|| tc.title.clone())
             .or_else(|| tc.name.clone());
         self.visualizer
@@ -994,7 +1091,22 @@ impl AppState {
             if let Some(kind) = tc.kind {
                 rec.kind = kind;
             }
+            if cmd_extracted.is_some() {
+                rec.command_line = cmd_extracted;
+            }
+            if !out_snippet.is_empty() {
+                if !rec.output_preview.is_empty() && !rec.output_preview.ends_with('\n') {
+                    rec.output_preview.push('\n');
+                }
+                rec.output_preview.push_str(&out_snippet);
+                rec.output_preview = truncate_tail(&rec.output_preview, 2000);
+            }
             rec.status = status;
+            if matches!(status, ToolStatus::Completed | ToolStatus::Failed)
+                && rec.duration_ms.is_none()
+            {
+                rec.duration_ms = Some(rec.started_at.elapsed().as_millis() as u64);
+            }
             if !locations.is_empty() {
                 rec.locations = locations;
             }
@@ -1006,6 +1118,12 @@ impl AppState {
             let name = tc.name.unwrap_or_else(|| "tool".to_string());
             let title = tc.title.unwrap_or_else(|| name.clone());
             let kind = tc.kind.unwrap_or_else(|| "other".to_string());
+            let command_line = cmd_extracted.or_else(|| Some(title.clone()));
+            let duration_ms = if matches!(status, ToolStatus::Completed | ToolStatus::Failed) {
+                Some(0)
+            } else {
+                None
+            };
             let rec_idx = self.tool_calls.len();
             self.tool_calls.push(ToolCallRecord {
                 id: id.clone(),
@@ -1015,6 +1133,10 @@ impl AppState {
                 status,
                 locations,
                 diffs,
+                command_line,
+                output_preview: truncate_tail(&out_snippet, 2000),
+                started_at: Instant::now(),
+                duration_ms,
             });
             self.tool_index.insert(id.clone(), rec_idx);
 
@@ -1045,6 +1167,26 @@ impl AppState {
 
     pub fn all_slash_commands(&self) -> Vec<SlashCommandItem> {
         let mut items = vec![
+            SlashCommandItem {
+                name: "usage".to_string(),
+                description: "Show session token usage & agy account quota (Alt+U)".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "settings".to_string(),
+                description: "Edit agy settings.json & xagy preferences (Alt+S)".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "mcp".to_string(),
+                description: "List configured MCP servers".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
+                name: "plugins".to_string(),
+                description: "List installed agy plugins".to_string(),
+                is_local: true,
+            },
             SlashCommandItem {
                 name: "resume".to_string(),
                 description: "Resume a past agy conversation (Ctrl+P)".to_string(),
@@ -1188,7 +1330,11 @@ impl AppState {
 
         for turn in &self.turns {
             match turn {
-                Turn::User { prompt_index, text } => {
+                Turn::User {
+                    prompt_index,
+                    text,
+                    image_labels,
+                } => {
                     self.prompt_line_offsets.push(self.rendered_lines.len());
                     self.rendered_lines.push(Line::from(vec![
                         Span::styled(
@@ -1202,6 +1348,20 @@ impl AppState {
                                 .add_modifier(Modifier::BOLD),
                         ),
                     ]));
+                    for lbl in image_labels {
+                        self.rendered_lines.push(Line::from(vec![
+                            Span::styled(
+                                "┃ ".to_string(),
+                                Style::default().fg(self.palette.accent_primary),
+                            ),
+                            Span::styled(
+                                format!("[image] {lbl}"),
+                                Style::default()
+                                    .fg(self.palette.accent_secondary)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ]));
+                    }
                     for raw_line in text.lines() {
                         for chunk in wrap_plain(raw_line, inner_w.saturating_sub(2)) {
                             self.rendered_lines.push(Line::from(vec![
@@ -1341,6 +1501,80 @@ impl AppState {
                 }
             }
         }
+    }
+}
+
+fn extract_command_line(tc: &ToolCallData) -> Option<String> {
+    const KEYS: [&str; 9] = [
+        "CommandLine",
+        "commandLine",
+        "command",
+        "cmd",
+        "script",
+        "Path",
+        "path",
+        "query",
+        "Query",
+    ];
+    for source in [&tc.args, &tc.raw_input] {
+        if let Some(obj) = source.as_ref().and_then(|v| v.as_object()) {
+            for k in KEYS {
+                if let Some(s) = obj.get(k).and_then(|v| v.as_str())
+                    && !s.trim().is_empty()
+                {
+                    return Some(s.trim().to_string());
+                }
+            }
+        }
+    }
+    tc.locations.first().map(|l| l.path.clone())
+}
+
+fn extract_output_snippet(tc: &ToolCallData) -> String {
+    let mut parts = Vec::new();
+    for block in &tc.content {
+        match block {
+            ToolContentBlock::Text { text } if !text.trim().is_empty() => {
+                parts.push(text.trim().to_string());
+            }
+            ToolContentBlock::Content { content } => {
+                if let Some(s) = content.as_str()
+                    && !s.trim().is_empty()
+                {
+                    parts.push(s.trim().to_string());
+                } else if let Some(s) = content.get("text").and_then(|v| v.as_str())
+                    && !s.trim().is_empty()
+                {
+                    parts.push(s.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(raw) = &tc.raw_output {
+        if let Some(s) = raw.as_str()
+            && !s.trim().is_empty()
+        {
+            parts.push(s.trim().to_string());
+        } else if let Some(obj) = raw.as_object() {
+            for k in ["stdout", "output", "text", "stderr"] {
+                if let Some(s) = obj.get(k).and_then(|v| v.as_str())
+                    && !s.trim().is_empty()
+                {
+                    parts.push(s.trim().to_string());
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn truncate_tail(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().skip(count - max_chars).collect()
     }
 }
 

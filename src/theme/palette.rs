@@ -75,26 +75,31 @@ impl ThemePalette {
     /// Tier 1: Serene, minimalist Glacial Mint-Cyan + Frost Silver palette with true
     /// glass transparency (`Color::Reset`) by default and lifted foreground legibility.
     pub fn dark(glass: bool) -> Self {
-        let solid_bg_rgb = (10, 12, 16);
-        let bg_panel_rgb = (14, 17, 23);
-        let accent_primary_rgb = (126, 238, 222);
-        let accent_secondary_rgb = (182, 212, 248);
-        let error_rgb = (250, 126, 126);
+        let solid_bg_rgb = (20, 24, 34);
+        let bg_panel_rgb = (30, 36, 50);
+        let accent_primary_rgb = (132, 242, 226);
+        let accent_secondary_rgb = (190, 218, 252);
+        let error_rgb = (252, 134, 134);
 
         let bg_surface = if glass {
             Color::Reset
         } else {
             rgb(solid_bg_rgb)
         };
+        let bg_elevated = if glass {
+            Color::Reset
+        } else {
+            rgb(bg_panel_rgb)
+        };
         let bg_code = if glass {
             Color::Reset
         } else {
-            rgb((13, 16, 22))
+            rgb((24, 29, 41))
         };
         let hairline = if glass {
-            rgb((126, 138, 156))
+            rgb((156, 170, 190))
         } else {
-            rgb((48, 54, 66))
+            rgb((68, 78, 96))
         };
 
         Self {
@@ -103,7 +108,7 @@ impl ThemePalette {
             glass,
             bg_base: bg_surface,
             bg_panel: bg_surface,
-            bg_elevated: rgb(bg_panel_rgb),
+            bg_elevated,
             bg_code,
             bg_user_card: bg_surface,
             bg_base_rgb: solid_bg_rgb,
@@ -111,34 +116,34 @@ impl ThemePalette {
             border: hairline,
             border_focus: rgb(accent_primary_rgb),
             divider: hairline,
-            fg_primary: rgb((250, 252, 255)),
-            fg_secondary: rgb((226, 232, 240)),
-            fg_muted: rgb((196, 206, 220)),
-            fg_dim: rgb((166, 178, 196)),
+            fg_primary: rgb((252, 253, 255)),
+            fg_secondary: rgb((238, 243, 250)),
+            fg_muted: rgb((212, 222, 236)),
+            fg_dim: rgb((188, 200, 218)),
             accent_primary: rgb(accent_primary_rgb),
             accent_secondary: rgb(accent_secondary_rgb),
             accent_primary_rgb,
             accent_secondary_rgb,
-            success: rgb((118, 236, 178)),
-            warning: rgb((246, 212, 126)),
+            success: rgb((124, 240, 184)),
+            warning: rgb((248, 218, 136)),
             error: rgb(error_rgb),
             info: rgb(accent_secondary_rgb),
             error_rgb,
-            diff_add_fg: rgb((118, 236, 178)),
+            diff_add_fg: rgb((124, 240, 184)),
             diff_add_bg: if glass {
                 Color::Reset
             } else {
-                rgb((14, 36, 28))
+                rgb((18, 44, 34))
             },
             diff_del_fg: rgb(error_rgb),
             diff_del_bg: if glass {
                 Color::Reset
             } else {
-                rgb((46, 18, 22))
+                rgb((54, 22, 28))
             },
             diff_hunk_fg: rgb(accent_secondary_rgb),
-            thinking_fg: rgb((196, 206, 220)),
-            thinking_border: rgb((126, 138, 156)),
+            thinking_fg: rgb((214, 224, 238)),
+            thinking_border: rgb((156, 170, 190)),
         }
     }
 
@@ -150,7 +155,7 @@ impl ThemePalette {
             glass: true,
             bg_base: Color::Reset,
             bg_panel: Color::Reset,
-            bg_elevated: Color::Black,
+            bg_elevated: Color::Reset,
             bg_code: Color::Reset,
             bg_user_card: Color::Reset,
             bg_base_rgb: (10, 12, 16),
@@ -281,12 +286,14 @@ mod tests {
         assert!(p.glass);
         assert_eq!(p.bg_base, Color::Reset);
         assert_eq!(p.bg_panel, Color::Reset);
+        assert_eq!(p.bg_elevated, Color::Reset);
         assert_eq!(p.bg_code, Color::Reset);
         assert_eq!(p.bg_user_card, Color::Reset);
 
         let solid = ThemePalette::dark(false);
         assert!(!solid.glass);
-        assert_eq!(solid.bg_base, Color::Rgb(10, 12, 16));
+        assert_eq!(solid.bg_base, Color::Rgb(20, 24, 34));
+        assert_eq!(solid.bg_elevated, Color::Rgb(30, 36, 50));
     }
 
     #[test]

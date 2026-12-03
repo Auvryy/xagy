@@ -7,16 +7,22 @@ use ratatui::widgets::Clear;
 use crate::app::models::{ModelPickerFocus, effort_description};
 use crate::app::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
+use crate::ui::clipboard::render_image_halfblocks;
+use crate::ui::composer::render_halfblock_pixels;
 use crate::ui::layout::{adjust_scroll, render_sleek_scrollbar};
 
 pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     match app.modal {
-        ActiveModal::None | ActiveModal::VisualizerFull => {}
+        ActiveModal::None => {}
         ActiveModal::SessionSwitcher => render_session_switcher(frame, area, app),
         ActiveModal::PermissionPrompt => render_permission_modal(frame, area, app),
         ActiveModal::ModelPicker => render_model_picker(frame, area, app),
         ActiveModal::ModePicker => render_mode_picker(frame, area, app),
         ActiveModal::Help => render_help_modal(frame, area, app),
+        ActiveModal::ImagePreview => render_image_preview_modal(frame, area, app),
+        ActiveModal::UsageModal => render_usage_modal(frame, area, app),
+        ActiveModal::SettingsModal => render_settings_modal(frame, area, app),
+        ActiveModal::InfoModal => render_info_modal(frame, area, app),
     }
 }
 
@@ -66,6 +72,24 @@ fn draw_cinema_modal_box(area: Rect, buf: &mut Buffer, title: &str, p: &ThemePal
         }
         if let Some(c) = buf.cell_mut((area.x + area.width - 1, y)) {
             c.set_char('│')
+                .set_style(Style::default().fg(p.border).bg(scrim));
+        }
+    }
+    if area.width >= 2 && area.height >= 2 {
+        if let Some(c) = buf.cell_mut((area.x, area.y)) {
+            c.set_char('╭')
+                .set_style(Style::default().fg(p.accent_primary).bg(scrim));
+        }
+        if let Some(c) = buf.cell_mut((area.x + area.width - 1, area.y)) {
+            c.set_char('╮')
+                .set_style(Style::default().fg(p.accent_primary).bg(scrim));
+        }
+        if let Some(c) = buf.cell_mut((area.x, area.y + area.height - 1)) {
+            c.set_char('╰')
+                .set_style(Style::default().fg(p.border).bg(scrim));
+        }
+        if let Some(c) = buf.cell_mut((area.x + area.width - 1, area.y + area.height - 1)) {
+            c.set_char('╯')
                 .set_style(Style::default().fg(p.border).bg(scrim));
         }
     }
@@ -872,34 +896,52 @@ fn render_mode_picker(frame: &mut Frame, area: Rect, app: &AppState) {
 
 fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let p = &app.palette;
-    let popup = centered_rect(64, 58, area);
+    let popup = centered_rect(68, 62, area);
     frame.render_widget(Clear, popup);
     let buf = frame.buffer_mut();
 
-    draw_cinema_modal_box(popup, buf, " XAGY // KEYBINDINGS & CONTROLS ", p);
+    draw_cinema_modal_box(popup, buf, " XAGY // KEYBINDINGS & COMMANDS ", p);
 
     let scrim = p.bg_elevated;
     let mw = popup.width.saturating_sub(4);
     let rows = [
-        ("Enter / S-Enter", "Send prompt / insert newline (Kitty)"),
+        ("Enter / S-Enter", "Send prompt / insert newline"),
+        ("Ctrl+V", "Paste image from clipboard (inline preview)"),
+        (
+            "Ctrl+Shift+V",
+            "Paste clipboard text into composer / filter",
+        ),
+        (
+            "Alt+P / Alt+X",
+            "Zoom attached image preview / remove image",
+        ),
         ("@file / /cmd", "Fuzzy file picker / slash-command menu"),
-        ("Tab", "Toggle Right Sidebar (tool calls & files)"),
-        ("Enter / d", "Open Diff Inspector (s = unified / split)"),
-        ("t / Ctrl+T", "Expand or collapse Thinking block"),
-        ("Ctrl+Y", "Copy latest code block (OSC 52 + clipboard)"),
-        ("[ / ]", "Jump to previous / next User Prompt"),
+        ("Tab", "Toggle Right Inspector (Thinking/Tools/Files)"),
+        (
+            "t / Ctrl+T",
+            "Jump to Thinking tab / toggle inline thinking",
+        ),
+        ("Enter / d", "Inspect file diff (s = unified / split)"),
+        ("Ctrl+Y", "Copy latest code block (or mouse-drag to copy)"),
+        ("Alt+U / /usage", "View session tokens & agy account quota"),
+        (
+            "Alt+S / /settings",
+            "Edit agy settings.json & xagy UI options",
+        ),
+        (
+            "/mcp / /plugins",
+            "View configured MCP servers & installed plugins",
+        ),
         ("Ctrl+P / /resume", "Resume past conversation (Ctrl+N new)"),
         (
-            "Shift+Tab / /mode",
-            "Cycle agent mode (Default/Accept/Auto/Plan)",
+            "Alt+M / /model",
+            "Select model, Effort slider & Orchestrator",
         ),
-        ("g / Ctrl+G", "Toggle Glass Transparency vs Solid Void"),
         (
-            "v / Ctrl+V",
-            "Cycle Braille Pulse visualizer (mini / full / off)",
+            "Shift+Tab / /mode",
+            "Cycle agent mode (Default/Accept/Plan)",
         ),
-        ("Alt+M / /model", "Searchable 2D model & tier selector (←→)"),
-        ("/theme", "Cycle theme tier (dark / ansi / watcher)"),
+        ("g / Ctrl+G", "Toggle Glass Transparency vs Solid Slate"),
         ("Ctrl+C", "Cancel generation (or quit when idle)"),
     ];
 
@@ -912,7 +954,395 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             buf,
             popup.x + 2,
             popup.y + 2 + i as u16,
-            &format!("{k:<18} {desc}"),
+            &format!("{k:<19} {desc}"),
+            Style::default().fg(p.fg_primary).bg(scrim),
+            mw,
+        );
+    }
+}
+
+fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let p = &app.palette;
+    let popup = centered_rect(80, 80, area);
+    frame.render_widget(Clear, popup);
+    let buf = frame.buffer_mut();
+
+    let total = app.composer.images.len();
+    let title = if total > 0 {
+        let idx = app.image_preview_idx.min(total - 1);
+        format!(
+            " Image Preview ({}/{}) · ←→ switch · x remove · Esc close ",
+            idx + 1,
+            total
+        )
+    } else {
+        " Image Preview · Esc close ".to_string()
+    };
+    draw_cinema_modal_box(popup, buf, &title, p);
+
+    let scrim = p.bg_elevated;
+    let mw = popup.width.saturating_sub(4);
+    if total == 0 {
+        put_str(
+            buf,
+            popup.x + 2,
+            popup.y + 2,
+            "No attached images.",
+            Style::default().fg(p.fg_muted).bg(scrim),
+            mw,
+        );
+        return;
+    }
+
+    let idx = app.image_preview_idx.min(total - 1);
+    let img = &app.composer.images[idx];
+    let inner_w = popup.width.saturating_sub(4);
+    let inner_h = popup.height.saturating_sub(4);
+    if let Some(pixels) = render_image_halfblocks(&img.raw_bytes, inner_w, inner_h) {
+        let pw = pixels.first().map_or(0, |r| r.len()) as u16;
+        let ph = (pixels.len() / 2) as u16;
+        let img_area = Rect {
+            x: popup.x + 2 + inner_w.saturating_sub(pw) / 2,
+            y: popup.y + 2 + inner_h.saturating_sub(ph) / 2,
+            width: pw,
+            height: ph,
+        };
+        render_halfblock_pixels(buf, img_area, &pixels);
+    }
+
+    let kb = (img.byte_len as f64 / 1024.0).max(0.1);
+    let footer = format!(
+        "Image #{} · {} · {}×{} · {kb:.1} KB",
+        img.id, img.mime_type, img.width, img.height
+    );
+    put_str(
+        buf,
+        popup.x + 2,
+        popup.y + popup.height.saturating_sub(2),
+        &footer,
+        Style::default().fg(p.fg_secondary).bg(scrim),
+        mw,
+    );
+}
+
+fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    const SPIN: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
+    let p = &app.palette;
+    let box_w = area.width.saturating_sub(4).clamp(50, 76);
+    let box_h = area.height.saturating_sub(4).clamp(16, 24);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(box_w) / 2,
+        y: area.y + area.height.saturating_sub(box_h) / 2,
+        width: box_w,
+        height: box_h,
+    };
+    frame.render_widget(Clear, popup);
+    let buf = frame.buffer_mut();
+
+    draw_cinema_modal_box(
+        popup,
+        buf,
+        " Usage & Account Quota · r refresh · Esc close ",
+        p,
+    );
+    let scrim = p.bg_elevated;
+    let mw = popup.width.saturating_sub(4);
+
+    let mut y = popup.y + 2;
+    let total_tok = app.total_input_tokens + app.total_output_tokens;
+    put_str(
+        buf,
+        popup.x + 2,
+        y,
+        "Session Token Usage",
+        Style::default()
+            .fg(p.accent_primary)
+            .bg(scrim)
+            .add_modifier(Modifier::BOLD),
+        mw,
+    );
+    y += 1;
+    put_str(
+        buf,
+        popup.x + 2,
+        y,
+        &format!(
+            "Input: {:<10} Output: {:<10} Total: {}",
+            app.total_input_tokens, app.total_output_tokens, total_tok
+        ),
+        Style::default().fg(p.fg_primary).bg(scrim),
+        mw,
+    );
+    y += 1;
+
+    let ctx_frac = if app.context_size > 0 {
+        (app.context_used as f64 / app.context_size as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_w = 24usize;
+    let filled = (ctx_frac * bar_w as f64).round() as usize;
+    let bar = format!(
+        "{}{}",
+        "━".repeat(filled),
+        "░".repeat(bar_w.saturating_sub(filled))
+    );
+    put_str(
+        buf,
+        popup.x + 2,
+        y,
+        &format!(
+            "Context Window   [{bar}]  {:.0}% ({}/{})",
+            ctx_frac * 100.0,
+            app.context_used,
+            app.context_size
+        ),
+        Style::default().fg(p.fg_secondary).bg(scrim),
+        mw,
+    );
+    y += 2;
+
+    for x in popup.x + 1..popup.x + popup.width.saturating_sub(1) {
+        if let Some(c) = buf.cell_mut((x, y - 1)) {
+            c.set_char('─')
+                .set_style(Style::default().fg(p.divider).bg(scrim));
+        }
+    }
+
+    put_str(
+        buf,
+        popup.x + 2,
+        y,
+        "Antigravity Account Quota (`agy usage`)",
+        Style::default()
+            .fg(p.accent_secondary)
+            .bg(scrim)
+            .add_modifier(Modifier::BOLD),
+        mw,
+    );
+    y += 1;
+
+    let max_y = popup.y + popup.height.saturating_sub(2);
+    if app.usage_loading {
+        let sp = SPIN[app.spinner_tick % SPIN.len()];
+        put_str(
+            buf,
+            popup.x + 2,
+            y,
+            &format!("{sp} Fetching account quota from `agy usage --json`..."),
+            Style::default().fg(p.warning).bg(scrim),
+            mw,
+        );
+    } else if let Some(err) = &app.usage_error {
+        put_str(
+            buf,
+            popup.x + 2,
+            y,
+            &format!("Error: {err}"),
+            Style::default().fg(p.error).bg(scrim),
+            mw,
+        );
+    } else if let Some(data) = &app.usage_data {
+        for group in &data.groups {
+            if y >= max_y {
+                break;
+            }
+            put_str(
+                buf,
+                popup.x + 2,
+                y,
+                &group.name,
+                Style::default()
+                    .fg(p.fg_primary)
+                    .bg(scrim)
+                    .add_modifier(Modifier::BOLD),
+                mw,
+            );
+            y += 1;
+            for b in &group.buckets {
+                if y >= max_y {
+                    break;
+                }
+                let pct = (b.remaining_fraction * 100.0).round() as u32;
+                let bw = 18usize;
+                let bf = (b.remaining_fraction * bw as f64).round() as usize;
+                let bbar = format!("{}{}", "━".repeat(bf), "░".repeat(bw.saturating_sub(bf)));
+                let col = if pct <= 20 {
+                    p.error
+                } else if pct <= 50 {
+                    p.warning
+                } else {
+                    p.success
+                };
+                let reset_short = b
+                    .reset_time
+                    .split('T')
+                    .next()
+                    .filter(|s| !s.is_empty() && *s != "1970-01-01")
+                    .map(|d| format!(" · resets {d}"))
+                    .unwrap_or_default();
+                let line = format!("  {:<26} [{bbar}] {:>3}%{reset_short}", b.name, pct);
+                put_str(
+                    buf,
+                    popup.x + 2,
+                    y,
+                    &line,
+                    Style::default().fg(col).bg(scrim),
+                    mw,
+                );
+                y += 1;
+            }
+            y += 1;
+        }
+    }
+}
+
+fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let p = &app.palette;
+    let box_w = area.width.saturating_sub(4).clamp(54, 74);
+    let box_h = 18u16.min(area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(box_w) / 2,
+        y: area.y + area.height.saturating_sub(box_h) / 2,
+        width: box_w,
+        height: box_h,
+    };
+    frame.render_widget(Clear, popup);
+    let buf = frame.buffer_mut();
+
+    draw_cinema_modal_box(
+        popup,
+        buf,
+        " Settings (`agy` + `xagy`) · ↑↓ select · ←→/Enter toggle · Esc close ",
+        p,
+    );
+    let scrim = p.bg_elevated;
+    let mw = popup.width.saturating_sub(4);
+
+    let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
+    let items: [(&str, String); 12] = [
+        ("agy Model (see Alt+M)", app.agy_settings.model.clone()),
+        ("Tool Permission", app.agy_settings.tool_permission.clone()),
+        (
+            "Artifact Review Policy",
+            app.agy_settings.artifact_review_policy.clone(),
+        ),
+        (
+            "Non-Workspace Access",
+            on_off(app.agy_settings.allow_non_workspace_access),
+        ),
+        ("Notifications", on_off(app.agy_settings.notifications)),
+        ("Editor Mode", app.agy_settings.editor_mode.clone()),
+        ("External Editor", app.agy_settings.editor.clone()),
+        ("Queued Messages", app.agy_settings.queued_messages.clone()),
+        ("xagy Glass Transparency", on_off(app.config.theme.glass)),
+        (
+            "xagy Theme Tier",
+            format!("{:?}", app.config.theme.mode).to_ascii_lowercase(),
+        ),
+        (
+            "xagy Diff Style",
+            app.config.ui.diff_style.label().to_string(),
+        ),
+        (
+            "xagy Code Line Numbers",
+            on_off(app.config.ui.show_line_numbers),
+        ),
+    ];
+
+    let max_rows = popup.height.saturating_sub(4).max(1) as usize;
+    let sel = app.settings_selected.min(items.len() - 1);
+    let scroll = sel.saturating_sub(max_rows.saturating_sub(1));
+
+    for (vis_i, (abs_i, (label, val))) in items
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(max_rows)
+        .enumerate()
+    {
+        let is_sel = abs_i == sel;
+        let y = popup.y + 2 + vis_i as u16;
+        let arrow = if is_sel { "▸" } else { " " };
+        let st_lbl = if is_sel {
+            Style::default()
+                .fg(p.accent_primary)
+                .bg(scrim)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.fg_primary).bg(scrim)
+        };
+        let st_val = if is_sel {
+            Style::default()
+                .fg(p.accent_primary)
+                .bg(scrim)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.fg_secondary).bg(scrim)
+        };
+        put_str(
+            buf,
+            popup.x + 2,
+            y,
+            &format!("{arrow} {label:<28}"),
+            st_lbl,
+            31,
+        );
+        let val_str = if is_sel {
+            format!("◂ {val} ▸")
+        } else {
+            format!("  {val}")
+        };
+        let vx = popup.x + 34;
+        if vx < popup.x + popup.width.saturating_sub(2) {
+            put_str(
+                buf,
+                vx,
+                y,
+                &val_str,
+                st_val,
+                (popup.x + popup.width.saturating_sub(2)).saturating_sub(vx),
+            );
+        }
+    }
+
+    put_str(
+        buf,
+        popup.x + 2,
+        popup.y + popup.height.saturating_sub(2),
+        "Changes save immediately to ~/.gemini/antigravity-cli/settings.json",
+        Style::default().fg(p.fg_muted).bg(scrim),
+        mw,
+    );
+}
+
+fn render_info_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let p = &app.palette;
+    let popup = centered_rect(76, 62, area);
+    frame.render_widget(Clear, popup);
+    let buf = frame.buffer_mut();
+
+    let title = format!(" {} · ↑↓ scroll · Esc close ", app.info_modal_title);
+    draw_cinema_modal_box(popup, buf, &title, p);
+    let scrim = p.bg_elevated;
+    let mw = popup.width.saturating_sub(4);
+    let max_rows = popup.height.saturating_sub(3).max(1) as usize;
+    let scroll = app
+        .info_modal_scroll
+        .min(app.info_modal_lines.len().saturating_sub(max_rows));
+
+    for (i, line) in app
+        .info_modal_lines
+        .iter()
+        .skip(scroll)
+        .take(max_rows)
+        .enumerate()
+    {
+        put_str(
+            buf,
+            popup.x + 2,
+            popup.y + 2 + i as u16,
+            line,
             Style::default().fg(p.fg_primary).bg(scrim),
             mw,
         );

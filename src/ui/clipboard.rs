@@ -1,8 +1,209 @@
 use std::io::{self, Write};
-use std::process::Stdio;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use image::ImageFormat;
+use image::imageops::FilterType;
+
+#[derive(Debug, Clone)]
+pub struct ImageAttachment {
+    pub id: usize,
+    pub mime_type: String,
+    pub data_base64: String,
+    pub raw_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: usize,
+    /// Pre-rendered compact thumbnail RGB rows (even row count: 2 pixel rows per terminal row)
+    pub thumb_rgb: Vec<Vec<(u8, u8, u8)>>,
+}
+
+/// Render an encoded image into an even-height grid of RGB pixels for `▀` half-block display.
+pub fn render_image_halfblocks(
+    raw_bytes: &[u8],
+    max_cols: u16,
+    max_rows: u16,
+) -> Option<Vec<Vec<(u8, u8, u8)>>> {
+    if max_cols < 2 || max_rows < 1 {
+        return None;
+    }
+    let dyn_img = image::load_from_memory(raw_bytes).ok()?;
+    let (ow, oh) = (dyn_img.width().max(1), dyn_img.height().max(1));
+    let max_pw = max_cols as u32;
+    let max_ph = (max_rows as u32 * 2).max(2);
+
+    let scale = (max_pw as f32 / ow as f32).min(max_ph as f32 / oh as f32);
+    let tw = ((ow as f32 * scale).round() as u32).clamp(2, max_pw);
+    let mut th = ((oh as f32 * scale).round() as u32).clamp(2, max_ph);
+    if !th.is_multiple_of(2) {
+        if th < max_ph {
+            th += 1;
+        } else if th > 2 {
+            th -= 1;
+        }
+    }
+
+    let rgba = dyn_img.to_rgba8();
+    let resized = image::imageops::resize(&rgba, tw, th, FilterType::Triangle);
+
+    let mut rows = Vec::with_capacity(th as usize);
+    for y in 0..th {
+        let mut row = Vec::with_capacity(tw as usize);
+        for x in 0..tw {
+            let p = resized.get_pixel(x, y);
+            let a = p[3] as f32 / 255.0;
+            let bg = (26.0f32, 32.0f32, 46.0f32);
+            let r = (p[0] as f32 * a + bg.0 * (1.0 - a)).round() as u8;
+            let g = (p[1] as f32 * a + bg.1 * (1.0 - a)).round() as u8;
+            let b = (p[2] as f32 * a + bg.2 * (1.0 - a)).round() as u8;
+            row.push((r, g, b));
+        }
+        rows.push(row);
+    }
+    Some(rows)
+}
+
+pub fn decode_image_attachment(
+    id: usize,
+    bytes: Vec<u8>,
+    mime_hint: Option<&str>,
+) -> Result<ImageAttachment, String> {
+    if bytes.is_empty() {
+        return Err("Clipboard image data is empty".to_string());
+    }
+    let dyn_img =
+        image::load_from_memory(&bytes).map_err(|e| format!("Failed to decode image: {e}"))?;
+    let width = dyn_img.width();
+    let height = dyn_img.height();
+    let guessed = image::guess_format(&bytes).ok().map(format_to_mime);
+    let mime_type = mime_hint
+        .map(str::to_string)
+        .or(guessed.map(str::to_string))
+        .unwrap_or_else(|| "image/png".to_string());
+
+    let thumb_rgb = render_image_halfblocks(&bytes, 16, 4).unwrap_or_default();
+    let data_base64 = STANDARD.encode(&bytes);
+    let byte_len = bytes.len();
+
+    Ok(ImageAttachment {
+        id,
+        mime_type,
+        data_base64,
+        raw_bytes: bytes,
+        width,
+        height,
+        byte_len,
+        thumb_rgb,
+    })
+}
+
+fn format_to_mime(fmt: ImageFormat) -> &'static str {
+    match fmt {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::WebP => "image/webp",
+        ImageFormat::Gif => "image/gif",
+        ImageFormat::Bmp => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+/// Read an image from the system clipboard (`wl-paste`, `xclip`, or local image file URI/path).
+pub fn read_clipboard_image(next_id: usize) -> Result<ImageAttachment, String> {
+    const IMAGE_MIMES: [&str; 5] = [
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/gif",
+        "image/bmp",
+    ];
+
+    // 1. Wayland (`wl-paste --list-types` -> `wl-paste --no-newline --type <mime>`)
+    if let Ok(types_out) = Command::new("wl-paste").arg("--list-types").output()
+        && types_out.status.success()
+    {
+        let types_str = String::from_utf8_lossy(&types_out.stdout);
+        for mime in IMAGE_MIMES {
+            if types_str.lines().any(|l| l.trim() == mime)
+                && let Ok(img_out) = Command::new("wl-paste")
+                    .args(["--no-newline", "--type", mime])
+                    .output()
+                && img_out.status.success()
+                && !img_out.stdout.is_empty()
+            {
+                return decode_image_attachment(next_id, img_out.stdout, Some(mime));
+            }
+        }
+    }
+
+    // 2. X11 fallback (`xclip`)
+    if let Ok(targets) = Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+        .output()
+        && targets.status.success()
+    {
+        let tstr = String::from_utf8_lossy(&targets.stdout);
+        for mime in IMAGE_MIMES {
+            if tstr.lines().any(|l| l.trim() == mime)
+                && let Ok(img_out) = Command::new("xclip")
+                    .args(["-selection", "clipboard", "-t", mime, "-o"])
+                    .output()
+                && img_out.status.success()
+                && !img_out.stdout.is_empty()
+            {
+                return decode_image_attachment(next_id, img_out.stdout, Some(mime));
+            }
+        }
+    }
+
+    // 3. Fallback: clipboard holds a file path or file:// URI pointing to an image file
+    if let Some(txt) = read_clipboard_text() {
+        let trimmed = txt.trim();
+        let candidate = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+        let p = Path::new(candidate);
+        if p.is_file()
+            && let Some(ext) = p.extension().and_then(|e| e.to_str())
+        {
+            let ext_l = ext.to_ascii_lowercase();
+            let mime = match ext_l.as_str() {
+                "png" => Some("image/png"),
+                "jpg" | "jpeg" => Some("image/jpeg"),
+                "webp" => Some("image/webp"),
+                "gif" => Some("image/gif"),
+                "bmp" => Some("image/bmp"),
+                _ => None,
+            };
+            if let Some(m) = mime
+                && let Ok(bytes) = std::fs::read(p)
+            {
+                return decode_image_attachment(next_id, bytes, Some(m));
+            }
+        }
+    }
+
+    Err("No image in clipboard (use Ctrl+Shift+V to paste text)".to_string())
+}
+
+/// Read plain text from the system clipboard (`wl-paste`, `xclip`, `xsel`).
+pub fn read_clipboard_text() -> Option<String> {
+    for (cmd, args) in [
+        ("wl-paste", &["--no-newline"][..]),
+        ("xclip", &["-selection", "clipboard", "-o"][..]),
+        ("xsel", &["--clipboard", "--output"][..]),
+    ] {
+        if let Ok(out) = Command::new(cmd).args(args).output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
 
 /// Copy text to system clipboard using OSC 52 (works over SSH & in Kitty/modern terminals)
 /// plus async fallback to `wl-copy` / `xclip` / `xsel`.
@@ -20,7 +221,7 @@ pub fn copy_to_clipboard(text: &str) {
             ("xclip", &["-selection", "clipboard"][..]),
             ("xsel", &["--clipboard", "--input"][..]),
         ] {
-            if let Ok(mut child) = std::process::Command::new(cmd)
+            if let Ok(mut child) = Command::new(cmd)
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -35,4 +236,30 @@ pub fn copy_to_clipboard(text: &str) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn decodes_in_memory_png_and_builds_even_halfblock_thumbnail() {
+        let img = image::RgbImage::from_fn(4, 4, |x, y| {
+            image::Rgb([(x * 60) as u8, (y * 60) as u8, 200])
+        });
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+
+        let att = decode_image_attachment(1, png_bytes, None).unwrap();
+        assert_eq!(att.id, 1);
+        assert_eq!(att.mime_type, "image/png");
+        assert_eq!(att.width, 4);
+        assert_eq!(att.height, 4);
+        assert!(!att.data_base64.is_empty());
+        assert!(!att.thumb_rgb.is_empty());
+        assert_eq!(att.thumb_rgb.len() % 2, 0);
+    }
 }

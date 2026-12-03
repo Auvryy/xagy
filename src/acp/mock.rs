@@ -10,13 +10,14 @@ use crate::acp::backend::{AcpBackend, BackendEvent};
 use crate::acp::protocol::{
     AgentInfo, AvailableCommand, ConfigOption, ConfigOptionChoice, InitializeResult, ModeInfo,
     ModelInfo, ModelsState, ModesState, PermissionDecision, PermissionOption, PermissionRequest,
-    PromptResult, SessionStateInit, SessionSummary, SessionUpdate, TextChunk, TokenUsage,
-    ToolCallData, ToolContentBlock, ToolLocation,
+    PromptImage, PromptResult, SessionStateInit, SessionSummary, SessionUpdate, TextChunk,
+    TokenUsage, ToolCallData, ToolContentBlock, ToolLocation,
 };
 
 pub struct MockAcpBackend {
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     cancelled: Arc<Mutex<bool>>,
+    pub last_sent_images: Arc<Mutex<Vec<PromptImage>>>,
 }
 
 impl MockAcpBackend {
@@ -24,6 +25,7 @@ impl MockAcpBackend {
         Self {
             event_tx,
             cancelled: Arc::new(Mutex::new(false)),
+            last_sent_images: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -332,8 +334,15 @@ impl AcpBackend for MockAcpBackend {
         Ok(())
     }
 
-    async fn start_prompt(&self, session_id: &str, text: &str) -> Result<()> {
+    async fn start_prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        images: &[PromptImage],
+    ) -> Result<()> {
         *self.cancelled.lock().await = false;
+        *self.last_sent_images.lock().await = images.to_vec();
+        let img_count = images.len();
         let tx = self.event_tx.clone();
         let sid = session_id.to_string();
         let prompt = text.to_string();
@@ -342,7 +351,7 @@ impl AcpBackend for MockAcpBackend {
         tokio::spawn(async move {
             let thoughts = [
                 "Analyzing prompt structure and workspace context...\n",
-                "Preparing structured response with syntax-highlighted code and diff.",
+                "Running quick verification command before preparing response.",
             ];
             for t in thoughts {
                 if *cancelled.lock().await {
@@ -366,6 +375,32 @@ impl AcpBackend for MockAcpBackend {
                 });
                 tokio::time::sleep(Duration::from_millis(60)).await;
             }
+
+            // Emit a running shell command tool call, then complete it
+            let _ = tx.send(BackendEvent::SessionUpdate {
+                session_id: sid.clone(),
+                update: SessionUpdate::ToolCall(ToolCallData {
+                    tool_call_id: "demo_live_cmd".to_string(),
+                    name: Some("run_command".to_string()),
+                    args: Some(json!({ "CommandLine": "cargo test --quiet" })),
+                    status: Some("in_progress".to_string()),
+                    kind: Some("execute".to_string()),
+                    title: Some("Run cargo test --quiet".to_string()),
+                    ..Default::default()
+                }),
+            });
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let _ = tx.send(BackendEvent::SessionUpdate {
+                session_id: sid.clone(),
+                update: SessionUpdate::ToolCallUpdate(ToolCallData {
+                    tool_call_id: "demo_live_cmd".to_string(),
+                    status: Some("completed".to_string()),
+                    content: vec![ToolContentBlock::Text {
+                        text: "running 20 tests ... ok".to_string(),
+                    }],
+                    ..Default::default()
+                }),
+            });
 
             if prompt.to_lowercase().contains("permission") {
                 let _ = tx.send(BackendEvent::PermissionRequested(PermissionRequest {
@@ -395,8 +430,13 @@ impl AcpBackend for MockAcpBackend {
                 }));
             }
 
+            let img_note = if img_count > 0 {
+                format!(" (with {img_count} image attachment(s))")
+            } else {
+                String::new()
+            };
             let reply = format!(
-                "Received your prompt: **{}**\n\n```toml\n[theme]\nmode = \"dark\"\nscrim = true\n```\n",
+                "Received your prompt{img_note}: **{}**\n\n```toml\n[theme]\nmode = \"dark\"\nscrim = true\n```\n",
                 prompt.trim()
             );
             for chunk in reply.as_bytes().chunks(18) {

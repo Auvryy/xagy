@@ -5,12 +5,14 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc;
 
+use xagy::acp::protocol::{SessionUpdate, ToolCallData, ToolContentBlock};
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
-use xagy::app::actions::{handle_key_event, handle_mouse_event};
+use xagy::app::actions::{handle_key_event, handle_mouse_event, handle_paste_event};
 use xagy::app::models::ModelPickerFocus;
-use xagy::app::state::{ActiveModal, AppState, Focus, Turn};
-use xagy::config::{Config, DiffStyle, ThemeMode, VisualizerMode};
+use xagy::app::state::{ActiveModal, AppState, Focus, SidebarTab, Turn};
+use xagy::config::{Config, DiffStyle, ThemeMode};
 use xagy::ui;
+use xagy::ui::clipboard::decode_image_attachment;
 
 async fn setup_demo_app() -> (
     AppState,
@@ -26,6 +28,8 @@ async fn setup_demo_app() -> (
         .unwrap();
 
     let mut app = AppState::new(Config::default(), "/tmp".to_string());
+    app.is_demo = true;
+    app.orch_settings_path = None;
     app.apply_session_init(sess, false);
     app.session_title = "Demo: Structured ACP TUI".to_string();
     app.workspace_files = vec![
@@ -87,7 +91,7 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     assert_eq!(
         term.backend().buffer()[(0, 0)].bg,
-        ratatui::style::Color::Rgb(10, 12, 16)
+        ratatui::style::Color::Rgb(20, 24, 34)
     );
     handle_key_event(
         &mut app,
@@ -123,13 +127,15 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     )
     .await;
 
-    // Sidebar is open by default on wide terminals
+    // Sidebar is open by default on wide terminals with Thinking | Tools | Files tabs (no pulse)
     let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let wide = buffer_to_string(&term);
-    assert!(wide.contains("Tools (2)"));
-    assert!(wide.contains("Files (1)"));
-    assert!(wide.contains("[v] pulse"));
+    assert!(wide.contains("Thinking"));
+    assert!(wide.contains("Tools(2)"));
+    assert!(wide.contains("Files(1)"));
+    assert!(wide.contains("Live Activity"));
+    assert!(!wide.contains("[v] pulse"));
 
     // Toggle thinking block with Ctrl+T
     let was_expanded = match &app.turns[1] {
@@ -204,26 +210,30 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     .await;
     assert!(!app.diff_inspector_open);
 
-    // Cycle visualizer: Mini -> Full -> Off -> Mini
-    assert_eq!(app.visualizer_mode, VisualizerMode::Mini);
+    // DiffInspector Esc returns focus to Sidebar; 1/2/3 switches Thinking | Tools | Files tabs
+    assert_eq!(app.focus, Focus::Sidebar);
+    assert_eq!(app.sidebar_tab, SidebarTab::Thinking);
     handle_key_event(
         &mut app,
         &backend,
-        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
     )
     .await;
-    assert_eq!(app.visualizer_mode, VisualizerMode::Full);
-    assert_eq!(app.modal, ActiveModal::VisualizerFull);
-    term.draw(|f| ui::draw(f, &mut app)).unwrap();
-
+    assert_eq!(app.sidebar_tab, SidebarTab::Tools);
     handle_key_event(
         &mut app,
         &backend,
-        KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
     )
     .await;
-    assert_eq!(app.visualizer_mode, VisualizerMode::Off);
-    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(app.sidebar_tab, SidebarTab::Files);
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.sidebar_tab, SidebarTab::Thinking);
 
     // Session switcher Ctrl+P
     handle_key_event(
@@ -804,5 +814,241 @@ async fn native_agy_model_picker_effort_slider_and_orchestrator_planner_executor
     assert_eq!(saved["userPref"], "keep-me");
     assert!(saved["orchestrator"]["planner"].as_str().is_some());
     assert!(saved["orchestrator"]["executor"].as_str().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sample_png_bytes() -> Vec<u8> {
+    use std::io::Cursor;
+    let img = image::RgbImage::from_fn(8, 8, |x, y| {
+        image::Rgb([(x * 30) as u8, (y * 30) as u8, 220])
+    });
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+#[tokio::test]
+async fn image_attachment_inline_preview_modal_removal_and_acp_delivery() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mock = Arc::new(MockAcpBackend::new(tx));
+    let backend: Arc<dyn AcpBackend> = mock.clone();
+    let _ = backend.initialize().await.unwrap();
+    let sess = backend
+        .load_session("demo-session-001", "/tmp")
+        .await
+        .unwrap();
+    let mut app = AppState::new(Config::default(), "/tmp".to_string());
+    app.is_demo = true;
+    app.orch_settings_path = None;
+    app.apply_session_init(sess, false);
+    while let Ok(ev) = rx.try_recv() {
+        app.handle_backend_event(ev);
+    }
+
+    let png = sample_png_bytes();
+    let img1 = decode_image_attachment(1, png.clone(), None).unwrap();
+    let img2 = decode_image_attachment(2, png, None).unwrap();
+    app.composer.images.push(img1);
+    app.composer.images.push(img2);
+    app.composer.next_image_id = 3;
+
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let screen = buffer_to_string(&term);
+    assert!(screen.contains("Attachments (2)"));
+    assert!(screen.contains("Img #1"));
+    assert!(screen.contains("Img #2"));
+    assert!(screen.contains("[×]"));
+
+    // Click `[×]` on the first image to remove it cleanly
+    let (id, rect) = app.image_remove_rects[0];
+    assert_eq!(id, 1);
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert_eq!(app.composer.images.len(), 1);
+    assert_eq!(app.composer.images[0].id, 2);
+
+    // Alt+P opens zoomed ImagePreview modal, Esc closes it
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::ImagePreview);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("Image Preview (1/1)"));
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::None);
+
+    // Send prompt with remaining attached image (even with text) -> MockAcpBackend receives it
+    app.composer.insert_str("inspect screenshot");
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert!(app.composer.images.is_empty());
+    let sent = mock.last_sent_images.lock().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].mime_type, "image/png");
+
+    // Re-attach an image and verify Alt+X and empty-text Backspace remove it
+    app.composer
+        .images
+        .push(decode_image_attachment(3, sample_png_bytes(), None).unwrap());
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+    )
+    .await;
+    assert!(app.composer.images.is_empty());
+
+    app.composer
+        .images
+        .push(decode_image_attachment(4, sample_png_bytes(), None).unwrap());
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    )
+    .await;
+    assert!(app.composer.images.is_empty());
+}
+
+#[tokio::test]
+async fn bracketed_paste_and_ctrl_shift_v_focus_composer_and_insert_text() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    app.focus = Focus::Conversation;
+    handle_paste_event(&mut app, "line one\nline two");
+    assert_eq!(app.focus, Focus::Composer);
+    assert_eq!(app.composer.lines, vec!["line one", "line two"]);
+}
+
+#[tokio::test]
+async fn modals_are_transparent_in_glass_mode_and_sidebar_shows_thinking_and_live_cmd() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    assert_eq!(app.palette.bg_elevated, ratatui::style::Color::Reset);
+    assert_eq!(app.palette.bg_base, ratatui::style::Color::Reset);
+
+    // Emit an in-progress shell command update to verify live Running pane & Thinking tab
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: "demo-session-001".to_string(),
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "live_cmd_99".to_string(),
+            name: Some("run_command".to_string()),
+            args: Some(serde_json::json!({ "CommandLine": "cargo clippy --all-targets" })),
+            status: Some("in_progress".to_string()),
+            kind: Some("execute".to_string()),
+            title: Some("Run clippy".to_string()),
+            content: vec![ToolContentBlock::Text {
+                text: "Checking xagy v0.1.0...".to_string(),
+            }],
+            ..Default::default()
+        }),
+    });
+
+    let mut term = Terminal::new(TestBackend::new(130, 36)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let screen = buffer_to_string(&term);
+    assert!(screen.contains("Thinking"));
+    assert!(screen.contains("Running (1)"));
+    assert!(screen.contains("cargo clippy --all-targets"));
+    assert!(screen.contains("Checking xagy"));
+    // Real thinking from MockAcpBackend appears in Thinking tab
+    assert!(screen.contains("session/cancel"));
+
+    // Usage modal keeps transparent glass background in glass mode
+    app.modal = ActiveModal::UsageModal;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let center = &term.backend().buffer()[(65, 18)];
+    assert_eq!(center.bg, ratatui::style::Color::Reset);
+}
+
+#[tokio::test]
+async fn usage_and_settings_modals_render_and_persist_agy_settings() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_settings_modal_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.json");
+    std::fs::write(
+        &settings_path,
+        r#"{"toolPermission":"ask","customKeep":"yes"}"#,
+    )
+    .unwrap();
+    app.orch_settings_path = Some(settings_path.clone());
+
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+
+    // Open /usage via Alt+U
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::UsageModal);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let usage_txt = buffer_to_string(&term);
+    assert!(usage_txt.contains("Session Token Usage"));
+    assert!(usage_txt.contains("Gemini Models"));
+    assert!(usage_txt.contains("Weekly Limit Remaining"));
+
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )
+    .await;
+
+    // Open /settings via Alt+S, move down to Tool Permission, press Right -> saves "always-proceed"
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::SettingsModal);
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.agy_settings.tool_permission, "always-proceed");
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["customKeep"], "yes");
+    assert_eq!(saved["toolPermission"], "always-proceed");
     let _ = std::fs::remove_dir_all(&dir);
 }

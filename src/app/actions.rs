@@ -3,13 +3,18 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::acp::AcpBackend;
-use crate::acp::protocol::PermissionDecision;
+use crate::acp::protocol::{PermissionDecision, PromptImage};
+use crate::app::agy_data::{
+    fetch_agy_cli_list, fetch_agy_usage, load_agy_settings_from, mock_usage_data,
+    save_agy_settings_to,
+};
 use crate::app::files::fuzzy_filter;
 use crate::app::models::{
     ModelPickerFocus, resolve_orchestrator_model_id, save_agy_orchestrator_settings_to,
 };
-use crate::app::state::{ActiveModal, AppState, Focus, TextSelection};
-use crate::ui::clipboard::copy_to_clipboard;
+use crate::app::state::{ActiveModal, AppState, Focus, SidebarTab, TextSelection, UiAsyncEvent};
+use crate::config::ThemeMode;
+use crate::ui::clipboard::{copy_to_clipboard, read_clipboard_image, read_clipboard_text};
 
 pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -45,11 +50,17 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 return;
             }
             KeyCode::Char('t') => {
+                app.sidebar_open = true;
+                app.sidebar_tab = SidebarTab::Thinking;
                 app.toggle_latest_thinking();
                 return;
             }
-            KeyCode::Char('v') => {
-                cycle_visualizer(app);
+            KeyCode::Char('v' | 'V') => {
+                if shift {
+                    paste_text_from_clipboard(app);
+                } else if app.modal == ActiveModal::None {
+                    paste_image_from_clipboard(app);
+                }
                 return;
             }
             KeyCode::Char('g') => {
@@ -72,6 +83,34 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             }
             KeyCode::Char('m') => {
                 app.open_model_picker("");
+                return;
+            }
+            KeyCode::Char('u') => {
+                open_usage_modal(app);
+                return;
+            }
+            KeyCode::Char('s') => {
+                open_settings_modal(app);
+                return;
+            }
+            KeyCode::Char('p') => {
+                if !app.composer.images.is_empty() {
+                    app.image_preview_idx = app.composer.images.len() - 1;
+                    app.modal = ActiveModal::ImagePreview;
+                } else {
+                    app.set_toast("No attached images to preview");
+                }
+                return;
+            }
+            KeyCode::Char('x' | 'X') => {
+                if shift {
+                    if !app.composer.images.is_empty() {
+                        app.composer.images.clear();
+                        app.set_toast("Cleared all attached images");
+                    }
+                } else if let Some(img) = app.composer.images.pop() {
+                    app.set_toast(format!("Removed Img #{}", img.id));
+                }
                 return;
             }
             _ => {}
@@ -101,16 +140,44 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             }
             return;
         }
-        ActiveModal::VisualizerFull => {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('v') | KeyCode::Char('q')
-            ) {
-                app.visualizer_mode = app.visualizer_mode.cycle();
-                app.modal = ActiveModal::None;
-                app.set_toast(format!("Visualizer: {}", app.visualizer_mode.label()));
-            } else if key.code == KeyCode::Char('g') {
-                app.toggle_glass();
+        ActiveModal::ImagePreview => {
+            handle_image_preview_key(app, key);
+            return;
+        }
+        ActiveModal::UsageModal => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
+                KeyCode::Char('r') => trigger_usage_fetch(app),
+                _ => {}
+            }
+            return;
+        }
+        ActiveModal::SettingsModal => {
+            handle_settings_modal_key(app, key);
+            return;
+        }
+        ActiveModal::InfoModal => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.info_modal_scroll = app
+                        .info_modal_scroll
+                        .saturating_add(1)
+                        .min(app.info_modal_lines.len().saturating_sub(1));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.info_modal_scroll = app.info_modal_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    app.info_modal_scroll = app
+                        .info_modal_scroll
+                        .saturating_add(12)
+                        .min(app.info_modal_lines.len().saturating_sub(1));
+                }
+                KeyCode::PageUp => {
+                    app.info_modal_scroll = app.info_modal_scroll.saturating_sub(12);
+                }
+                _ => {}
             }
             return;
         }
@@ -188,13 +255,26 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             app.modal = ActiveModal::Help;
         }
         KeyCode::Char('t') => {
+            app.sidebar_open = true;
+            app.sidebar_tab = SidebarTab::Thinking;
             app.toggle_latest_thinking();
         }
-        KeyCode::Char('v') => {
-            cycle_visualizer(app);
+        KeyCode::Char('1') if app.focus == Focus::Sidebar => {
+            app.sidebar_tab = SidebarTab::Thinking;
+        }
+        KeyCode::Char('2') if app.focus == Focus::Sidebar => {
+            app.sidebar_tab = SidebarTab::Tools;
+            app.sidebar_selected = 0;
+        }
+        KeyCode::Char('3') if app.focus == Focus::Sidebar => {
+            app.sidebar_tab = SidebarTab::Files;
+            app.sidebar_selected = 0;
         }
         KeyCode::Char('m') => {
             app.open_model_picker("");
+        }
+        KeyCode::Char('u') => {
+            open_usage_modal(app);
         }
         KeyCode::Char('[') => {
             jump_prompt(app, false);
@@ -209,9 +289,22 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         }
         KeyCode::Char('j') | KeyCode::Down => {
             if app.focus == Focus::Sidebar {
-                let total = app.sidebar_item_count();
-                if total > 0 {
-                    app.sidebar_selected = (app.sidebar_selected + 1).min(total - 1);
+                match app.sidebar_tab {
+                    SidebarTab::Thinking => {
+                        app.thinking_scroll = app.thinking_scroll.saturating_add(1);
+                    }
+                    SidebarTab::Tools => {
+                        if !app.tool_calls.is_empty() {
+                            app.sidebar_selected =
+                                (app.sidebar_selected + 1).min(app.tool_calls.len() - 1);
+                        }
+                    }
+                    SidebarTab::Files => {
+                        if !app.changed_files.is_empty() {
+                            app.sidebar_selected =
+                                (app.sidebar_selected + 1).min(app.changed_files.len() - 1);
+                        }
+                    }
                 }
             } else {
                 app.conv_scroll = app.conv_scroll.saturating_add(1).min(app.conv_max_scroll);
@@ -220,7 +313,12 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         }
         KeyCode::Char('k') | KeyCode::Up => {
             if app.focus == Focus::Sidebar {
-                app.sidebar_selected = app.sidebar_selected.saturating_sub(1);
+                if app.sidebar_tab == SidebarTab::Thinking {
+                    app.thinking_follow_tail = false;
+                    app.thinking_scroll = app.thinking_scroll.saturating_sub(1);
+                } else {
+                    app.sidebar_selected = app.sidebar_selected.saturating_sub(1);
+                }
             } else {
                 app.conv_follow_tail = false;
                 app.conv_scroll = app.conv_scroll.saturating_sub(1);
@@ -243,6 +341,15 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         }
         KeyCode::Char('g') => {
             app.toggle_glass();
+        }
+        KeyCode::Right | KeyCode::Char('l') if app.focus == Focus::Sidebar => {
+            app.sidebar_tab = match app.sidebar_tab {
+                SidebarTab::Thinking => SidebarTab::Tools,
+                SidebarTab::Tools => SidebarTab::Files,
+                SidebarTab::Files => SidebarTab::Thinking,
+            };
+            app.sidebar_selected = 0;
+            app.sidebar_scroll = 0;
         }
         KeyCode::Left | KeyCode::Char('h') if app.focus == Focus::Sidebar => {
             app.focus = Focus::Conversation;
@@ -371,8 +478,14 @@ async fn handle_composer_key(
             submit_composer(app, backend).await;
         }
         KeyCode::Backspace => {
-            app.composer.backspace();
-            refresh_composer_popups(app);
+            if !app.composer.has_text() && !app.composer.images.is_empty() {
+                if let Some(img) = app.composer.images.pop() {
+                    app.set_toast(format!("Removed Img #{}", img.id));
+                }
+            } else {
+                app.composer.backspace();
+                refresh_composer_popups(app);
+            }
         }
         KeyCode::Delete => {
             app.composer.delete();
@@ -460,7 +573,7 @@ fn refresh_composer_popups(app: &mut AppState) {
 async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     let raw = app.composer.text();
     let trimmed = raw.trim().to_string();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && app.composer.images.is_empty() {
         return;
     }
 
@@ -474,6 +587,12 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
                 | "sessions"
                 | "model"
                 | "mode"
+                | "usage"
+                | "settings"
+                | "config"
+                | "mcp"
+                | "plugins"
+                | "plugin"
                 | "theme"
                 | "glass"
                 | "new"
@@ -482,27 +601,60 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
                 | "quit"
                 | "exit"
         ) {
-            app.composer.clear();
+            if matches!(cmd_name, "new" | "clear" | "quit" | "exit") {
+                app.composer.clear();
+            } else {
+                app.composer.lines = vec![String::new()];
+                app.composer.row = 0;
+                app.composer.col = 0;
+                app.composer.cmd_popup.active = false;
+                app.composer.file_popup.active = false;
+            }
             execute_local_command(app, backend, cmd_name, rest).await;
             return;
         }
     }
 
-    app.composer.history.push(trimmed.clone());
+    let attached = std::mem::take(&mut app.composer.images);
+    let prompt_images: Vec<PromptImage> = attached
+        .iter()
+        .map(|img| PromptImage {
+            mime_type: img.mime_type.clone(),
+            data_base64: img.data_base64.clone(),
+        })
+        .collect();
+    let image_labels: Vec<String> = attached
+        .iter()
+        .map(|img| format!("Img #{} ({}×{})", img.id, img.width, img.height))
+        .collect();
+
+    if !trimmed.is_empty() {
+        app.composer.history.push(trimmed.clone());
+    }
     app.composer.clear();
-    send_prompt_text(app, backend, trimmed).await;
+    send_prompt_with_images(app, backend, trimmed, prompt_images, image_labels).await;
 }
 
 async fn send_prompt_text(app: &mut AppState, backend: &Arc<dyn AcpBackend>, text: String) {
+    send_prompt_with_images(app, backend, text, Vec::new(), Vec::new()).await;
+}
+
+async fn send_prompt_with_images(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    text: String,
+    images: Vec<PromptImage>,
+    image_labels: Vec<String>,
+) {
     let Some(sid) = app.session_id.clone() else {
         app.set_toast("No active ACP session");
         return;
     };
 
-    app.push_user_turn(text.clone());
+    app.push_user_turn_with_images(text.clone(), image_labels);
     app.streaming = true;
 
-    if let Err(e) = backend.start_prompt(&sid, &text).await {
+    if let Err(e) = backend.start_prompt(&sid, &text, &images).await {
         app.streaming = false;
         app.set_toast(format!("Send failed: {e}"));
     }
@@ -525,6 +677,18 @@ async fn execute_local_command(
                 .and_then(|id| app.modes.iter().position(|m| &m.id == id))
                 .unwrap_or(0);
             app.modal = ActiveModal::ModePicker;
+        }
+        "usage" => {
+            open_usage_modal(app);
+        }
+        "settings" | "config" => {
+            open_settings_modal(app);
+        }
+        "mcp" => {
+            open_info_modal(app, "MCP Servers", &["mcp", "list"]);
+        }
+        "plugins" | "plugin" => {
+            open_info_modal(app, "Installed Plugins", &["plugin", "list"]);
         }
         "theme" => {
             app.cycle_theme_mode();
@@ -1002,8 +1166,25 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             ActiveModal::ModePicker => {
                 app.picker_selected = app.picker_selected.saturating_sub(1);
             }
+            ActiveModal::InfoModal => {
+                app.info_modal_scroll = app.info_modal_scroll.saturating_sub(3);
+            }
             _ => {
                 app.selection = None;
+                if let Some(sr) = app.sidebar_rect
+                    && mouse.column >= sr.x
+                    && mouse.column < sr.x + sr.width
+                    && mouse.row >= sr.y
+                    && mouse.row < sr.y + sr.height
+                {
+                    if app.sidebar_tab == SidebarTab::Thinking {
+                        app.thinking_follow_tail = false;
+                        app.thinking_scroll = app.thinking_scroll.saturating_sub(3);
+                    } else {
+                        app.sidebar_scroll = app.sidebar_scroll.saturating_sub(2);
+                    }
+                    return;
+                }
                 if app.diff_inspector_open {
                     app.diff_scroll = app.diff_scroll.saturating_sub(3);
                 } else {
@@ -1031,8 +1212,27 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                     app.picker_selected = (app.picker_selected + 1).min(app.modes.len() - 1);
                 }
             }
+            ActiveModal::InfoModal => {
+                app.info_modal_scroll = app
+                    .info_modal_scroll
+                    .saturating_add(3)
+                    .min(app.info_modal_lines.len().saturating_sub(1));
+            }
             _ => {
                 app.selection = None;
+                if let Some(sr) = app.sidebar_rect
+                    && mouse.column >= sr.x
+                    && mouse.column < sr.x + sr.width
+                    && mouse.row >= sr.y
+                    && mouse.row < sr.y + sr.height
+                {
+                    if app.sidebar_tab == SidebarTab::Thinking {
+                        app.thinking_scroll = app.thinking_scroll.saturating_add(3);
+                    } else {
+                        app.sidebar_scroll = app.sidebar_scroll.saturating_add(2);
+                    }
+                    return;
+                }
                 if app.diff_inspector_open {
                     app.diff_scroll = app.diff_scroll.saturating_add(3).min(app.diff_max_scroll);
                 } else {
@@ -1042,11 +1242,41 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             }
         },
         MouseEventKind::Down(MouseButton::Left) => {
+            let mx = mouse.column;
+            let my = mouse.row;
+            if let Some(&(img_id, _)) = app
+                .image_remove_rects
+                .iter()
+                .find(|(_, r)| mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height)
+            {
+                app.composer.images.retain(|img| img.id != img_id);
+                app.set_toast(format!("Removed Img #{img_id}"));
+                return;
+            }
+            if let Some(&(idx, _)) = app
+                .image_preview_rects
+                .iter()
+                .find(|(_, r)| mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height)
+            {
+                app.image_preview_idx = idx;
+                app.modal = ActiveModal::ImagePreview;
+                return;
+            }
+            if let Some(&(tab, _)) = app
+                .sidebar_tab_rects
+                .iter()
+                .find(|(_, r)| mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height)
+            {
+                app.sidebar_tab = tab;
+                app.sidebar_selected = 0;
+                app.sidebar_scroll = 0;
+                return;
+            }
             app.selection = Some(TextSelection {
-                anchor_x: mouse.column,
-                anchor_y: mouse.row,
-                end_x: mouse.column,
-                end_y: mouse.row,
+                anchor_x: mx,
+                anchor_y: my,
+                end_x: mx,
+                end_y: my,
                 active: true,
             });
         }
@@ -1101,14 +1331,253 @@ async fn cycle_agent_mode(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     }
 }
 
-fn cycle_visualizer(app: &mut AppState) {
-    app.visualizer_mode = app.visualizer_mode.cycle();
-    if app.visualizer_mode == crate::config::VisualizerMode::Full {
-        app.modal = ActiveModal::VisualizerFull;
-    } else if app.modal == ActiveModal::VisualizerFull {
-        app.modal = ActiveModal::None;
+pub fn handle_paste_event(app: &mut AppState, text: &str) {
+    match app.modal {
+        ActiveModal::SessionSwitcher => {
+            let clean: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+            app.session_query.push_str(&clean);
+            app.session_selected = 0;
+        }
+        ActiveModal::ModelPicker => {
+            let clean: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+            app.model_picker_query.push_str(&clean);
+            app.model_picker_family = 0;
+            app.sync_model_filter_variant();
+        }
+        ActiveModal::None => {
+            app.focus = Focus::Composer;
+            app.composer.insert_str(text);
+            refresh_composer_popups(app);
+        }
+        _ => {}
     }
-    app.set_toast(format!("Visualizer: {}", app.visualizer_mode.label()));
+}
+
+fn paste_text_from_clipboard(app: &mut AppState) {
+    if let Some(txt) = read_clipboard_text() {
+        handle_paste_event(app, &txt);
+    } else {
+        app.set_toast("Clipboard has no text");
+    }
+}
+
+fn paste_image_from_clipboard(app: &mut AppState) {
+    app.focus = Focus::Composer;
+    let next_id = app.composer.next_image_id;
+    match read_clipboard_image(next_id) {
+        Ok(img) => {
+            app.composer.next_image_id += 1;
+            let msg = format!(
+                "Attached Img #{} ({}×{}) · Alt+P zoom · Alt+X remove",
+                img.id, img.width, img.height
+            );
+            app.composer.images.push(img);
+            app.set_toast(msg);
+        }
+        Err(e) => {
+            app.set_toast(e);
+        }
+    }
+}
+
+fn handle_image_preview_key(app: &mut AppState, key: KeyEvent) {
+    let total = app.composer.images.len();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.modal = ActiveModal::None;
+        }
+        KeyCode::Left if total > 0 => {
+            app.image_preview_idx = (app.image_preview_idx + total - 1) % total;
+        }
+        KeyCode::Right if total > 0 => {
+            app.image_preview_idx = (app.image_preview_idx + 1) % total;
+        }
+        KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+            if total > 0 =>
+        {
+            let idx = app.image_preview_idx.min(total - 1);
+            let removed = app.composer.images.remove(idx);
+            app.set_toast(format!("Removed Img #{}", removed.id));
+            if app.composer.images.is_empty() {
+                app.modal = ActiveModal::None;
+            } else {
+                app.image_preview_idx = idx.min(app.composer.images.len() - 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn open_usage_modal(app: &mut AppState) {
+    app.modal = ActiveModal::UsageModal;
+    trigger_usage_fetch(app);
+}
+
+fn trigger_usage_fetch(app: &mut AppState) {
+    if let Some(tx) = app.ui_tx.clone() {
+        app.usage_loading = true;
+        app.usage_error = None;
+        let is_demo = app.is_demo;
+        tokio::spawn(async move {
+            let res = fetch_agy_usage(is_demo).await;
+            let _ = tx.send(UiAsyncEvent::UsageLoaded(res));
+        });
+    } else if app.is_demo || app.usage_data.is_none() {
+        app.usage_loading = false;
+        app.usage_error = None;
+        app.usage_data = Some(mock_usage_data());
+    }
+}
+
+fn open_info_modal(app: &mut AppState, title: &'static str, args: &[&'static str]) {
+    app.info_modal_title = title.to_string();
+    app.info_modal_lines = vec![format!("Loading `agy {}`...", args.join(" "))];
+    app.info_modal_scroll = 0;
+    app.modal = ActiveModal::InfoModal;
+    if let Some(tx) = app.ui_tx.clone() {
+        let is_demo = app.is_demo;
+        let owned_args: Vec<&'static str> = args.to_vec();
+        tokio::spawn(async move {
+            let content = match fetch_agy_cli_list(&owned_args, is_demo).await {
+                Ok(out) => out,
+                Err(e) => format!("Error: {e}"),
+            };
+            let _ = tx.send(UiAsyncEvent::InfoLoaded {
+                title: title.to_string(),
+                content,
+            });
+        });
+    }
+}
+
+fn open_settings_modal(app: &mut AppState) {
+    if let Some(ref p) = app.orch_settings_path {
+        app.agy_settings = load_agy_settings_from(p);
+    }
+    app.modal = ActiveModal::SettingsModal;
+}
+
+fn handle_settings_modal_key(app: &mut AppState, key: KeyEvent) {
+    const TOTAL: usize = 12;
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.settings_selected = app.settings_selected.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.settings_selected = (app.settings_selected + 1).min(TOTAL - 1);
+        }
+        KeyCode::Left => apply_setting_step(app, false),
+        KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => apply_setting_step(app, true),
+        _ => {}
+    }
+}
+
+fn cycle_str(cur: &str, opts: &[&str], forward: bool) -> String {
+    let idx = opts.iter().position(|&o| o == cur).unwrap_or(0);
+    let next = if forward {
+        (idx + 1) % opts.len()
+    } else {
+        (idx + opts.len() - 1) % opts.len()
+    };
+    opts[next].to_string()
+}
+
+fn apply_setting_step(app: &mut AppState, forward: bool) {
+    let mut agy_dirty = true;
+    match app.settings_selected {
+        0 => {
+            agy_dirty = false;
+            app.open_model_picker("");
+        }
+        1 => {
+            app.agy_settings.tool_permission = cycle_str(
+                &app.agy_settings.tool_permission,
+                &["ask", "always-proceed", "auto"],
+                forward,
+            );
+        }
+        2 => {
+            app.agy_settings.artifact_review_policy = cycle_str(
+                &app.agy_settings.artifact_review_policy,
+                &["ask", "always-proceed", "never"],
+                forward,
+            );
+        }
+        3 => {
+            app.agy_settings.allow_non_workspace_access =
+                !app.agy_settings.allow_non_workspace_access;
+        }
+        4 => {
+            app.agy_settings.notifications = !app.agy_settings.notifications;
+        }
+        5 => {
+            app.agy_settings.editor_mode =
+                cycle_str(&app.agy_settings.editor_mode, &["default", "vim"], forward);
+        }
+        6 => {
+            app.agy_settings.editor = cycle_str(
+                &app.agy_settings.editor,
+                &["vim", "nvim", "code", "nano"],
+                forward,
+            );
+        }
+        7 => {
+            app.agy_settings.queued_messages = cycle_str(
+                &app.agy_settings.queued_messages,
+                &["send-immediately", "queue"],
+                forward,
+            );
+        }
+        8 => {
+            agy_dirty = false;
+            app.toggle_glass();
+        }
+        9 => {
+            agy_dirty = false;
+            app.config.theme.mode = match app.config.theme.mode {
+                ThemeMode::Dark => {
+                    if forward {
+                        ThemeMode::Ansi
+                    } else {
+                        ThemeMode::Watcher
+                    }
+                }
+                ThemeMode::Ansi => {
+                    if forward {
+                        ThemeMode::Watcher
+                    } else {
+                        ThemeMode::Dark
+                    }
+                }
+                ThemeMode::Watcher => {
+                    if forward {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Ansi
+                    }
+                }
+            };
+            app.reload_theme();
+        }
+        10 => {
+            agy_dirty = false;
+            app.diff_style = app.diff_style.toggle();
+            app.config.ui.diff_style = app.diff_style;
+        }
+        11 => {
+            agy_dirty = false;
+            app.config.ui.show_line_numbers = !app.config.ui.show_line_numbers;
+            app.render_dirty = true;
+        }
+        _ => {
+            agy_dirty = false;
+        }
+    }
+
+    if agy_dirty && let Some(ref p) = app.orch_settings_path {
+        let _ = save_agy_settings_to(p, &app.agy_settings);
+    }
 }
 
 fn jump_prompt(app: &mut AppState, forward: bool) {
@@ -1152,7 +1621,9 @@ fn open_diff_inspector(app: &mut AppState) {
         app.set_toast("No file diffs in this session yet");
         return;
     }
-    let file_idx = if app.focus == Focus::Sidebar && app.sidebar_selected < app.tool_calls.len() {
+    let file_idx = if app.focus == Focus::Sidebar && app.sidebar_tab == SidebarTab::Files {
+        app.sidebar_selected.min(app.changed_files.len() - 1)
+    } else if app.focus == Focus::Sidebar && app.sidebar_selected < app.tool_calls.len() {
         let tc = &app.tool_calls[app.sidebar_selected];
         app.changed_files
             .iter()

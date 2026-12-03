@@ -2,8 +2,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::acp::protocol::{
-    InitializeResult, PermissionDecision, PermissionRequest, PromptResult, SessionStateInit,
-    SessionSummary, SessionUpdate,
+    InitializeResult, PermissionDecision, PermissionRequest, PromptImage, PromptResult,
+    SessionStateInit, SessionSummary, SessionUpdate,
 };
 
 #[derive(Debug, Clone)]
@@ -35,7 +35,12 @@ pub trait AcpBackend: Send + Sync {
 
     async fn close_session(&self, session_id: &str) -> Result<()>;
 
-    async fn start_prompt(&self, session_id: &str, text: &str) -> Result<()>;
+    async fn start_prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        images: &[PromptImage],
+    ) -> Result<()>;
 
     async fn cancel(&self, session_id: &str) -> Result<()>;
 

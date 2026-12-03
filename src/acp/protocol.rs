@@ -280,6 +280,12 @@ pub struct PermissionRequest {
     pub options: Vec<PermissionOption>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptImage {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum PermissionDecision {
     Selected(String),

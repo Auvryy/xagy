@@ -21,9 +21,9 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend, StdioAcpBackend};
-use xagy::app::actions::{handle_key_event, handle_mouse_event};
+use xagy::app::actions::{handle_key_event, handle_mouse_event, handle_paste_event};
 use xagy::app::files::index_workspace_files;
-use xagy::app::state::AppState;
+use xagy::app::state::{AppState, UiAsyncEvent};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
 use xagy::theme::AccentWatcher;
 use xagy::ui;
@@ -174,6 +174,9 @@ async fn main() -> Result<()> {
         .context("ACP initialize handshake failed")?;
 
     let mut app = AppState::new(config.clone(), cwd_str.clone());
+    app.is_demo = cli.demo || cli.snapshot;
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiAsyncEvent>();
+    app.ui_tx = Some(ui_tx);
     if let Some(info) = init_res.agent_info {
         app.agent_name = info.name;
     }
@@ -238,6 +241,7 @@ async fn main() -> Result<()> {
         &mut backend_rx,
         &mut files_rx,
         &mut theme_rx,
+        &mut ui_rx,
     )
     .await;
 
@@ -252,6 +256,7 @@ async fn run_event_loop(
     backend_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
     files_rx: &mut mpsc::UnboundedReceiver<Vec<String>>,
     theme_rx: &mut mpsc::UnboundedReceiver<()>,
+    ui_rx: &mut mpsc::UnboundedReceiver<UiAsyncEvent>,
 ) -> Result<()> {
     let mut reader = EventStream::new();
     let mut last_tick = Instant::now();
@@ -296,10 +301,8 @@ async fn run_event_loop(
                         dirty = true;
                     }
                     Some(Ok(Event::Paste(text))) => {
-                        if app.focus == xagy::app::Focus::Composer {
-                            app.composer.insert_str(&text);
-                            dirty = true;
-                        }
+                        handle_paste_event(app, &text);
+                        dirty = true;
                     }
                     Some(Ok(Event::Resize(_, _))) => {
                         app.render_dirty = true;
@@ -327,6 +330,10 @@ async fn run_event_loop(
                     app.set_toast("Reloaded watcher accent theme");
                     dirty = true;
                 }
+            }
+            Some(uiev) = ui_rx.recv() => {
+                app.handle_ui_async_event(uiev);
+                dirty = true;
             }
             _ = &mut tick_sleep => {
                 let now = Instant::now();
