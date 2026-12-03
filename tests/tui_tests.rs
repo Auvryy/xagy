@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::sync::mpsc;
 
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
-use xagy::app::actions::handle_key_event;
+use xagy::app::actions::{handle_key_event, handle_mouse_event};
+use xagy::app::models::ModelPickerFocus;
 use xagy::app::state::{ActiveModal, AppState, Focus, Turn};
 use xagy::config::{Config, DiffStyle, ThemeMode, VisualizerMode};
 use xagy::ui;
@@ -345,7 +346,8 @@ async fn model_picker_supports_arrow_quality_and_orchestrator_tiers_with_scrolli
     let mut term = Terminal::new(TestBackend::new(110, 16)).unwrap();
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let s1 = buffer_to_string(&term);
-    assert!(s1.contains("Gemini 4 Neon (XHigh)"));
+    assert!(s1.contains("Effort"));
+    assert!(s1.contains("xhigh"));
 
     // Down arrow 3 times reaches Orchestrator (family index 3), scrolling cleanly even on 110x16
     for _ in 0..3 {
@@ -359,7 +361,7 @@ async fn model_picker_supports_arrow_quality_and_orchestrator_tiers_with_scrolli
     assert_eq!(app.model_picker_family, 3);
     assert!(app.model_families[3].is_orchestrator);
 
-    // Right arrow twice selects Orchestrator (Argon)
+    // Right arrow enters PlannerModel, Right cycles Planner model, Esc returns to List
     handle_key_event(
         &mut app,
         &backend,
@@ -374,7 +376,14 @@ async fn model_picker_supports_arrow_quality_and_orchestrator_tiers_with_scrolli
     .await;
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let s2 = buffer_to_string(&term);
-    assert!(s2.contains("Orchestrator (Argon)"));
+    assert!(s2.contains("Planner"));
+    assert!(s2.contains("Executor"));
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )
+    .await;
 
     // Down to the very last family (Claude Sonnet 5.5) and verify it renders in small viewport
     for _ in 0..2 {
@@ -517,7 +526,8 @@ async fn resume_command_shift_tab_and_searchable_model_picker_work() {
     assert_eq!(app.modal, ActiveModal::None);
     assert_eq!(app.session_id.as_deref(), Some("demo-session-002"));
 
-    // 3. Open Model Picker via Alt+M, type "argon" to filter to Orchestrator & highlight Argon, Enter applies
+    // 3. Open Model Picker via Alt+M, type "argon" to filter to Orchestrator, Enter applies
+    app.orch_settings_path = None;
     handle_key_event(
         &mut app,
         &backend,
@@ -540,8 +550,259 @@ async fn resume_command_shift_tab_and_searchable_model_picker_work() {
     )
     .await;
     assert_eq!(app.modal, ActiveModal::None);
-    assert_eq!(
-        app.current_model_id.as_deref(),
-        Some("gemini-pro-orchestrator-argon")
+    assert!(
+        app.current_model_id
+            .as_deref()
+            .is_some_and(|id| id.contains("orchestrator"))
     );
+}
+
+#[tokio::test]
+async fn composer_wraps_long_input_and_scrolls_cursor_into_view() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.focus = Focus::Composer;
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+    // Type 250 characters into a single line
+    for _ in 0..250 {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        )
+        .await;
+    }
+
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let cursor = term.get_cursor_position().unwrap();
+    // Cursor must remain strictly inside the 80x24 terminal bounds
+    assert!(
+        cursor.x < 80,
+        "cursor.x {} escaped terminal width",
+        cursor.x
+    );
+    assert!(
+        cursor.y < 24,
+        "cursor.y {} escaped terminal height",
+        cursor.y
+    );
+    // Composer height should have expanded for wrapped lines
+    assert!(app.composer_rect.height >= 5);
+
+    // Type another 400 characters so wrapped lines exceed 6 visible rows and auto-scroll
+    for _ in 0..400 {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        )
+        .await;
+    }
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let cursor2 = term.get_cursor_position().unwrap();
+    assert!(cursor2.x < 80);
+    assert!(cursor2.y > app.composer_rect.y);
+    assert!(cursor2.y < app.composer_rect.y + app.composer_rect.height - 1);
+}
+
+#[tokio::test]
+async fn mouse_drag_highlights_and_auto_copies_without_sidebar_leak() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    app.sidebar_open = true;
+    app.turns.push(Turn::Assistant {
+        text: "UNIQUE_COPY_TARGET_LINE".to_string(),
+        thinking: String::new(),
+        thinking_expanded: false,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+        tool_call_ids: Vec::new(),
+        streaming: false,
+    });
+    app.render_dirty = true;
+
+    let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    // Locate the row containing UNIQUE_COPY_TARGET_LINE in the main pane
+    let mut target_y = None;
+    let mut start_x = None;
+    for y in app.main_pane_rect.y..app.main_pane_rect.y + app.main_pane_rect.height {
+        let row_str: String = app.screen_cells[y as usize][app.main_pane_rect.x as usize
+            ..(app.main_pane_rect.x + app.main_pane_rect.width) as usize]
+            .concat();
+        if let Some(pos) = row_str.find("UNIQUE_COPY_TARGET_LINE") {
+            target_y = Some(y);
+            start_x = Some(app.main_pane_rect.x + pos as u16);
+            break;
+        }
+    }
+    let y = target_y.expect("target line must be rendered in main pane");
+    let sx = start_x.unwrap();
+
+    // Drag from start of target text all the way across into the sidebar (x = 105)
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sx,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 105,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    // Main pane cell is highlighted with REVERSED, sidebar divider/pane is NOT
+    let main_cell = &term.backend().buffer()[(sx, y)];
+    assert!(
+        main_cell
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    );
+    let sidebar_cell = &term.backend().buffer()[(105, y)];
+    assert!(
+        !sidebar_cell
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    );
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 105,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    let copied = app.last_copied_text.as_deref().unwrap_or("");
+    assert!(copied.contains("UNIQUE_COPY_TARGET_LINE"));
+    assert!(!copied.contains("Tools"));
+    assert!(!copied.contains('│'));
+}
+
+#[tokio::test]
+async fn native_agy_model_picker_effort_slider_and_orchestrator_planner_executor() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_modal_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.json");
+    std::fs::write(&settings_path, r#"{"userPref":"keep-me"}"#).unwrap();
+    app.orch_settings_path = Some(settings_path.clone());
+
+    let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+
+    // Open model picker (Gemini 4 Neon is index 0)
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::ModelPicker);
+    assert_eq!(app.model_picker_focus, ModelPickerFocus::List);
+
+    // Render normal model view and verify "Effort" slider + "(current)" appear
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let buf_text: String = (0..32)
+        .map(|y| {
+            (0..100)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(buf_text.contains("Effort"));
+    assert!(buf_text.contains("(current)"));
+    assert!(buf_text.contains("low"));
+    assert!(buf_text.contains("medium"));
+
+    // Navigate down to Orchestrator (index 3 in MockAcpBackend)
+    for _ in 0..3 {
+        handle_key_event(
+            &mut app,
+            &backend,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .await;
+    }
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let orch_text: String = (0..32)
+        .map(|y| {
+            (0..100)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(orch_text.contains("Planner"));
+    assert!(orch_text.contains("Executor"));
+
+    // Tab enters PlannerModel, Right cycles Planner model, Tab -> PlannerEffort, Down -> ExecutorEffort
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.model_picker_focus, ModelPickerFocus::PlannerModel);
+    let initial_planner = app.orch_config.planner_family.clone();
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+    )
+    .await;
+    assert_ne!(app.orch_config.planner_family, initial_planner);
+
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.model_picker_focus, ModelPickerFocus::PlannerEffort);
+
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.model_picker_focus, ModelPickerFocus::ExecutorEffort);
+
+    // Enter applies Orchestrator and persists settings.json without losing userPref
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )
+    .await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert!(
+        app.current_model_id
+            .as_deref()
+            .is_some_and(|id| id.contains("orchestrator"))
+    );
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["userPref"], "keep-me");
+    assert!(saved["orchestrator"]["planner"].as_str().is_some());
+    assert!(saved["orchestrator"]["executor"].as_str().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,5 +1,136 @@
+use std::path::PathBuf;
+
 use crate::acp::protocol::ModelInfo;
 use crate::app::files::fuzzy_score;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelPickerFocus {
+    #[default]
+    List,
+    PlannerModel,
+    PlannerEffort,
+    ExecutorModel,
+    ExecutorEffort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestratorConfig {
+    pub planner_family: String,
+    pub planner_effort: String,
+    pub executor_family: String,
+    pub executor_effort: String,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            planner_family: "Gemini 4 Neon".to_string(),
+            planner_effort: "High".to_string(),
+            executor_family: "Gemini 4 Hydrogen".to_string(),
+            executor_effort: "Medium".to_string(),
+        }
+    }
+}
+
+pub fn agy_settings_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".gemini/antigravity-cli/settings.json"))
+}
+
+pub fn load_agy_orchestrator_settings() -> OrchestratorConfig {
+    let Some(path) = agy_settings_path() else {
+        return OrchestratorConfig::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return OrchestratorConfig::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return OrchestratorConfig::default();
+    };
+    let mut cfg = OrchestratorConfig::default();
+    if let Some(orch) = val.get("orchestrator").and_then(|v| v.as_object()) {
+        if let Some(planner) = orch.get("planner").and_then(|v| v.as_str()) {
+            let (fam, eff) = parse_family_and_variant(planner);
+            cfg.planner_family = fam;
+            cfg.planner_effort = eff;
+        }
+        if let Some(executor) = orch.get("executor").and_then(|v| v.as_str()) {
+            let (fam, eff) = parse_family_and_variant(executor);
+            cfg.executor_family = fam;
+            cfg.executor_effort = eff;
+        }
+    }
+    cfg
+}
+
+pub fn save_agy_orchestrator_settings(cfg: &OrchestratorConfig) -> std::io::Result<()> {
+    let Some(path) = agy_settings_path() else {
+        return Ok(());
+    };
+    save_agy_orchestrator_settings_to(&path, cfg)
+}
+
+pub fn save_agy_orchestrator_settings_to(
+    path: &std::path::Path,
+    cfg: &OrchestratorConfig,
+) -> std::io::Result<()> {
+    let mut root: serde_json::Value = if let Ok(raw) = std::fs::read_to_string(path) {
+        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    let planner_str = format!("{} ({})", cfg.planner_family, cfg.planner_effort);
+    let executor_str = format!("{} ({})", cfg.executor_family, cfg.executor_effort);
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert(
+            "orchestrator".to_string(),
+            serde_json::json!({
+                "planner": planner_str,
+                "executor": executor_str,
+            }),
+        );
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let formatted = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
+    std::fs::write(path, formatted)
+}
+
+pub fn resolve_orchestrator_model_id(orch_family: &ModelFamily, planner_family: &str) -> String {
+    let lower = planner_family.to_ascii_lowercase();
+    let target = if lower.contains("neon") {
+        "neon"
+    } else if lower.contains("argon") {
+        "argon"
+    } else {
+        "carbon"
+    };
+    orch_family
+        .variants
+        .iter()
+        .find(|v| {
+            v.label.to_ascii_lowercase().contains(target)
+                || v.model_id.to_ascii_lowercase().contains(target)
+        })
+        .or_else(|| orch_family.variants.first())
+        .map(|v| v.model_id.clone())
+        .unwrap_or_else(|| "gemini-pro-orchestrator".to_string())
+}
+
+pub fn effort_description(label: &str) -> &'static str {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "low" => "Fastest response and lowest latency for quick tasks",
+        "medium" | "med" => "Balanced speed and reasoning quality for most tasks",
+        "high" => "Deep reasoning for complex multi-file engineering",
+        "xhigh" | "extra" | "extra high" => {
+            "Maximum reasoning depth for hard architecture & debugging"
+        }
+        _ => "Standard model configuration",
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelVariant {
@@ -223,5 +354,73 @@ mod tests {
             find_active_position(&fams, Some("gemini-4-neon-xhigh")),
             Some((0, 3))
         );
+    }
+
+    #[test]
+    fn orchestrator_settings_roundtrip_preserves_other_keys_and_resolves_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "xagy_settings_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"theme":"aura","orchestrator":{"planner":"Old","executor":"Old"},"keep":42}"#,
+        )
+        .unwrap();
+
+        let cfg = OrchestratorConfig {
+            planner_family: "Gemini 4 Neon".to_string(),
+            planner_effort: "High".to_string(),
+            executor_family: "Gemini 4 Hydrogen".to_string(),
+            executor_effort: "Medium".to_string(),
+        };
+        save_agy_orchestrator_settings_to(&path, &cfg).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["theme"], "aura");
+        assert_eq!(val["keep"], 42);
+        assert_eq!(val["orchestrator"]["planner"], "Gemini 4 Neon (High)");
+        assert_eq!(
+            val["orchestrator"]["executor"],
+            "Gemini 4 Hydrogen (Medium)"
+        );
+
+        let orch = ModelFamily {
+            name: "Orchestrator".to_string(),
+            variants: vec![
+                ModelVariant {
+                    model_id: "gemini-pro-orchestrator-neon".to_string(),
+                    full_name: "Orchestrator (Neon)".to_string(),
+                    label: "Neon".to_string(),
+                },
+                ModelVariant {
+                    model_id: "gemini-pro-orchestrator".to_string(),
+                    full_name: "Orchestrator (Carbon)".to_string(),
+                    label: "Carbon".to_string(),
+                },
+                ModelVariant {
+                    model_id: "gemini-pro-orchestrator-argon".to_string(),
+                    full_name: "Orchestrator (Argon)".to_string(),
+                    label: "Argon".to_string(),
+                },
+            ],
+            is_orchestrator: true,
+        };
+        assert_eq!(
+            resolve_orchestrator_model_id(&orch, "Gemini 4 Neon"),
+            "gemini-pro-orchestrator-neon"
+        );
+        assert_eq!(
+            resolve_orchestrator_model_id(&orch, "Gemini 4 Carbon"),
+            "gemini-pro-orchestrator"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,14 +3,83 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::files::fuzzy_filter;
 use crate::app::{ActiveModal, AppState, Focus};
 use crate::ui::layout::draw_hline;
 
-pub fn composer_height(app: &AppState) -> u16 {
-    let lines = app.composer.lines.len().clamp(1, 5) as u16;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedLine {
+    pub is_prompt_start: bool,
+    pub text: String,
+}
+
+pub fn wrap_composer(
+    lines: &[String],
+    cursor_row: usize,
+    cursor_col: usize,
+    content_w: usize,
+) -> (Vec<WrappedLine>, usize, usize) {
+    let content_w = content_w.max(1);
+    let mut visual: Vec<WrappedLine> = Vec::new();
+    let mut cur_vis_row = 0usize;
+    let mut cur_vis_col = 0usize;
+
+    for (row_idx, line) in lines.iter().enumerate() {
+        let mut buf = String::new();
+        let mut buf_w = 0usize;
+        let mut is_first_wrap = true;
+
+        for (char_idx, ch) in line.chars().enumerate() {
+            let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if buf_w + ch_w > content_w && !buf.is_empty() {
+                visual.push(WrappedLine {
+                    is_prompt_start: row_idx == 0 && is_first_wrap,
+                    text: std::mem::take(&mut buf),
+                });
+                buf_w = 0;
+                is_first_wrap = false;
+            }
+            if row_idx == cursor_row && char_idx == cursor_col {
+                cur_vis_row = visual.len();
+                cur_vis_col = buf_w;
+            }
+            buf.push(ch);
+            buf_w += ch_w;
+        }
+
+        if row_idx == cursor_row && cursor_col >= line.chars().count() {
+            cur_vis_row = visual.len();
+            cur_vis_col = buf_w;
+        }
+
+        visual.push(WrappedLine {
+            is_prompt_start: row_idx == 0 && is_first_wrap,
+            text: buf,
+        });
+    }
+
+    if visual.is_empty() {
+        visual.push(WrappedLine {
+            is_prompt_start: true,
+            text: String::new(),
+        });
+    }
+
+    (visual, cur_vis_row, cur_vis_col)
+}
+
+pub fn composer_height(app: &AppState, area_width: u16) -> u16 {
+    let input_w = area_width.saturating_sub(4).max(10);
+    let content_w = input_w.saturating_sub(3).max(6) as usize;
+    let (visual, _, _) = wrap_composer(
+        &app.composer.lines,
+        app.composer.row,
+        app.composer.col,
+        content_w,
+    );
+    let lines = visual.len().clamp(1, 6) as u16;
     lines + 2 // 1 top hairline + N input lines + 1 bottom hint line
 }
 
@@ -49,6 +118,20 @@ pub fn render_composer(
         height: chunks[1].height,
     };
 
+    let content_w = input_area.width.saturating_sub(3).max(6) as usize;
+    let max_visible = input_area.height.max(1) as usize;
+    let (visual_lines, cur_vis_row, cur_vis_col) = wrap_composer(
+        &app.composer.lines,
+        app.composer.row,
+        app.composer.col,
+        content_w,
+    );
+    let scroll_y = if cur_vis_row >= max_visible {
+        cur_vis_row - max_visible + 1
+    } else {
+        0
+    };
+
     let display_lines: Vec<Line<'static>> = if app.composer.is_empty() && !is_focused {
         vec![Line::from(vec![
             Span::styled("› ", Style::default().fg(p.fg_dim).bg(bg)),
@@ -58,12 +141,12 @@ pub fn render_composer(
             ),
         ])]
     } else {
-        app.composer
-            .lines
+        visual_lines
             .iter()
-            .enumerate()
-            .map(|(idx, l)| {
-                let prefix = if idx == 0 {
+            .skip(scroll_y)
+            .take(max_visible)
+            .map(|vl| {
+                let prefix = if vl.is_prompt_start {
                     if is_focused { "▸ " } else { "› " }
                 } else {
                     "  "
@@ -80,7 +163,7 @@ pub fn render_composer(
                             .bg(bg)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(l.clone(), Style::default().fg(p.fg_primary).bg(bg)),
+                    Span::styled(vl.text.clone(), Style::default().fg(p.fg_primary).bg(bg)),
                 ])
             })
             .collect()
@@ -92,10 +175,9 @@ pub fn render_composer(
     );
 
     if is_focused {
-        let cur_line = &app.composer.lines[app.composer.row];
-        let before_cursor: String = cur_line.chars().take(app.composer.col).collect();
-        let x = input_area.x + 2 + before_cursor.width() as u16;
-        let y = input_area.y + app.composer.row as u16;
+        let vis_y = cur_vis_row.saturating_sub(scroll_y) as u16;
+        let x = input_area.x + 2 + cur_vis_col as u16;
+        let y = input_area.y + vis_y;
         if x < input_area.x + input_area.width && y < input_area.y + input_area.height {
             frame.set_cursor_position((x, y));
         }
@@ -250,5 +332,25 @@ fn render_floating_popup(
                 c.set_char(ch).set_style(Style::default().fg(fg).bg(bg));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_composer_handles_long_single_line_and_cursor_bounds() {
+        let long_line = "a".repeat(250);
+        let lines = vec![long_line];
+        let (visual, cur_row, cur_col) = wrap_composer(&lines, 0, 250, 70);
+        assert_eq!(visual.len(), 4);
+        assert!(visual[0].is_prompt_start);
+        assert!(!visual[1].is_prompt_start);
+        assert_eq!(visual[0].text.len(), 70);
+        assert_eq!(visual[3].text.len(), 40);
+        assert_eq!(cur_row, 3);
+        assert_eq!(cur_col, 40);
+        assert!(cur_col <= 70);
     }
 }

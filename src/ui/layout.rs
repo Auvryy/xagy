@@ -1,7 +1,7 @@
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use crate::app::{ActiveModal, AppState, Focus};
@@ -24,7 +24,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);
 
-    let comp_h = composer_height(app).min(area.height.saturating_sub(6));
+    let comp_h = composer_height(app, area.width).min(area.height.saturating_sub(6));
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -62,6 +62,8 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
             app.palette.bg_base,
         );
         render_sidebar(frame, body[2], app);
+        app.main_pane_rect = body[0];
+        app.sidebar_rect = Some(body[2]);
         Some(body[1].x)
     } else {
         if app.diff_inspector_open {
@@ -69,8 +71,12 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
         } else {
             render_conversation(frame, root[2], app);
         }
+        app.main_pane_rect = root[2];
+        app.sidebar_rect = None;
         None
     };
+
+    app.composer_rect = root[3];
 
     draw_hline(
         root[1],
@@ -88,6 +94,33 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     render_composer(frame, root[3], app, comp_line_col, sidebar_x);
 
     render_modal(frame, area, app);
+
+    // Snapshot rendered cells for mouse text selection & copy
+    let buf = frame.buffer_mut();
+    app.screen_cells = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| {
+                    buf.cell((x, y))
+                        .map(|c| c.symbol().to_string())
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .collect();
+
+    if let Some(sel) = app.selection {
+        let clamp = app.selection_clamp_rect(&sel);
+        for y in 0..area.height {
+            for x in 0..area.width {
+                if sel.contains(x, y, clamp)
+                    && let Some(c) = buf.cell_mut((x, y))
+                {
+                    c.set_style(c.style().add_modifier(Modifier::REVERSED));
+                }
+            }
+        }
+    }
 }
 
 fn fill_bg(area: Rect, buf: &mut Buffer, bg: Color) {

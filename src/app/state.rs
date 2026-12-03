@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 
 use crate::acp::backend::BackendEvent;
@@ -9,12 +10,55 @@ use crate::acp::protocol::{
     SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
 };
 use crate::app::files::fuzzy_score;
-use crate::app::models::{ModelFamily, filter_families, find_active_position, group_models};
+use crate::app::models::{
+    ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
+    find_active_position, group_models, load_agy_orchestrator_settings,
+};
 use crate::config::{Config, DiffStyle, VisualizerMode};
 use crate::diff::DiffDocument;
 use crate::markdown::{CodeBlock, render_markdown};
 use crate::theme::ThemePalette;
 use crate::visualizer::{StreamKind, VisualizerEngine};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor_x: u16,
+    pub anchor_y: u16,
+    pub end_x: u16,
+    pub end_y: u16,
+    pub active: bool,
+}
+
+impl TextSelection {
+    pub fn ordered(&self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor_y, self.anchor_x) <= (self.end_y, self.end_x) {
+            ((self.anchor_x, self.anchor_y), (self.end_x, self.end_y))
+        } else {
+            ((self.end_x, self.end_y), (self.anchor_x, self.anchor_y))
+        }
+    }
+
+    pub fn contains(&self, x: u16, y: u16, clamp: Option<Rect>) -> bool {
+        if let Some(r) = clamp
+            && (x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height)
+        {
+            return false;
+        }
+        let ((sx, sy), (ex, ey)) = self.ordered();
+        if y < sy || y > ey {
+            return false;
+        }
+        if sy == ey {
+            x >= sx && x <= ex
+        } else if y == sy {
+            x >= sx
+        } else if y == ey {
+            x <= ex
+        } else {
+            true
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -369,6 +413,9 @@ pub struct AppState {
     pub model_picker_variants: Vec<usize>,
     pub model_picker_scroll: usize,
     pub model_picker_query: String,
+    pub model_picker_focus: ModelPickerFocus,
+    pub orch_config: OrchestratorConfig,
+    pub orch_settings_path: Option<std::path::PathBuf>,
     pub picker_selected: usize,
     pub pending_permission: Option<PermissionRequest>,
     pub workspace_files: Vec<String>,
@@ -379,6 +426,14 @@ pub struct AppState {
 
     // Visualizer
     pub visualizer: VisualizerEngine,
+
+    // Mouse text selection & pane bounds
+    pub selection: Option<TextSelection>,
+    pub screen_cells: Vec<Vec<String>>,
+    pub main_pane_rect: Rect,
+    pub sidebar_rect: Option<Rect>,
+    pub composer_rect: Rect,
+    pub last_copied_text: Option<String>,
 }
 
 impl AppState {
@@ -440,6 +495,9 @@ impl AppState {
             model_picker_variants: Vec::new(),
             model_picker_scroll: 0,
             model_picker_query: String::new(),
+            model_picker_focus: ModelPickerFocus::List,
+            orch_config: OrchestratorConfig::default(),
+            orch_settings_path: agy_settings_path(),
             picker_selected: 0,
             pending_permission: None,
             workspace_files: Vec::new(),
@@ -448,6 +506,12 @@ impl AppState {
             toast: None,
             spinner_tick: 0,
             visualizer: VisualizerEngine::new(),
+            selection: None,
+            screen_cells: Vec::new(),
+            main_pane_rect: Rect::default(),
+            sidebar_rect: None,
+            composer_rect: Rect::default(),
+            last_copied_text: None,
         }
     }
 
@@ -461,6 +525,77 @@ impl AppState {
     pub fn reload_theme(&mut self) {
         self.palette = ThemePalette::from_config(&self.config.theme);
         self.render_dirty = true;
+    }
+
+    pub fn selection_clamp_rect(&self, sel: &TextSelection) -> Option<Rect> {
+        let in_rect = |r: Rect| {
+            r.width > 0
+                && r.height > 0
+                && sel.anchor_x >= r.x
+                && sel.anchor_x < r.x + r.width
+                && sel.anchor_y >= r.y
+                && sel.anchor_y < r.y + r.height
+        };
+        if in_rect(self.main_pane_rect) {
+            Some(self.main_pane_rect)
+        } else if let Some(sr) = self.sidebar_rect {
+            if in_rect(sr) {
+                Some(sr)
+            } else if in_rect(self.composer_rect) {
+                Some(self.composer_rect)
+            } else {
+                None
+            }
+        } else if in_rect(self.composer_rect) {
+            Some(self.composer_rect)
+        } else {
+            None
+        }
+    }
+
+    pub fn extract_selected_text(&self, sel: &TextSelection) -> String {
+        if self.screen_cells.is_empty() {
+            return String::new();
+        }
+        let clamp = self.selection_clamp_rect(sel);
+        let ((sx, sy), (ex, ey)) = sel.ordered();
+        let mut lines_out: Vec<String> = Vec::new();
+        let max_y = self.screen_cells.len().saturating_sub(1) as u16;
+        let y_start = sy.min(max_y);
+        let y_end = ey.min(max_y);
+        for y in y_start..=y_end {
+            let row = &self.screen_cells[y as usize];
+            if row.is_empty() {
+                continue;
+            }
+            let max_x = row.len().saturating_sub(1) as u16;
+            let mut x_start = if y == sy { sx } else { 0 };
+            let mut x_end = if y == ey { ex } else { max_x };
+            if let Some(r) = clamp {
+                if y < r.y || y >= r.y + r.height {
+                    continue;
+                }
+                let r_end_x = r.x + r.width.saturating_sub(1);
+                x_start = x_start.max(r.x);
+                x_end = x_end.min(r_end_x);
+            }
+            x_end = x_end.min(max_x);
+            if x_start > x_end {
+                continue;
+            }
+            let mut line = String::new();
+            for x in x_start..=x_end {
+                line.push_str(&row[x as usize]);
+            }
+            lines_out.push(line.trim_end().to_string());
+        }
+        while lines_out.first().is_some_and(|l| l.is_empty()) {
+            lines_out.remove(0);
+        }
+        while lines_out.last().is_some_and(|l| l.is_empty()) {
+            lines_out.pop();
+        }
+        lines_out.join("\n")
     }
 
     pub fn cycle_theme_mode(&mut self) {
@@ -526,6 +661,8 @@ impl AppState {
             self.sync_model_filter_variant();
         }
         self.model_picker_scroll = 0;
+        self.model_picker_focus = ModelPickerFocus::List;
+        self.orch_config = load_agy_orchestrator_settings();
         self.modal = ActiveModal::ModelPicker;
     }
 

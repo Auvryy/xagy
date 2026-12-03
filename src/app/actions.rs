@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::acp::AcpBackend;
 use crate::acp::protocol::PermissionDecision;
 use crate::app::files::fuzzy_filter;
-use crate::app::state::{ActiveModal, AppState, Focus};
+use crate::app::models::{
+    ModelPickerFocus, resolve_orchestrator_model_id, save_agy_orchestrator_settings_to,
+};
+use crate::app::state::{ActiveModal, AppState, Focus, TextSelection};
 use crate::ui::clipboard::copy_to_clipboard;
 
 pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
@@ -653,6 +656,160 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
     let vis_count = filtered.len();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
+    let cur_fi = filtered.get(app.model_picker_family).map(|(fi, _)| *fi);
+    let is_orch = cur_fi
+        .and_then(|fi| app.model_families.get(fi))
+        .is_some_and(|f| f.is_orchestrator);
+
+    if !is_orch && app.model_picker_focus != ModelPickerFocus::List {
+        app.model_picker_focus = ModelPickerFocus::List;
+    }
+
+    if app.model_picker_focus != ModelPickerFocus::List {
+        match key.code {
+            KeyCode::Esc => {
+                app.model_picker_focus = ModelPickerFocus::List;
+                return;
+            }
+            KeyCode::Tab => {
+                app.model_picker_focus = match app.model_picker_focus {
+                    ModelPickerFocus::PlannerModel => ModelPickerFocus::PlannerEffort,
+                    ModelPickerFocus::PlannerEffort => ModelPickerFocus::ExecutorModel,
+                    ModelPickerFocus::ExecutorModel => ModelPickerFocus::ExecutorEffort,
+                    ModelPickerFocus::ExecutorEffort => ModelPickerFocus::List,
+                    ModelPickerFocus::List => ModelPickerFocus::PlannerModel,
+                };
+                return;
+            }
+            KeyCode::BackTab => {
+                app.model_picker_focus = match app.model_picker_focus {
+                    ModelPickerFocus::PlannerModel => ModelPickerFocus::List,
+                    ModelPickerFocus::PlannerEffort => ModelPickerFocus::PlannerModel,
+                    ModelPickerFocus::ExecutorModel => ModelPickerFocus::PlannerEffort,
+                    ModelPickerFocus::ExecutorEffort => ModelPickerFocus::ExecutorModel,
+                    ModelPickerFocus::List => ModelPickerFocus::ExecutorEffort,
+                };
+                return;
+            }
+            KeyCode::Up => {
+                app.model_picker_focus = match app.model_picker_focus {
+                    ModelPickerFocus::PlannerModel | ModelPickerFocus::PlannerEffort => {
+                        ModelPickerFocus::List
+                    }
+                    ModelPickerFocus::ExecutorModel => ModelPickerFocus::PlannerModel,
+                    ModelPickerFocus::ExecutorEffort => ModelPickerFocus::PlannerEffort,
+                    ModelPickerFocus::List => ModelPickerFocus::List,
+                };
+                return;
+            }
+            KeyCode::Down => {
+                app.model_picker_focus = match app.model_picker_focus {
+                    ModelPickerFocus::PlannerModel => ModelPickerFocus::ExecutorModel,
+                    ModelPickerFocus::PlannerEffort => ModelPickerFocus::ExecutorEffort,
+                    other => other,
+                };
+                return;
+            }
+            KeyCode::Left | KeyCode::Right => {
+                let forward = key.code == KeyCode::Right;
+                let non_orch: Vec<_> = app
+                    .model_families
+                    .iter()
+                    .filter(|f| !f.is_orchestrator)
+                    .collect();
+                if non_orch.is_empty() {
+                    return;
+                }
+                match app.model_picker_focus {
+                    ModelPickerFocus::PlannerModel => {
+                        let cur = non_orch
+                            .iter()
+                            .position(|f| f.name == app.orch_config.planner_family)
+                            .unwrap_or(0);
+                        let next = if forward {
+                            (cur + 1) % non_orch.len()
+                        } else {
+                            (cur + non_orch.len() - 1) % non_orch.len()
+                        };
+                        let fam = non_orch[next];
+                        app.orch_config.planner_family = fam.name.clone();
+                        if !fam.variants.iter().any(|v| {
+                            v.label
+                                .eq_ignore_ascii_case(&app.orch_config.planner_effort)
+                        }) && let Some(first) = fam.variants.first()
+                        {
+                            app.orch_config.planner_effort = first.label.clone();
+                        }
+                    }
+                    ModelPickerFocus::ExecutorModel => {
+                        let cur = non_orch
+                            .iter()
+                            .position(|f| f.name == app.orch_config.executor_family)
+                            .unwrap_or(0);
+                        let next = if forward {
+                            (cur + 1) % non_orch.len()
+                        } else {
+                            (cur + non_orch.len() - 1) % non_orch.len()
+                        };
+                        let fam = non_orch[next];
+                        app.orch_config.executor_family = fam.name.clone();
+                        if !fam.variants.iter().any(|v| {
+                            v.label
+                                .eq_ignore_ascii_case(&app.orch_config.executor_effort)
+                        }) && let Some(first) = fam.variants.first()
+                        {
+                            app.orch_config.executor_effort = first.label.clone();
+                        }
+                    }
+                    ModelPickerFocus::PlannerEffort => {
+                        let labels: Vec<String> = non_orch
+                            .iter()
+                            .find(|f| f.name == app.orch_config.planner_family)
+                            .map(|f| f.variants.iter().map(|v| v.label.clone()).collect())
+                            .filter(|v: &Vec<String>| !v.is_empty())
+                            .unwrap_or_else(|| {
+                                vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into()]
+                            });
+                        let cur = labels
+                            .iter()
+                            .position(|l| l.eq_ignore_ascii_case(&app.orch_config.planner_effort))
+                            .unwrap_or(0);
+                        let next = if forward {
+                            (cur + 1).min(labels.len() - 1)
+                        } else {
+                            cur.saturating_sub(1)
+                        };
+                        app.orch_config.planner_effort = labels[next].clone();
+                    }
+                    ModelPickerFocus::ExecutorEffort => {
+                        let labels: Vec<String> = non_orch
+                            .iter()
+                            .find(|f| f.name == app.orch_config.executor_family)
+                            .map(|f| f.variants.iter().map(|v| v.label.clone()).collect())
+                            .filter(|v: &Vec<String>| !v.is_empty())
+                            .unwrap_or_else(|| {
+                                vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into()]
+                            });
+                        let cur = labels
+                            .iter()
+                            .position(|l| l.eq_ignore_ascii_case(&app.orch_config.executor_effort))
+                            .unwrap_or(0);
+                        let next = if forward {
+                            (cur + 1).min(labels.len() - 1)
+                        } else {
+                            cur.saturating_sub(1)
+                        };
+                        app.orch_config.executor_effort = labels[next].clone();
+                    }
+                    ModelPickerFocus::List => {}
+                }
+                return;
+            }
+            KeyCode::Enter => {}
+            _ => return,
+        }
+    }
+
     match key.code {
         KeyCode::Esc => {
             if !app.model_picker_query.is_empty() {
@@ -673,14 +830,17 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
             }
         }
         KeyCode::Left => {
-            if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
+            if !is_orch
+                && let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
                 && let Some(var_idx) = app.model_picker_variants.get_mut(fi)
             {
                 *var_idx = var_idx.saturating_sub(1);
             }
         }
         KeyCode::Right => {
-            if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
+            if is_orch {
+                app.model_picker_focus = ModelPickerFocus::PlannerModel;
+            } else if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
                 && let Some(fam) = app.model_families.get(fi)
                 && !fam.variants.is_empty()
                 && let Some(var_idx) = app.model_picker_variants.get_mut(fi)
@@ -689,7 +849,9 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
             }
         }
         KeyCode::Tab => {
-            if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
+            if is_orch {
+                app.model_picker_focus = ModelPickerFocus::PlannerModel;
+            } else if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
                 && let Some(fam) = app.model_families.get(fi)
                 && !fam.variants.is_empty()
                 && let Some(var_idx) = app.model_picker_variants.get_mut(fi)
@@ -715,19 +877,41 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
             app.sync_model_filter_variant();
         }
         KeyCode::Enter => {
-            if let (Some(sid), Some((fi, _))) = (
-                app.session_id.clone(),
-                filtered.get(app.model_picker_family).copied(),
-            ) && let Some(fam) = app.model_families.get(fi)
+            if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
+                && let Some(fam) = app.model_families.get(fi).cloned()
             {
-                let var_idx = app.model_picker_variants.get(fi).copied().unwrap_or(0);
-                if let Some(variant) = fam.variants.get(var_idx).cloned() {
-                    match backend.set_model(&sid, &variant.model_id).await {
-                        Ok(()) => {
-                            app.current_model_id = Some(variant.model_id);
-                            app.set_toast(format!("Model: {}", variant.full_name));
+                if fam.is_orchestrator {
+                    let target_id =
+                        resolve_orchestrator_model_id(&fam, &app.orch_config.planner_family);
+                    if let Some(ref path) = app.orch_settings_path {
+                        let _ = save_agy_orchestrator_settings_to(path, &app.orch_config);
+                    }
+                    if let Some(sid) = app.session_id.clone() {
+                        match backend.set_model(&sid, &target_id).await {
+                            Ok(()) => {
+                                app.current_model_id = Some(target_id);
+                                app.set_toast(format!(
+                                    "Orchestrator: {} / {}",
+                                    app.orch_config.planner_family, app.orch_config.executor_family
+                                ));
+                            }
+                            Err(e) => app.set_toast(format!("Model switch failed: {e}")),
                         }
-                        Err(e) => app.set_toast(format!("Model switch failed: {e}")),
+                    } else {
+                        app.current_model_id = Some(target_id);
+                    }
+                } else {
+                    let var_idx = app.model_picker_variants.get(fi).copied().unwrap_or(0);
+                    if let Some(variant) = fam.variants.get(var_idx).cloned()
+                        && let Some(sid) = app.session_id.clone()
+                    {
+                        match backend.set_model(&sid, &variant.model_id).await {
+                            Ok(()) => {
+                                app.current_model_id = Some(variant.model_id);
+                                app.set_toast(format!("Model: {}", variant.full_name));
+                            }
+                            Err(e) => app.set_toast(format!("Model switch failed: {e}")),
+                        }
                     }
                 }
             }
@@ -819,6 +1003,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 app.picker_selected = app.picker_selected.saturating_sub(1);
             }
             _ => {
+                app.selection = None;
                 if app.diff_inspector_open {
                     app.diff_scroll = app.diff_scroll.saturating_sub(3);
                 } else {
@@ -847,6 +1032,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
             }
             _ => {
+                app.selection = None;
                 if app.diff_inspector_open {
                     app.diff_scroll = app.diff_scroll.saturating_add(3).min(app.diff_max_scroll);
                 } else {
@@ -855,6 +1041,40 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
             }
         },
+        MouseEventKind::Down(MouseButton::Left) => {
+            app.selection = Some(TextSelection {
+                anchor_x: mouse.column,
+                anchor_y: mouse.row,
+                end_x: mouse.column,
+                end_y: mouse.row,
+                active: true,
+            });
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(sel) = app.selection.as_mut()
+                && sel.active
+            {
+                sel.end_x = mouse.column;
+                sel.end_y = mouse.row;
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if let Some(mut sel) = app.selection.take() {
+                sel.end_x = mouse.column;
+                sel.end_y = mouse.row;
+                sel.active = false;
+                if (sel.anchor_x, sel.anchor_y) != (sel.end_x, sel.end_y) {
+                    let text = app.extract_selected_text(&sel);
+                    if !text.is_empty() {
+                        app.last_copied_text = Some(text.clone());
+                        copy_to_clipboard(&text);
+                        let chars = text.chars().count();
+                        app.set_toast(format!("Copied {chars} chars"));
+                        app.selection = Some(sel);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
