@@ -36,7 +36,7 @@ async fn setup_demo_app() -> (
     app.last_model_path = None;
     app.config_save_path = None;
     app.apply_session_init(sess, false);
-    app.session_title = "Demo: Structured ACP TUI".to_string();
+    app.session_title = "Demo session".to_string();
     app.workspace_files = vec![
         "Cargo.toml".to_string(),
         "src/acp/stdio.rs".to_string(),
@@ -251,7 +251,7 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let sess_screen = buffer_to_string(&term);
     assert!(sess_screen.contains("Resume Session"));
-    assert!(sess_screen.contains("Demo: Structured ACP TUI"));
+    assert!(sess_screen.contains("Demo session"));
     handle_key_event(
         &mut app,
         &backend,
@@ -1198,7 +1198,7 @@ async fn conversation_hides_tool_checkmark_clutter_header_clean_and_composer_div
         .map(|x| term.backend().buffer()[(x, 0)].symbol())
         .collect();
     assert!(header_row.contains("xagy"));
-    assert!(!header_row.contains("Demo: Structured ACP TUI"));
+    assert!(!header_row.contains("Demo session"));
 
     // Main conversation pane should NOT show cluttered "✓ read_file" / "✓ edit_file" lines
     let conv_text: String = (app.main_pane_rect.y

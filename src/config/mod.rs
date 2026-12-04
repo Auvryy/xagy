@@ -73,11 +73,11 @@ impl ThemePreset {
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Self::OceanBlue => "Crisp default blue",
-            Self::TokyoNight => "Luminous indigo & lavender",
+            Self::OceanBlue => "Default blue",
+            Self::TokyoNight => "Indigo & lavender",
             Self::Catppuccin => "Soft sapphire & mauve",
             Self::Nord => "Arctic frost & slate blue",
-            Self::GlacialMint => "Bright mint-cyan neon",
+            Self::GlacialMint => "Mint & pale blue",
             Self::RosePine => "Muted iris & warm rose",
             Self::Gruvbox => "Warm aqua & amber gold",
             Self::Emerald => "Seafoam green & sky blue",

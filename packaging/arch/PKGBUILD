@@ -2,7 +2,7 @@
 pkgname=xagy
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Structured, ultra-readable Terminal TUI client for Google Antigravity CLI (agy) over ACP"
+pkgdesc="Unofficial terminal UI for Google's Antigravity CLI (agy), written in Rust"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Auvryy/xagy"
 license=('MIT' 'Apache-2.0')

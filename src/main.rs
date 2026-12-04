@@ -37,7 +37,7 @@ use xagy::ui::clipboard::{supports_kitty_graphics, write_kitty_clear, write_kitt
 #[command(
     name = "xagy",
     version,
-    about = "Structured, ultra-readable Terminal TUI client for Google Antigravity CLI (agy) over ACP"
+    about = "Unofficial terminal UI for Google's Antigravity CLI (agy), written in Rust"
 )]
 struct Cli {
     /// Run with an offline scripted demo backend (no `agy` subprocess required)
@@ -192,7 +192,7 @@ async fn main() -> Result<()> {
     if cli.demo {
         let sess = backend.load_session("demo-session-001", &cwd_str).await?;
         app.apply_session_init(sess, false);
-        app.session_title = "Demo: Structured ACP TUI".to_string();
+        app.session_title = "Demo session".to_string();
         while let Ok(ev) = backend_rx.try_recv() {
             app.handle_backend_event(ev);
         }

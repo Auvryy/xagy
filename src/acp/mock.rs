@@ -60,7 +60,7 @@ impl MockAcpBackend {
         self.emit(
             session_id,
             SessionUpdate::SessionInfoUpdate {
-                title: Some("Demo: Structured ACP TUI".to_string()),
+                title: Some("Demo session".to_string()),
             },
         );
         self.emit(
@@ -185,7 +185,7 @@ impl AcpBackend for MockAcpBackend {
             SessionSummary {
                 session_id: "demo-session-001".to_string(),
                 cwd: cwd.to_string(),
-                title: Some("Demo: Structured ACP TUI".to_string()),
+                title: Some("Demo session".to_string()),
                 updated_at: Some("2026-12-03T12:00:00Z".to_string()),
             },
             SessionSummary {

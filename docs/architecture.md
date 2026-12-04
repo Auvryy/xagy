@@ -43,8 +43,8 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/markdown/parser.rs` | Markdown to styled lines, code boxes, tables |
 | `src/markdown/highlight.rs` | Syntax highlighting with syntect |
 | `src/diff/mod.rs` | Unified and split diffs from old and new text |
-| `src/theme/palette.rs` | `ThemePalette`, presets, reading accent colours from other tools |
-| `src/theme/contrast.rs` | Colour parsing, blending and contrast |
+| `src/theme/palette.rs` | `ThemePalette`, presets, reading accent colors from other tools |
+| `src/theme/contrast.rs` | Color parsing, blending and contrast |
 | `src/theme/watcher.rs` | File watcher for live theme sync |
 | `src/ui/layout.rs` | `draw`, the entry point for every frame, and shared drawing helpers |
 | `src/ui/header.rs` | Top line: status dot, toast, model, mode, context use |
@@ -133,7 +133,7 @@ It also fills:
 - `code_blocks`, for `Ctrl+Y`
 - `conv_image_slots`, the places reserved for images
 
-**Set `render_dirty = true` after changing anything the chat shows**, such as turns, colours or line numbers. The rebuild covers the whole conversation, not just the last turn.
+**Set `render_dirty = true` after changing anything the chat shows**, such as turns, colors or line numbers. The rebuild covers the whole conversation, not just the last turn.
 
 An unfinished code block is closed temporarily (`balance_streaming_fences`), so it is highlighted while it streams.
 
@@ -175,15 +175,15 @@ Replayed history does not count as work, because new turns copy `streaming` from
 
 `ThemePalette::from_config` builds the palette for one of three modes:
 
-| Mode | Colours |
+| Mode | Colors |
 | :--- | :--- |
-| `dark` | A built-in preset. Presets differ only in their two accent colours. |
-| `ansi` | The terminal's own 16 colours |
+| `dark` | A built-in preset. Presets differ only in their two accent colors. |
+| `ansi` | The terminal's own 16 colors |
 | `watcher` | The preset, with accents from Caelestia, Matugen or pywal |
 
 Accents from other tools are adjusted by `ensure_contrast` until they are readable. If the file is missing or cannot be parsed, the preset accents stay.
 
-With `glass` on, backgrounds are `Color::Reset`, so a transparent terminal shows through. ANSI mode always does this. Drawing code must take colours from the palette. Where it blends RGB values, it needs a separate path for `is_ansi`.
+With `glass` on, backgrounds are `Color::Reset`, so a transparent terminal shows through. ANSI mode always does this. Drawing code must take colors from the palette. Where it blends RGB values, it needs a separate path for `is_ansi`.
 
 `AccentWatcher` watches the folder of the theme file, because these tools often replace the file instead of writing to it. It is restarted when a new theme is applied in the theme picker.
 
@@ -239,7 +239,7 @@ cargo run -- --snapshot --width 130 --height 36  # print one frame as plain text
 cargo run -- --smoke-test                        # handshake with the real agy, then exit
 ```
 
-- `--snapshot` draws the welcome screen of an empty session, without colours.
+- `--snapshot` draws the welcome screen of an empty session, without colors.
 - `--smoke-test` needs an installed, signed-in `agy`. It opens and closes a session.
 - `--demo` does not start agy, but it uses your real config. Choosing a model or changing settings in the demo writes to your real files, including agy's `settings.json`.
 
