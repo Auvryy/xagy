@@ -37,7 +37,7 @@ use xagy::ui::clipboard::{supports_kitty_graphics, write_kitty_clear, write_kitt
 #[command(
     name = "xagy",
     version,
-    about = "Unofficial terminal UI for Google's Antigravity CLI (agy), written in Rust"
+    about = "Terminal UI for Google's Antigravity CLI (agy), written in Rust"
 )]
 struct Cli {
     /// Run with an offline scripted demo backend (no `agy` subprocess required)
