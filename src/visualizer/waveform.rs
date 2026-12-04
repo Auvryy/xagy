@@ -6,25 +6,29 @@ use crate::theme::ThemePalette;
 use crate::theme::contrast::lerp_rgb;
 use crate::visualizer::engine::VisualizerEngine;
 
+// Rounded pixel letters, two pixels per cell. The A keeps a flat top and a crossbar on purpose:
+// it must not resemble the arch of Google's Antigravity logo.
 const LOGO_X: [&str; 6] = [
-    "██╗  ██╗",
-    "╚██╗██╔╝",
-    " ╚███╔╝ ",
-    " ██╔██╗ ",
-    "██╔╝ ██╗",
-    "╚═╝  ╚═╝",
+    "▄██▄    ▄██▄",
+    " ▀███▄▄███▀ ",
+    "   ▀████▀   ",
+    "   ▄████▄   ",
+    " ▄███▀▀███▄ ",
+    "▀██▀    ▀██▀",
 ];
 const LOGO_AGY: [&str; 6] = [
-    " █████╗  ██████╗ ██╗   ██╗",
-    "██╔══██╗██╔════╝ ╚██╗ ██╔╝",
-    "███████║██║  ███╗ ╚████╔╝ ",
-    "██╔══██║██║   ██║  ╚██╔╝  ",
-    "██║  ██║╚██████╔╝   ██║   ",
-    "╚═╝  ╚═╝ ╚═════╝    ╚═╝   ",
+    " ▄████████▄    ▄████████▄   ███      ███",
+    "███▀    ▀███  ███▀    ▀███  ▀███▄  ▄███▀",
+    "███▄▄▄▄▄▄███  ███    ▄▄▄▄▄    ▀██████▀  ",
+    "███▀▀▀▀▀▀███  ███    ▀▀███      ████    ",
+    "███      ███  ███▄    ▄███      ████    ",
+    "███      ███   ▀████████▀       ████    ",
 ];
-const LOGO_X_W: u16 = 8;
-const LOGO_W: u16 = 34;
+const LOGO_X_W: u16 = 12;
+const LOGO_GAP: u16 = 2;
+const LOGO_W: u16 = 54;
 const LOGO_H: u16 = 6;
+const LOGO_LAST_PY: f32 = 11.0;
 
 /// Colours down the left and right edge of the X; cells in between are blended.
 const X_LEFT: [(u8, u8, u8); 6] = [
@@ -72,6 +76,68 @@ fn vivid((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
     (r, g, b)
 }
 
+/// Fixed grain in 0..1, so the texture never flickers between frames.
+fn grain(px: usize, py: usize) -> f32 {
+    let mut h = (px as u32).wrapping_mul(0x9E37_79B1) ^ (py as u32).wrapping_mul(0x85EB_CA77);
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 13;
+    (h & 0xFF) as f32 / 255.0
+}
+
+fn shade((r, g, b): (u8, u8, u8), k: f32) -> Color {
+    let [r, g, b] = [r, g, b].map(|c| (f32::from(c) * k) as u8);
+    Color::Rgb(r, g, b)
+}
+
+fn x_pixel(palette: &ThemePalette, px: usize, py: usize) -> Color {
+    if palette.is_ansi {
+        return X_ANSI[py / 2];
+    }
+    let pos = py as f32 / LOGO_LAST_PY * (X_LEFT.len() - 1) as f32;
+    let (i, t) = (pos as usize, pos.fract());
+    let next = (i + 1).min(X_LEFT.len() - 1);
+    let left = lerp_rgb(X_LEFT[i], X_LEFT[next], t);
+    let right = lerp_rgb(X_RIGHT[i], X_RIGHT[next], t);
+    let across = px as f32 / (LOGO_X_W - 1) as f32;
+    shade(
+        vivid(lerp_rgb(left, right, across)),
+        1.0 - 0.2 * grain(px, py),
+    )
+}
+
+fn agy_pixel(palette: &ThemePalette, px: usize, py: usize) -> Color {
+    match palette.fg_primary {
+        Color::Rgb(r, g, b) => {
+            let fade = 0.2 * py as f32 / LOGO_LAST_PY;
+            shade((r, g, b), 1.0 - fade - 0.18 * grain(px + 31, py))
+        }
+        other => other,
+    }
+}
+
+/// Draw one logo cell, which holds an upper and a lower pixel.
+fn put_pixels(
+    x: u16,
+    y: u16,
+    ch: char,
+    row: usize,
+    color: impl Fn(usize) -> Color,
+    bg: Color,
+    buf: &mut Buffer,
+) {
+    let (upper, lower) = (color(row * 2), color(row * 2 + 1));
+    let (ch, fg, bg) = match ch {
+        '█' if upper == lower => ('█', upper, bg),
+        '█' => ('▀', upper, lower),
+        '▀' => ('▀', upper, bg),
+        '▄' => ('▄', lower, bg),
+        _ => return,
+    };
+    if let Some(c) = buf.cell_mut((x, y)) {
+        c.set_char(ch).set_style(Style::default().fg(fg).bg(bg));
+    }
+}
+
 /// Opening screen: logo, tagline and a few shortcuts, centred over transparent glass.
 pub fn render_welcome_canvas(
     area: Rect,
@@ -93,19 +159,14 @@ pub fn render_welcome_canvas(
         for (i, (x_row, agy_row)) in LOGO_X.iter().zip(LOGO_AGY).enumerate() {
             let y = top + i as u16;
             for (col, ch) in x_row.chars().enumerate() {
-                let fg = if palette.is_ansi {
-                    X_ANSI[i]
-                } else {
-                    let t = col as f32 / (LOGO_X_W - 1) as f32;
-                    let (r, g, b) = vivid(lerp_rgb(X_LEFT[i], X_RIGHT[i], t));
-                    Color::Rgb(r, g, b)
-                };
-                if let Some(c) = buf.cell_mut((x + col as u16, y)) {
-                    c.set_char(ch).set_style(Style::default().fg(fg).bg(bg));
-                }
+                let color = |py| x_pixel(palette, col, py);
+                put_pixels(x + col as u16, y, ch, i, color, bg, buf);
             }
-            let agy_x = x + LOGO_X_W;
-            put_str(agy_x, y, agy_row, palette.fg_primary, bg, false, 26, buf);
+            let agy_x = x + LOGO_X_W + LOGO_GAP;
+            for (col, ch) in agy_row.chars().enumerate() {
+                let color = |py| agy_pixel(palette, col, py);
+                put_pixels(agy_x + col as u16, y, ch, i, color, bg, buf);
+            }
         }
         top + LOGO_H + 1
     } else {
