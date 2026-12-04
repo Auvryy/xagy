@@ -1,16 +1,10 @@
-The start screen shows an activity graph, the side panels start closed, and `/usage` is faster.
-
-## New
-
-- The start screen shows on which days you used agy in the last year, and how much. xagy counts the messages in the conversations agy has saved on your computer. Small windows show only the totals.
-- A "Tab" chip at the right edge of an empty chat opens the side panels. You can also click it.
-- "Side panels at the start" in `/settings`.
+This release corrects texts. It has no new features.
 
 ## Changed
 
-- The side panels start closed. `Tab` shows or hides them. If your config file has `sidebar_open = true`, they still start open.
-- `/usage` asks the agy that is already running. In a test, that took about 0.25 seconds instead of 4.
-- In a window that is too narrow for the side panels, `Tab` says so.
+- The model picker no longer says how fast or good a model is, because nobody measured that. It only says what the thinking level does.
+- `xagy --help` uses plainer words.
+- The README and the documentation say [what is missing or different](https://github.com/Auvryy/xagy/blob/main/docs/agy-features.md#what-is-missing-or-different) compared with agy, and which files xagy reads and writes.
 
 ## Install or update
 
@@ -34,7 +28,7 @@ Then type `xagy` in your project folder. If something does not work, run `xagy d
 
 ## Good to know
 
-- It was tested with agy 1.5.23.
+- It was tested with agy 1.5.23. With 1.5.24, only the connection and a part of the features were tested.
 - Some commands, such as `/rewind` and `/rename`, use a local server of agy that Google does not document. A new agy can change it.
 - Voice input, changing the credits setting and turning on remote control were tested less than the rest.
 - Most of the use so far was on Linux. Reports from macOS and Windows are welcome.

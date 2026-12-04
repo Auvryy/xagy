@@ -1,6 +1,6 @@
 # Maintainer: Auvryy <sarneandy6@gmail.com>
 pkgname=xagy
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc="Alternative TUI for Antigravity CLI (agy) with side panels, a diff view, themes and vim mode"
 arch=('x86_64' 'aarch64')
