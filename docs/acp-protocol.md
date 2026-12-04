@@ -1,0 +1,247 @@
+# How xagy talks to agy
+
+xagy starts `agy acp --disable-telemetry` as a child process and speaks the Agent Client Protocol (ACP) with it: JSON-RPC 2.0 over stdin and stdout, one JSON object per line.
+
+The wire facts below were observed with **agy 1.5.22**. Other versions may differ. What xagy does with them comes from the code:
+
+| File | Role |
+| :--- | :--- |
+| `src/acp/backend.rs` | The `AcpBackend` trait and the `BackendEvent` enum. The rest of the app only knows these. |
+| `src/acp/protocol.rs` | Serde types for results, updates and permission requests. |
+| `src/acp/stdio.rs` | Spawns the process, writes requests, reads and routes messages. |
+| `src/acp/mock.rs` | Offline backend for `--demo`, `--snapshot` and tests. It does not use JSON-RPC. |
+
+## Starting the process
+
+The command and arguments come from `[backend]` in the config. `--dangerously-skip-permissions` and `--sandbox` are appended when those options are on and the arguments do not already contain them. The child is killed when the backend is dropped.
+
+xagy does not change the child's working directory. The workspace is sent as `cwd` in the session requests.
+
+Three tasks run next to the app:
+
+- The writer sends queued lines to stdin.
+- The stdout reader routes each line (see below).
+- The stderr reader forwards each non-empty line as `BackendEvent::StderrLine`.
+
+## Message routing
+
+The stdout reader looks at two fields:
+
+| `method` | `id` | Meaning | Handling |
+| :--- | :--- | :--- | :--- |
+| yes | yes | Request from agy | Only `session/request_permission` is handled |
+| yes | no | Notification | Only `session/update` is handled |
+| no | yes | Response | Matched to the waiting request by its numeric id |
+
+When stdout closes, all waiting requests fail and the app gets `BackendEvent::Disconnected`. xagy does not restart the process.
+
+## Methods xagy sends
+
+| Method | Params | When |
+| :--- | :--- | :--- |
+| `initialize` | See below | Once at startup |
+| `session/new` | `cwd`, `mcpServers: []` | Startup, `/new`, `/clear`, `Ctrl+N` in the session list |
+| `session/load` | `sessionId`, `cwd`, `mcpServers: []` | `--session`, or picking a session in the list |
+| `session/list` | `cwd` | Opening the session list |
+| `session/prompt` | `sessionId`, `prompt` | Sending a prompt |
+| `session/cancel` | `sessionId` | Interrupting. This is a notification, so it has no `id` and no response. |
+| `session/set_model` | `sessionId`, `modelId` | Choosing a model, or restoring the last one in a new session |
+| `session/set_mode` | `sessionId`, `modeId` | `Shift+Tab` or `/mode` |
+| `session/close` | `sessionId` | Only in `--smoke-test` |
+
+`session/set_config_option` (`sessionId`, `configId`, `value`) is implemented in the backend, but nothing in the app calls it.
+
+xagy sends an empty `mcpServers` list. MCP servers configured in agy are agy's own business.
+
+### initialize
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "initialize",
+  "params": {
+    "protocolVersion": 1,
+    "clientCapabilities": {
+      "fs": { "readTextFile": false, "writeTextFile": false },
+      "terminal": false
+    },
+    "clientInfo": { "name": "xagy", "version": "0.1.0" }
+  }
+}
+```
+
+The client capabilities are all `false`: agy reads files, writes files and runs commands itself.
+
+xagy uses `agentInfo.name` from the result. `--smoke-test` also prints `protocolVersion`. The capabilities and auth methods are parsed but not used, so log in with `agy` first.
+
+### Session results
+
+`session/new` and `session/load` return the session state. The parts xagy reads:
+
+```json
+{
+  "sessionId": "...",
+  "models": {
+    "currentModelId": "...",
+    "availableModels": [{ "modelId": "...", "name": "..." }]
+  },
+  "modes": {
+    "currentModeId": "default",
+    "availableModes": [{ "id": "default", "name": "Default", "description": "..." }]
+  },
+  "configOptions": [
+    { "id": "thought_level", "name": "...", "currentValue": "high",
+      "options": [{ "value": "low", "name": "Low" }] }
+  ]
+}
+```
+
+The mode ids seen were `default`, `accept-edits`, `auto` and `plan`. The config options seen were `model`, `thought_level` and `mode`.
+
+`session/load` replays the old conversation as `session/update` notifications, including tool calls and their diffs. xagy builds the chat from them in the same way as live output.
+
+`session/list` returns `{ "sessions": [{ "sessionId", "cwd", "title", "updatedAt" }] }`.
+
+## Prompts
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 6,
+  "method": "session/prompt",
+  "params": {
+    "sessionId": "...",
+    "prompt": [
+      { "type": "image", "data": "<base64>", "mimeType": "image/png" },
+      { "type": "text", "text": "..." }
+    ]
+  }
+}
+```
+
+Images come before the text. The text block is left out when there is only an image. `@file` references are sent as plain text. Commands from agy, such as `/compact`, are also sent as ordinary prompt text.
+
+The response arrives only when the whole turn is over:
+
+```json
+{
+  "stopReason": "end_turn",
+  "usage": {
+    "inputTokens": 14463,
+    "outputTokens": 84,
+    "cachedReadTokens": 10191,
+    "cachedWriteTokens": 0,
+    "thoughtTokens": 36,
+    "totalTokens": 24738
+  }
+}
+```
+
+`start_prompt` does not wait for it. It writes the request and returns. A separate task waits for the response and sends `BackendEvent::PromptFinished`. The app uses `stopReason`, `inputTokens` and `outputTokens`.
+
+## Updates xagy handles
+
+While a turn runs, agy sends `session/update` notifications. `params.update.sessionUpdate` names the kind:
+
+| Kind | Content | Effect in xagy |
+| :--- | :--- | :--- |
+| `user_message_chunk` | `content: { type, text }` | Adds to the user turn (seen when a session is replayed) |
+| `agent_thought_chunk` | `content: { type, text }` | Adds to the thinking text |
+| `agent_message_chunk` | `content: { type, text }` | Adds to the answer |
+| `tool_call`, `tool_call_update` | See below | Creates or updates the tool with that `toolCallId` |
+| `available_commands_update` | `availableCommands: [{ name, description }]` | Fills the `/` menu |
+| `config_option_update` | `configOptions` | Updates the current model and mode |
+| `session_info_update` | `title` | Stores the session title |
+| `usage_update` | `used`, `size` | Context usage. The observed size was 1048576. |
+| `current_mode_update` | `currentModeId` | Updates the mode. xagy accepts it, but it was not in the observed traffic. |
+
+In `config_option_update`, the model value may lack the thinking level. If it matches no known model id, xagy tries `<model>-<thought_level>`.
+
+The commands agy offered were `goal`, `compact`, `schedule`, `browser`, `plan`, `grill-me`, `teamwork`, `learn` and `boost`, plus installed skills.
+
+### Tool calls
+
+Both tool updates carry `toolCallId`, `name`, `args`, `status`, `kind`, `title`, `locations`, `rawInput`, `rawOutput` and `content`. Only `toolCallId` is required by xagy.
+
+- **Status:** `completed`, `failed` (or `error`) and `pending` are recognised. Anything else, including a missing status, counts as in progress.
+- **Diffs:** file edits include `{ "type": "diff", "path", "oldText", "newText" }` in `content`. xagy builds its diff view from this and does not read the file from disk.
+- **Output:** text is taken from `text` and `content` blocks and from `rawOutput`. Only the last 2000 characters are kept.
+- **Command line:** taken from well-known keys in `args` or `rawInput`, such as `CommandLine`, `command` or `Path`.
+
+## Permissions
+
+agy asks with a request of its own, `session/request_permission`. Its params hold `sessionId`, `toolCall` and `options`, where each option has `optionId`, `name` and `kind`.
+
+```text
+agy   -> request  session/request_permission (id 12)
+xagy     shows the permission dialog
+xagy  -> response (id 12)
+```
+
+Choosing an option sends its `optionId`:
+
+```json
+{ "jsonrpc": "2.0", "id": 12, "result": { "outcome": { "outcome": "selected", "optionId": "..." } } }
+```
+
+`Esc` or `n` sends `cancelled`, not one of the reject options:
+
+```json
+{ "jsonrpc": "2.0", "id": 12, "result": { "outcome": { "outcome": "cancelled" } } }
+```
+
+The response reuses the `id` from agy exactly as it came. The options are shown in the order and with the names agy sends. xagy never answers by itself. `--dangerously-skip-permissions` is passed on to agy.
+
+## Interrupting
+
+```text
+xagy  -> session/prompt   (request, id 6)
+agy   -> session/update   ...
+xagy  -> session/cancel   (notification)
+agy   -> response (id 6)  { "stopReason": "cancelled" }
+```
+
+`session/cancel` has no reply of its own. The turn is over only when the prompt request finishes. Until then the app shows "Stopping".
+
+When the response says `cancelled`, the app marks unfinished tools as failed, because they get no further updates, and adds an "Interrupted" line to the chat. An error response that arrives while an interrupt is pending is treated the same way.
+
+## What xagy ignores
+
+- Lines on stdout that are not JSON.
+- Notifications other than `session/update`.
+- Requests from agy other than `session/request_permission`. xagy sends no error response to them.
+- Unknown `sessionUpdate` kinds, and unknown block types in tool `content`.
+- Updates and permission requests that do not match the types in `src/acp/protocol.rs`. They are dropped without a message.
+- Unknown fields, such as `_meta`.
+- `sessionId` in `session/update`. Updates are applied to the open session. Only the end of a prompt is checked against the current session id.
+
+Keep fields in `src/acp/protocol.rs` optional with `#[serde(default)]` where possible. One missing required field drops the whole message.
+
+## Offered by agy, not used by xagy
+
+Observed in the `initialize` result of agy 1.5.22:
+
+- **Session capabilities:** `resume` and `additionalDirectories`. xagy reopens sessions with `session/load`. `close` is used only by the smoke test.
+- **Prompt capabilities:** `embeddedContext`. xagy sends only text and image blocks. Audio was reported as not supported.
+- **Auth:** `auth.logout`, and the auth methods `oauth-personal`, `oauth-business`, `gemini-api-key` and `agent-platform`.
+- **`_meta.antigravity`:** `tier` and `systemPrompt.append`. The session result also has `_meta.antigravity.tier`.
+- **`session/set_config_option`:** can switch the thinking level. xagy switches between model ids instead.
+
+## Not part of ACP
+
+Some features bypass the protocol (`src/app/agy_data.rs`, `src/app/models.rs`):
+
+- `/usage` runs `agy usage --json`. This also runs at startup, and after a turn if the data is more than 20 seconds old.
+- `/mcp` runs `agy mcp list` and `/plugins` runs `agy plugin list`.
+- `/settings` and the model picker read and write `~/.gemini/antigravity-cli/settings.json`.
+
+These always use the `agy` binary and its settings file, even if `[backend] command` names another agent.
+
+## Checking a new agy version
+
+```bash
+xagy --smoke-test
+```
+
+This runs `initialize`, `session/list`, `session/new` and `session/close` against the real backend and prints one `SMOKE_TEST_OK` line. It does not send a prompt, so check streaming, permissions and interrupting by hand.

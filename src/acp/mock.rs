@@ -151,8 +151,7 @@ impl MockAcpBackend {
                            }\n\
                            ```\n\n\
                            Press `[Tab]` to toggle the sidebar, `[Enter]` or `[d]` on a file to \
-                           open the Diff Inspector, `[t]` to expand Thinking, and `[v]` to cycle \
-                           the Gargantua visualizer."
+                           open the Diff Inspector, and `[t]` to expand Thinking."
                         .to_string(),
                 },
             },
@@ -436,7 +435,7 @@ impl AcpBackend for MockAcpBackend {
                 String::new()
             };
             let reply = format!(
-                "Received your prompt{img_note}: **{}**\n\n```toml\n[theme]\nmode = \"dark\"\nscrim = true\n```\n",
+                "Received your prompt{img_note}: **{}**\n\n```toml\n[theme]\nmode = \"dark\"\nglass = true\n```\n",
                 prompt.trim()
             );
             for chunk in reply.as_bytes().chunks(18) {

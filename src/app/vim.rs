@@ -4,6 +4,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::app::editing;
 use crate::app::state::ComposerState;
 
 const MAX_COUNT: usize = 999;
@@ -90,6 +91,8 @@ pub struct VimState {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     insert_start: Option<Snapshot>,
+    /// Where the cursor stood after the last typed letter (groups typing into one undo step).
+    typed_at: Option<(usize, usize)>,
     recording: Vec<KeyEvent>,
     recording_ok: bool,
     last_change: Vec<KeyEvent>,
@@ -108,6 +111,9 @@ impl VimState {
     pub fn on_clear(&mut self) {
         self.reset_pending();
         self.insert_start = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.typed_at = None;
         self.drop_recording();
         if self.mode.is_visual() {
             self.mode = VimMode::Normal;
@@ -141,6 +147,87 @@ impl VimState {
         }
         self.redo.clear();
     }
+}
+
+/// Remember the prompt before an edit made outside vim mode. Letters typed in a row count as
+/// one step, so undo removes a word at a time.
+pub fn checkpoint(c: &mut ComposerState, typed: Option<char>) {
+    let in_word = typed.is_some_and(|ch| !ch.is_whitespace());
+    if !(in_word && c.vim.typed_at == Some((c.row, c.col))) {
+        let snap = Snapshot::of(c);
+        if c.vim
+            .undo
+            .last()
+            .is_none_or(|last| last.lines != snap.lines)
+        {
+            c.vim.push_undo(snap);
+        }
+    }
+    c.vim.redo.clear();
+    c.vim.typed_at = typed.map(|_| (c.row, c.col + 1));
+}
+
+pub fn undo(c: &mut ComposerState) -> bool {
+    c.vim.typed_at = None;
+    while let Some(snap) = c.vim.undo.pop() {
+        if snap.lines != c.lines {
+            let now = Snapshot::of(c);
+            c.vim.redo.push(now);
+            snap.restore(c);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn redo(c: &mut ComposerState) -> bool {
+    c.vim.typed_at = None;
+    let Some(snap) = c.vim.redo.pop() else {
+        return false;
+    };
+    let now = Snapshot::of(c);
+    c.vim.undo.push(now);
+    snap.restore(c);
+    true
+}
+
+pub fn move_word(c: &mut ComposerState, forward: bool) {
+    let mut buf = Buf::load(c);
+    buf.cur = if forward {
+        buf.next_word(buf.cur, false)
+    } else {
+        buf.prev_word(buf.cur, false)
+    };
+    buf.store(c);
+}
+
+/// Ctrl+Backspace: the word before the cursor, or the line break at the start of a line.
+pub fn delete_word_back(c: &mut ComposerState) {
+    if c.col == 0 {
+        c.backspace();
+        return;
+    }
+    let mut buf = Buf::load(c);
+    let start = buf.prev_word(buf.cur, false).max(buf.ls(buf.cur));
+    buf.t.drain(start..buf.cur);
+    buf.cur = start;
+    buf.store(c);
+}
+
+/// Ctrl+Delete: up to the end of the next word, or the line break at the end of a line.
+pub fn delete_word_forward(c: &mut ComposerState) {
+    let mut buf = Buf::load(c);
+    let le = buf.le(buf.cur);
+    if buf.cur == le {
+        c.delete();
+        return;
+    }
+    let word = (buf.cur..le)
+        .find(|&i| !buf.t[i].is_whitespace())
+        .unwrap_or(le);
+    let end = buf.run_end(word, false);
+    buf.t.drain(buf.cur..end);
+    buf.store(c);
 }
 
 /// Call before an insert-mode key edits the prompt, so `u` and `.` know about it.
@@ -632,15 +719,14 @@ pub fn handle_key(c: &mut ComposerState, key: KeyEvent) -> VimAction {
 }
 
 fn dispatch(c: &mut ComposerState, key: KeyEvent) -> VimAction {
+    let word_arrow =
+        matches!(key.code, KeyCode::Left | KeyCode::Right) && !key.modifiers.is_empty();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl {
+    if ctrl && !word_arrow {
         c.vim.reset_pending();
         return match key.code {
             KeyCode::Char('r') => {
-                if let Some(snap) = c.vim.redo.pop() {
-                    let now = Snapshot::of(c);
-                    c.vim.undo.push(now);
-                    snap.restore(c);
+                if redo(c) {
                     c.vim.mode = VimMode::Normal;
                 }
                 VimAction::None
@@ -650,7 +736,7 @@ fn dispatch(c: &mut ComposerState, key: KeyEvent) -> VimAction {
             _ => VimAction::None,
         };
     }
-    if key.modifiers.contains(KeyModifiers::ALT) {
+    if key.modifiers.contains(KeyModifiers::ALT) && !word_arrow {
         return VimAction::None;
     }
 
@@ -677,6 +763,8 @@ fn dispatch(c: &mut ComposerState, key: KeyEvent) -> VimAction {
             };
         }
         KeyCode::Backspace if !c.has_text() => return VimAction::Unhandled,
+        KeyCode::Left if word_arrow => 'b',
+        KeyCode::Right if word_arrow => 'w',
         KeyCode::Left | KeyCode::Backspace => 'h',
         KeyCode::Right => 'l',
         KeyCode::Up => 'k',
@@ -1019,10 +1107,9 @@ fn normal_key(c: &mut ComposerState, ch: char) -> VimAction {
         }
         'u' => {
             for _ in 0..n {
-                let Some(snap) = c.vim.undo.pop() else { break };
-                let now = Snapshot::of(c);
-                c.vim.redo.push(now);
-                snap.restore(c);
+                if !undo(c) {
+                    break;
+                }
             }
         }
         '.' => replay(c, n),
@@ -1180,17 +1267,14 @@ fn replay(c: &mut ComposerState, times: usize) {
 
 fn replay_insert_key(c: &mut ComposerState, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if editing::handle_key(c, key) {
+        return;
+    }
     match key.code {
         KeyCode::Enter => c.insert_newline(),
         KeyCode::Char('j') if ctrl => c.insert_newline(),
-        KeyCode::Char('w') if ctrl => c.delete_word_before_cursor(),
-        KeyCode::Char(ch) if !ctrl => c.insert_char(ch),
-        KeyCode::Backspace => c.backspace(),
-        KeyCode::Delete => c.delete(),
-        KeyCode::Left => c.move_left(),
-        KeyCode::Right => c.move_right(),
-        KeyCode::Home => c.col = 0,
-        KeyCode::End => c.col = c.lines[c.row].chars().count(),
+        KeyCode::Char(ch) if !ctrl && !alt => c.insert_char(ch),
         _ => {}
     }
 }

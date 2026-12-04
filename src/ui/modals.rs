@@ -921,6 +921,18 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             "Alt+P / Alt+X",
             "Zoom attached image preview / remove image",
         ),
+        (
+            "Ctrl+Backspace",
+            "Delete word (Ctrl+W, Alt+Backspace; Ctrl+Del next)",
+        ),
+        (
+            "Ctrl+← / Ctrl+→",
+            "Move by word (Ctrl+A / Ctrl+E: line start / end)",
+        ),
+        ("Ctrl+U / Ctrl+K", "Delete to the start / end of the line"),
+        ("Ctrl+Z", "Undo typing (Ctrl+Shift+Z redo)"),
+        ("↑ / ↓", "Previous / next sent prompt"),
+        ("PgUp / PgDn", "Scroll the chat while typing"),
         ("@file / /cmd", "Fuzzy file picker / slash-command menu"),
         ("Tab", "Show / hide the side panels"),
         ("Alt+1 / Alt+2", "Show / hide Thinking / Live Activity"),
@@ -1444,7 +1456,7 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         buf,
         popup.x + 2,
         popup.y + popup.height.saturating_sub(2),
-        "Changes save immediately to ~/.gemini/antigravity-cli/settings.json",
+        "Changes are saved immediately",
         Style::default().fg(p.fg_muted).bg(scrim),
         mw,
     );

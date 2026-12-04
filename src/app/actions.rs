@@ -8,6 +8,7 @@ use crate::app::agy_data::{
     fetch_agy_cli_list, fetch_agy_usage, load_agy_settings_from, mock_usage_data,
     save_agy_settings_to,
 };
+use crate::app::editing;
 use crate::app::models::{
     ModelPickerFocus, load_last_model_from, resolve_orchestrator_model_id,
     save_agy_orchestrator_settings_to, save_last_model_to,
@@ -619,6 +620,7 @@ async fn handle_composer_key(
                     let row = app.composer.file_popup.trigger_row;
                     let col = app.composer.file_popup.trigger_col;
                     app.composer.vim.drop_recording();
+                    checkpoint_unless_vim(app, None);
                     app.composer.replace_trigger_span(row, col, &replacement);
                 }
                 app.composer.file_popup.active = false;
@@ -652,6 +654,7 @@ async fn handle_composer_key(
                     let row = app.composer.cmd_popup.trigger_row;
                     let col = app.composer.cmd_popup.trigger_col;
                     let replacement = format!("/{} ", picked.name);
+                    checkpoint_unless_vim(app, None);
                     app.composer.replace_trigger_span(row, col, &replacement);
                 }
                 app.composer.cmd_popup.active = false;
@@ -699,6 +702,26 @@ async fn handle_composer_key(
         }
     }
 
+    let vim_mode = app.config.ui.vim_mode;
+    if key.code == KeyCode::Backspace
+        && !app.composer.has_text()
+        && let Some(img) = app.composer.images.pop()
+    {
+        app.set_toast(format!("Removed Img #{}", img.id));
+        return;
+    }
+    let before = (!vim_mode).then(|| app.composer.clone());
+    if editing::handle_key(&mut app.composer, key) {
+        if let Some(mut before) = before
+            && before.lines != app.composer.lines
+        {
+            vim::checkpoint(&mut before, None);
+            app.composer.vim = before.vim;
+        }
+        refresh_composer_popups(app);
+        return;
+    }
+
     match key.code {
         KeyCode::Tab => {
             app.toggle_sidebar();
@@ -707,69 +730,50 @@ async fn handle_composer_key(
             app.focus = Focus::Conversation;
         }
         KeyCode::Enter if shift || alt => {
+            checkpoint_unless_vim(app, None);
             app.composer.insert_newline();
         }
         KeyCode::Char('j') if ctrl => {
+            checkpoint_unless_vim(app, None);
             app.composer.insert_newline();
         }
         KeyCode::Enter => {
             submit_composer(app, backend).await;
         }
-        KeyCode::Backspace => {
-            if !app.composer.has_text() && !app.composer.images.is_empty() {
-                if let Some(img) = app.composer.images.pop() {
-                    app.set_toast(format!("Removed Img #{}", img.id));
-                }
+        // Vim has its own undo keys
+        KeyCode::Char('z' | 'Z') if ctrl && !vim_mode => {
+            if shift {
+                vim::redo(&mut app.composer);
             } else {
-                app.composer.backspace();
-                refresh_composer_popups(app);
+                vim::undo(&mut app.composer);
             }
-        }
-        KeyCode::Delete => {
-            app.composer.delete();
             refresh_composer_popups(app);
         }
-        KeyCode::Left => app.composer.move_left(),
-        KeyCode::Right => app.composer.move_right(),
         KeyCode::Up => {
-            if !app.composer.move_up() && !app.composer.history.is_empty() {
-                let next_idx = match app.composer.history_idx {
-                    None => app.composer.history.len() - 1,
-                    Some(i) => i.saturating_sub(1),
-                };
-                app.composer.history_idx = Some(next_idx);
-                let hist = app.composer.history[next_idx].clone();
-                app.composer.lines = hist.lines().map(str::to_string).collect();
-                if app.composer.lines.is_empty() {
-                    app.composer.lines.push(String::new());
-                }
-                app.composer.row = 0;
-                app.composer.col = app.composer.lines[0].chars().count();
+            if !app.composer.move_up() {
+                recall_history(app, false);
             }
         }
         KeyCode::Down => {
-            app.composer.move_down();
+            if !app.composer.move_down() {
+                recall_history(app, true);
+            }
         }
-        KeyCode::Home => app.composer.col = 0,
-        KeyCode::End => app.composer.col = app.composer.lines[app.composer.row].chars().count(),
-        KeyCode::Char('u') if ctrl => {
-            let undo = app.composer.vim.clone();
-            app.composer.clear();
-            app.composer.vim = undo;
-            app.composer.vim.drop_recording();
-        }
-        KeyCode::Char('w') if ctrl => {
-            app.composer.delete_word_before_cursor();
-            refresh_composer_popups(app);
+        KeyCode::PageUp | KeyCode::PageDown => {
+            let page = app.main_pane_rect.height.saturating_sub(2).max(1) as isize;
+            let down = key.code == KeyCode::PageDown;
+            scroll_conversation(app, if down { page } else { -page });
         }
         KeyCode::Char(ch) if !ctrl && !alt => {
+            checkpoint_unless_vim(app, Some(ch));
             app.composer.insert_char(ch);
             if ch == '@' {
-                app.composer.file_popup.active = true;
-                app.composer.file_popup.trigger_row = app.composer.row;
-                app.composer.file_popup.trigger_col = app.composer.col - 1;
-                app.composer.file_popup.query.clear();
-                app.composer.file_popup.selected = 0;
+                app.composer.file_popup = PopupState {
+                    active: true,
+                    trigger_row: app.composer.row,
+                    trigger_col: app.composer.col - 1,
+                    ..Default::default()
+                };
                 app.composer.cmd_popup.active = false;
             } else if ch == '/' && app.composer.row == 0 && app.composer.col == 1 {
                 open_command_popup(app);
@@ -778,6 +782,39 @@ async fn handle_composer_key(
             }
         }
         _ => {}
+    }
+}
+
+/// Make the next edit undoable with Ctrl+Z (vim mode keeps its own undo steps).
+fn checkpoint_unless_vim(app: &mut AppState, typed: Option<char>) {
+    if !app.config.ui.vim_mode {
+        vim::checkpoint(&mut app.composer, typed);
+    }
+}
+
+/// ↑ / ↓ through sent prompts; going past the newest one brings the unsent draft back.
+fn recall_history(app: &mut AppState, newer: bool) {
+    let c = &app.composer;
+    let idx = match (c.history_idx, newer) {
+        (None, true) => return,
+        (None, false) if c.history.is_empty() => return,
+        (None, false) => Some(c.history.len() - 1),
+        (Some(i), false) => Some(i.saturating_sub(1)),
+        (Some(i), true) => (i + 1 < c.history.len()).then_some(i + 1),
+    };
+    checkpoint_unless_vim(app, None);
+    let c = &mut app.composer;
+    if c.history_idx.is_none() {
+        c.history_draft = c.text();
+    }
+    let text = idx.map_or_else(
+        || std::mem::take(&mut c.history_draft),
+        |i| c.history[i].clone(),
+    );
+    c.history_idx = idx;
+    c.set_text(&text);
+    if newer {
+        editing::move_to_end(c);
     }
 }
 
@@ -993,6 +1030,10 @@ async fn handle_session_switcher_key(
         .collect();
     let total_rows = filtered.len();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if editing::handle_filter_key(&mut app.session_query, key) {
+        app.session_selected = 0;
+        return;
+    }
 
     match key.code {
         KeyCode::Esc => {
@@ -1019,10 +1060,6 @@ async fn handle_session_switcher_key(
             if total_rows > 0 {
                 app.session_selected = (app.session_selected + 1).min(total_rows - 1);
             }
-        }
-        KeyCode::Backspace => {
-            app.session_query.pop();
-            app.session_selected = 0;
         }
         KeyCode::Enter => {
             if let Some((sid, sess_cwd, title)) = filtered.get(app.session_selected) {
@@ -1212,6 +1249,12 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
         }
     }
 
+    if editing::handle_filter_key(&mut app.model_picker_query, key) {
+        app.model_picker_family = 0;
+        app.sync_model_filter_variant();
+        return;
+    }
+
     match key.code {
         KeyCode::Esc => {
             if !app.model_picker_query.is_empty() {
@@ -1260,11 +1303,6 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
             {
                 *var_idx = (*var_idx + 1) % fam.variants.len();
             }
-        }
-        KeyCode::Backspace => {
-            app.model_picker_query.pop();
-            app.model_picker_family = 0;
-            app.sync_model_filter_variant();
         }
         KeyCode::Char(d) if app.model_picker_query.is_empty() && ('1'..='9').contains(&d) => {
             let idx = (d as usize) - ('1' as usize);
@@ -1690,6 +1728,8 @@ pub fn handle_paste_event(app: &mut AppState, text: &str) {
             app.focus = Focus::Composer;
             if app.config.ui.vim_mode {
                 vim::prepare_paste(&mut app.composer);
+            } else {
+                vim::checkpoint(&mut app.composer, None);
             }
             app.composer.insert_str(text);
             refresh_composer_popups(app);
@@ -1923,10 +1963,12 @@ fn apply_setting_step(app: &mut AppState, forward: bool) {
             agy_dirty = false;
             app.diff_style = app.diff_style.toggle();
             app.config.ui.diff_style = app.diff_style;
+            app.save_config();
         }
         11 => {
             agy_dirty = false;
             app.config.ui.show_line_numbers = !app.config.ui.show_line_numbers;
+            app.save_config();
             app.render_dirty = true;
         }
         12 => {

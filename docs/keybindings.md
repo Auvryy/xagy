@@ -1,0 +1,467 @@
+# Keybindings
+
+Every keyboard shortcut, mouse action and slash command in `xagy`.
+Type `/help` in the app for a short version.
+
+- [Everywhere](#everywhere)
+- [What Esc does](#what-esc-does)
+- [Prompt](#prompt)
+- [`/` and `@` menus](#-and--menus)
+- [Chat](#chat)
+- [Side panels](#side-panels)
+- [Diff view](#diff-view)
+- [Pickers and dialogs](#pickers-and-dialogs)
+- [Mouse](#mouse)
+- [Slash commands](#slash-commands)
+- [Vim mode](#vim-mode)
+
+## Everywhere
+
+These work in the prompt, the chat, the side panels and the diff view. A permission request blocks them until you answer it.
+
+| Key | Action |
+| :--- | :--- |
+| `Ctrl+C` | Interrupt agy. If agy is idle, quit at once |
+| `Shift+Tab` | Switch to the next agent mode |
+| `Ctrl+P` | Resume a past conversation |
+| `Alt+M` | Choose the model |
+| `Alt+T` | Choose the theme |
+| `Alt+U` | Show token usage and account quota |
+| `Alt+S` | Open settings |
+| `Alt+1` | Show or hide Thinking |
+| `Alt+2` | Show or hide Live Activity |
+| `Ctrl+T` | Open the Thinking panel, and expand or collapse the latest thinking block in the chat |
+| `Alt+[` / `Alt+]` | Jump to the previous / next prompt in the chat |
+| `Ctrl+Y` | Copy the latest code block |
+| `Ctrl+G` | Switch between a transparent and a solid background |
+| `Ctrl+V` | Attach an image from the clipboard |
+| `Ctrl+Shift+V` | Paste text from the clipboard |
+| `Alt+P` | Enlarge the attached image |
+| `Alt+X` | Remove the last attached image |
+| `Alt+Shift+X` | Remove all attached images |
+
+The side panels need a terminal at least 96 columns wide.
+
+## What Esc does
+
+`Esc` closes or cancels the first of these that applies:
+
+1. A permission request (this declines it) or an open dialog. In the session and model pickers, `Esc` clears the filter text first.
+2. The `/` or `@` menu.
+3. The diff view, if it has focus.
+4. agy, if it is working. Press `Esc` once normally, or twice within 2 seconds in vim mode.
+5. Otherwise it moves between the prompt and the chat.
+
+In vim mode the first `Esc` also does its usual job, such as leaving INSERT. Any other key between the two presses cancels the interrupt.
+
+## Prompt
+
+| Key | Action |
+| :--- | :--- |
+| `Enter` | Send |
+| `Shift+Enter`, `Alt+Enter` or `Ctrl+J` | New line |
+| `/` as the first character | Open the command menu |
+| `@` | Open the file picker |
+| `Backspace` in an empty prompt | Remove the last attached image |
+| `PageUp` / `PageDown` | Scroll the chat |
+| `Tab` | Show or hide the side panels |
+| `Esc` | Go to the chat |
+
+If your terminal does not support `Shift+Enter`, use `Alt+Enter` or `Ctrl+J`.
+
+### Move
+
+| Key | Action |
+| :--- | :--- |
+| `←` `→` `↑` `↓` | Move the cursor |
+| `Ctrl+←` / `Ctrl+→`, also with `Alt`, or `Alt+B` / `Alt+F` | Previous / next word |
+| `Home` / `End` or `Ctrl+A` / `Ctrl+E` | Start / end of the line |
+| `Ctrl+Home` / `Ctrl+End` | Start / end of the prompt |
+| `Ctrl+B` / `Ctrl+F` | One character left / right |
+
+### Delete
+
+| Key | Action |
+| :--- | :--- |
+| `Backspace` / `Delete` or `Ctrl+D` | Character before / at the cursor |
+| `Ctrl+Backspace` or `Alt+Backspace` | Previous word. Stops at punctuation, so it removes a path piece by piece |
+| `Ctrl+W` | Previous word, up to a space |
+| `Ctrl+Delete`, `Alt+Delete` or `Alt+D` | Next word |
+| `Ctrl+U` / `Ctrl+K` | To the start / end of the line. At the edge of a line they join it with the one before / after |
+
+`Ctrl+H` also deletes a word, because older terminals send it for `Ctrl+Backspace`.
+
+`Ctrl+Backspace`, `Alt+Backspace`, `Ctrl+W` and `Ctrl+U` work in the filter of the session and model pickers too.
+
+### Undo and history
+
+| Key | Action |
+| :--- | :--- |
+| `Ctrl+Z` | Undo, about one word at a time |
+| `Ctrl+Shift+Z` | Redo. Needs a terminal with the Kitty keyboard protocol |
+| `↑` on the first line | Previous sent prompt |
+| `↓` on the last line | Next sent prompt, then back to your unsent text |
+
+In vim mode, use `u` and `Ctrl+R` in NORMAL instead of `Ctrl+Z`.
+
+## `/` and `@` menus
+
+Keep typing to filter. A space closes the menu.
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` | Move |
+| `Enter` | Choose the selected entry |
+| `Tab` | Insert the selected entry without running it |
+| `Esc` | Close the menu and keep the text |
+
+In the `/` menu, `Enter` runs `xagy` commands at once. For agy's commands it inserts the name so you can add text, then `Enter` sends it. `/compact` and `/learn` are sent at once.
+
+The `@` picker leaves out hidden files and files ignored by git.
+
+## Chat
+
+Press `Esc` in the prompt to get here.
+
+| Key | Action |
+| :--- | :--- |
+| `j` / `k` or `↓` / `↑` | Scroll one line |
+| `PageDown` / `PageUp` | Scroll 18 lines |
+| `Home` | Go to the top |
+| `G` or `End` | Go to the bottom and follow new output |
+| `[` / `]` | Previous / next prompt |
+| `t` | Same as `Ctrl+T` |
+| `d` or `Enter` | Open the diff view, if files have changed |
+| `l` or `→` | Move to the side panel |
+| `m` | Choose the model |
+| `u` | Show usage |
+| `g` | Switch between a transparent and a solid background (not in vim mode) |
+| `Tab` | Show or hide the side panels |
+| `?` | Show help |
+| `i` or `Esc` | Back to the prompt |
+
+## Side panels
+
+The top panel has three tabs: Thinking, Tools and Files. Live Activity is below it and has no keys of its own.
+
+Press `l` or `→` in the chat to move to the top panel.
+
+| Key | Action |
+| :--- | :--- |
+| `1` / `2` / `3` | Thinking / Tools / Files |
+| `l` or `→` | Next tab |
+| `h` or `←` | Back to the chat |
+| `j` / `k` or `↓` / `↑` | Scroll Thinking, or select a tool or file |
+| `d` or `Enter` | Open the diff of the selected tool or file |
+| `i` or `Esc` | Back to the prompt |
+
+The other [chat](#chat) keys work here too. `PageUp`, `PageDown`, `Home` and `End` still scroll the chat.
+
+## Diff view
+
+| Key | Action |
+| :--- | :--- |
+| `j` / `k` or `↓` / `↑` | Scroll one line |
+| `PageDown` / `PageUp` | Scroll 16 lines |
+| `n` / `p` | Next / previous file |
+| `s` | Switch between unified and side by side |
+| `q` or `Esc` | Close |
+
+## Pickers and dialogs
+
+### Permission request
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` or `k` / `j` | Select an option |
+| `Enter` or `y` | Confirm the selected option |
+| `1` to `9` | Choose that option at once |
+| `n` or `Esc` | Decline |
+
+### Sessions (`Ctrl+P`)
+
+| Key | Action |
+| :--- | :--- |
+| Type | Filter by title |
+| `↑` / `↓` | Select |
+| `Enter` | Resume |
+| `Ctrl+N` | Start a new session |
+| `Esc` | Clear the filter, then close |
+
+### Model (`Alt+M`)
+
+| Key | Action |
+| :--- | :--- |
+| Type | Filter |
+| `↑` / `↓` | Select a model |
+| `1` to `9` | Jump to that row, if the filter is empty |
+| `←` / `→` | Lower / raise the effort |
+| `Tab` | Next effort level, back to the first after the last |
+| `Enter` | Apply |
+| `Esc` | Clear the filter, then close |
+
+On an Orchestrator row, press `→` or `Tab` to set up the planner and executor:
+
+| Key | Action |
+| :--- | :--- |
+| `Tab` / `Shift+Tab` | Next / previous field |
+| `↑` / `↓` | Move between planner and executor. `↑` from the planner returns to the list |
+| `←` / `→` | Change the value |
+| `Enter` | Apply |
+| `Esc` | Back to the list |
+
+### Agent mode (`/mode`)
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` or `k` / `j` | Select |
+| `Enter` | Apply |
+| `Esc` | Close |
+
+### Theme (`Alt+T`)
+
+Themes are previewed as you move.
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` or `k` / `j` | Select |
+| `←` / `→` or `h` / `l` | Left / right box |
+| `Tab` | Switch box |
+| `Space` | Go to the right box, or save if you are already there |
+| `g` | Switch between a transparent and a solid background |
+| `Enter` | Save |
+| `q` or `Esc` | Cancel and restore the old theme |
+
+### Settings (`Alt+S`)
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` or `k` / `j` | Select |
+| `→`, `l`, `Enter` or `Space` | Next value |
+| `←` or `h` | Previous value |
+| `q` or `Esc` | Close |
+
+### Image preview (`Alt+P`)
+
+| Key | Action |
+| :--- | :--- |
+| `←` / `→` or `h` / `l` | Previous / next image |
+| `x`, `d`, `Delete` or `Backspace` | Remove the image |
+| `q`, `Esc`, `Enter`, `Space` or `Alt+P` | Close |
+
+### Usage, help and lists
+
+| Dialog | Key | Action |
+| :--- | :--- | :--- |
+| Usage | `r` | Refresh |
+| Help, `/mcp`, `/plugins` | `↑` / `↓` or `k` / `j` | Scroll |
+| `/mcp`, `/plugins` | `PageUp` / `PageDown` | Scroll 12 lines |
+| Help | `?` | Close |
+| All of them | `q` or `Esc` | Close |
+
+## Mouse
+
+| Action | Result |
+| :--- | :--- |
+| Wheel over the chat or diff | Scroll it |
+| Wheel over the side panels | Scroll the open tab |
+| Wheel in a menu, picker or settings | Move the selection |
+| Wheel in help, `/mcp` or `/plugins` | Scroll |
+| Drag over text | Copy it when you release the button |
+| Click a row in the `/` or `@` menu | Choose it, like `Enter` |
+| Click Thinking, Tools or Files | Open that tab |
+| Click an attached image | Enlarge it |
+| Click `[×]` on an attached image | Remove it |
+| Click `[× Remove]` in the image preview | Remove the image |
+| Click `[Esc Close]` or outside the image preview | Close it |
+| Click in the theme picker | Preview that theme. Click it again in the right box to save |
+| Click outside the theme picker | Cancel |
+
+Clicks do nothing in the other dialogs. Use the keyboard there.
+
+## Slash commands
+
+These are handled by `xagy`:
+
+| Command | Action |
+| :--- | :--- |
+| `/new` or `/clear` | Start a new session |
+| `/resume [text]` or `/sessions [text]` | Resume a past conversation, filtered by `text` |
+| `/model [text]` | Choose the model, filtered by `text` |
+| `/mode` | Choose the agent mode |
+| `/usage` | Show token usage and account quota |
+| `/settings` or `/config` | Open settings |
+| `/mcp` | List MCP servers |
+| `/plugins` or `/plugin` | List installed plugins |
+| `/theme` | Choose the theme |
+| `/glass` | Switch between a transparent and a solid background |
+| `/vim` | Turn vim mode on or off |
+| `/help` | Show help |
+| `/quit` or `/exit` | Quit |
+
+`/sessions`, `/config`, `/plugin` and `/exit` are not listed in the menu, but you can type them.
+
+The menu also lists the commands that agy provides. Those are sent to agy. If both have a command with the same name, `xagy` uses its own.
+
+## Vim mode
+
+Vim mode is off by default. Turn it on or off in one of these ways:
+
+- Type `/vim`.
+- Change **xagy Vim Mode** in settings (`Alt+S`).
+- Set it in the [config file](configuration.md):
+
+  ```toml
+  [ui]
+  vim_mode = true
+  ```
+
+`/vim` and the settings dialog save your choice.
+
+### Modes
+
+The current mode is shown below the prompt. You start in INSERT.
+
+| Mode | Use | Leave |
+| :--- | :--- | :--- |
+| INSERT | Type text. All [prompt](#prompt) keys work, except that `Esc` goes to NORMAL and `Ctrl+Z` is not used | `Esc` to NORMAL |
+| NORMAL | Move and edit | `i` to INSERT, `Esc` to the chat |
+| VISUAL | Select characters | `Esc` or `v` to NORMAL |
+| V-LINE | Select lines | `Esc` or `V` to NORMAL |
+| VIEW | Read the chat, side panels or diff | `i` to INSERT. `Esc` to the prompt, or to close the diff |
+
+`Ctrl+[` is the same as `Esc`.
+
+`Enter` sends the prompt in both INSERT and NORMAL. To add a line in NORMAL, use `o` or `O`.
+
+Pasting text in any mode switches to INSERT.
+
+### Motions
+
+Put a number first to repeat a motion, such as `3w`. `5G` and `5gg` go to line 5.
+
+| Key | Moves to |
+| :--- | :--- |
+| `h` `j` `k` `l` or arrow keys | Left, down, up, right |
+| `Backspace` / `Space` | Left / right |
+| `w` / `b` / `e` | Next word / previous word / end of word. `Ctrl+→` / `Ctrl+←` also work |
+| `W` / `B` / `E` | The same, for words separated by spaces |
+| `0` or `Home` | Start of the line |
+| `^` or `_` | First character that is not a space |
+| `$` or `End` | End of the line |
+| `gg` / `G` | First / last line |
+| `{` / `}` | Previous / next empty line |
+| `%` | Matching `()`, `[]` or `{}` |
+| `f` / `F` + character | Next / previous match on the line |
+| `t` / `T` + character | Just before the next / just after the previous match on the line |
+| `;` / `,` | Repeat the last `f`, `F`, `t` or `T` / in the other direction |
+
+### Operators
+
+An operator needs a motion or a text object after it.
+
+| Key | Action |
+| :--- | :--- |
+| `d` | Delete |
+| `c` | Change: delete, then INSERT |
+| `y` | Yank (copy) |
+| `dd` / `cc` / `yy` | The whole line |
+
+Examples: `dw`, `d2w`, `2dd`, `c$`, `yG`, `dt)`, `ciw`, `da"`.
+
+### Text objects
+
+Use these after an operator or in VISUAL. `i` selects the inside. `a` also takes the quotes or brackets, or the space next to a word.
+
+| Keys | Object |
+| :--- | :--- |
+| `iw` / `aw` | Word |
+| `iW` / `aW` | Word separated by spaces |
+| `i"` / `a"`, also with `'` or `` ` `` | Quoted text on the line |
+| `i(` / `a(`, also with `)` or `b` | Parentheses |
+| `i[` / `a[`, also with `]` | Square brackets |
+| `i{` / `a{`, also with `}` or `B` | Braces |
+| `i<` / `a<`, also with `>` | Angle brackets |
+
+### Other NORMAL keys
+
+| Key | Action |
+| :--- | :--- |
+| `i` / `a` | Insert before / after the cursor |
+| `I` / `A` | Insert at the start / end of the line |
+| `o` / `O` | New line below / above |
+| `x` or `Delete` | Delete the character |
+| `X` | Delete the character before the cursor |
+| `s` / `S` | Change the character / line |
+| `D` / `C` | Delete / change to the end of the line |
+| `Y` | Yank the line |
+| `p` / `P` | Put after / before the cursor |
+| `r` + character | Replace the character |
+| `~` | Switch upper and lower case |
+| `J` | Join with the next line |
+| `v` / `V` | Start VISUAL / V-LINE |
+
+### Visual mode
+
+Motions, counts and text objects extend or set the selection.
+
+| Key | Action on the selection |
+| :--- | :--- |
+| `d` or `x` | Delete |
+| `c` or `s` | Change |
+| `y` | Yank |
+| `p` or `P` | Replace it with the yanked text |
+| `r` + character | Replace every character |
+| `~` / `u` / `U` | Switch case / lower case / upper case |
+| `J` | Join the lines |
+| `o` | Move to the other end |
+| `v` / `V` | Switch between VISUAL and V-LINE |
+
+### Undo and repeat
+
+| Key | Action |
+| :--- | :--- |
+| `u` | Undo |
+| `Ctrl+R` | Redo |
+| `.` | Repeat the last change |
+
+Everything typed in one visit to INSERT is one undo step. `u` and `.` take a count, such as `3u`.
+
+`.` does not repeat changes made in VISUAL or V-LINE, or inserts where you used `↑`, `↓`, a paste, or a `/` or `@` menu entry.
+
+### History, menus and help
+
+| Key | Where | Action |
+| :--- | :--- | :--- |
+| `k` / `j` | NORMAL, on the first / last line | Previous / next prompt from history |
+| `/` or `:` | NORMAL, empty prompt | Open the command menu |
+| `?` | NORMAL | Show help |
+| `Ctrl+N` / `Ctrl+P` | `/` and `@` menus | Move down / up |
+| `Ctrl+J` / `Ctrl+K` | `/` and `@` menus, session and model pickers | Move down / up |
+
+`k` starts history only from an empty prompt, so it never replaces a draft.
+
+### Keys outside the prompt
+
+These work in the chat, the side panels and the diff view. The normal keys for each still work, except `g`. Use `Ctrl+G` to change the background.
+
+| Key | Action |
+| :--- | :--- |
+| `gg` / `G` | Top / bottom |
+| `Ctrl+D` / `Ctrl+U` | Half a page down / up |
+| `Ctrl+F` / `Ctrl+B` | One page down / up |
+
+`Ctrl+D` and `Ctrl+U` also scroll the chat while you are in NORMAL, VISUAL or V-LINE. In INSERT they delete, as in the [prompt](#delete).
+
+### Not supported
+
+- Search: `/`, `?`, `n`, `N`, `*`, `#`
+- Ex commands such as `:w` or `:s`. `:` opens the command menu
+- Named registers and the system clipboard. Yanked text stays inside the prompt editor
+- Macros and marks
+- Block selection. `Ctrl+V` attaches an image
+- Replace mode (`R`)
+- Indent and case operators: `>`, `<`, `=`, `gu`, `gU`, `g~`
+- `g` commands other than `gg`
+- Sentence, paragraph and tag text objects: `is`, `ip`, `it`
+- Custom key mappings

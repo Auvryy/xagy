@@ -352,7 +352,7 @@ pub fn render_composer(
     };
     draw_hline(chunks[2], frame.buffer_mut(), p.divider, bg, None);
     let legend = format!(
-        "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · /theme · /usage · /settings · Tab inspector · ? help"
+        "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · /theme · /usage · /settings · Tab panels · /help"
     );
     let dim = Style::default().fg(p.fg_dim).bg(bg);
     let legend_line = if app.config.ui.vim_mode {

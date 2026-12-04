@@ -56,8 +56,8 @@ struct Cli {
     #[arg(long, value_enum)]
     theme: Option<ThemeMode>,
 
-    /// Override initial Gargantua visualizer mode (mini, full, off)
-    #[arg(long, value_enum)]
+    /// Accepted for old scripts; has no effect
+    #[arg(long, value_enum, hide = true)]
     visualizer: Option<VisualizerMode>,
 
     /// Start with the right sidebar closed
@@ -68,7 +68,7 @@ struct Cli {
     #[arg(long, value_name = "CMD")]
     backend_cmd: Option<String>,
 
-    /// Auto-approve all tool permission requests
+    /// Pass --dangerously-skip-permissions to the agent (for this run only)
     #[arg(long)]
     dangerously_skip_permissions: bool,
 
@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
     }
 
     let mut config = Config::load()?;
+    let file_config = config.clone();
     if let Some(mode) = cli.theme {
         config.theme.mode = mode;
     }
@@ -179,6 +180,7 @@ async fn main() -> Result<()> {
         .context("ACP initialize handshake failed")?;
 
     let mut app = AppState::new(config.clone(), cwd_str.clone());
+    app.config_before_flags = Some((file_config, config));
     app.is_demo = cli.demo || cli.snapshot;
     app.kitty_graphics = !cli.snapshot && supports_kitty_graphics();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiAsyncEvent>();
@@ -387,6 +389,9 @@ async fn run_event_loop(
                 if app.is_animating() {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
                     app.visualizer.tick(dt);
+                    dirty = true;
+                }
+                if app.toast.take_if(|t| t.expires_at <= now).is_some() {
                     dirty = true;
                 }
             }

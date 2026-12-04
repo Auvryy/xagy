@@ -2003,3 +2003,88 @@ async fn alt_1_and_alt_2_toggle_side_panels_in_every_mode() {
     handle_key_event(&mut app, &backend, alt('1')).await;
     assert_eq!(app.focus, Focus::Conversation);
 }
+
+#[tokio::test]
+async fn common_editing_keys_undo_and_history_work_in_the_prompt() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.focus = Focus::Composer;
+    let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+    let redo = KeyEvent::new(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+
+    type_keys(&mut app, &backend, "fix the bug").await;
+    handle_key_event(&mut app, &backend, ctrl(KeyCode::Backspace)).await;
+    assert_eq!(app.composer.text(), "fix the ");
+    handle_key_event(&mut app, &backend, ctrl(KeyCode::Char('z'))).await;
+    assert_eq!(app.composer.text(), "fix the bug");
+    handle_key_event(&mut app, &backend, redo).await;
+    assert_eq!(app.composer.text(), "fix the ");
+    // Typing is undone a word at a time, back to nothing
+    for want in ["fix the bug", "fix the", "fix", ""] {
+        handle_key_event(&mut app, &backend, ctrl(KeyCode::Char('z'))).await;
+        assert_eq!(app.composer.text().trim_end(), want);
+    }
+
+    // Deleting a word inside `/command` keeps the menu in step
+    type_keys(&mut app, &backend, "/usa").await;
+    assert!(app.composer.cmd_popup.active);
+    handle_key_event(&mut app, &backend, ctrl(KeyCode::Backspace)).await;
+    assert_eq!(app.composer.cmd_popup.query, "");
+    handle_key_event(&mut app, &backend, ctrl(KeyCode::Char('u'))).await;
+    assert!(app.composer.is_empty() && !app.composer.cmd_popup.active);
+
+    // ↑ ↓ walk the history and give the draft back
+    app.composer.history = vec!["first".into(), "second\nline".into()];
+    type_keys(&mut app, &backend, "draft").await;
+    for (code, want) in [
+        (KeyCode::Up, "second\nline"),
+        (KeyCode::Up, "first"),
+        (KeyCode::Down, "second\nline"),
+        (KeyCode::Down, "draft"),
+        (KeyCode::Down, "draft"),
+    ] {
+        press(&mut app, &backend, code).await;
+        assert_eq!(app.composer.text(), want);
+    }
+
+    // PageUp scrolls the chat without leaving the prompt
+    app.conv_max_scroll = 100;
+    app.conv_scroll = 100;
+    press(&mut app, &backend, KeyCode::PageUp).await;
+    assert!(app.conv_scroll < 100 && app.focus == Focus::Composer);
+
+    // Vim INSERT has the same keys, and `u` undoes them
+    app.composer.clear();
+    app.config.ui.vim_mode = true;
+    type_keys(&mut app, &backend, "one two").await;
+    handle_key_event(&mut app, &backend, ctrl(KeyCode::Backspace)).await;
+    assert_eq!(app.composer.text(), "one ");
+    press(&mut app, &backend, KeyCode::Esc).await;
+    type_keys(&mut app, &backend, "u").await;
+    assert_eq!(app.composer.text(), "");
+}
+
+#[tokio::test]
+async fn command_line_flags_are_never_saved_to_the_config_file() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    let dir = std::env::temp_dir().join(format!("xagy-flags-test-{}", std::process::id()));
+    let path = dir.join("config.toml");
+    app.config_save_path = Some(path.clone());
+
+    let file = Config::default();
+    app.config.backend.dangerously_skip_permissions = true;
+    app.config.backend.command = "other-agent".to_string();
+    app.config.ui.sidebar_open = false;
+    app.config.theme.glass = false;
+    app.config_before_flags = Some((file, app.config.clone()));
+
+    app.toggle_vim_mode();
+    let saved = Config::load_from(&path).unwrap();
+    assert!(saved.ui.vim_mode && saved.ui.sidebar_open && saved.theme.glass);
+    assert!(!saved.backend.dangerously_skip_permissions);
+    assert_eq!(saved.backend.command, "agy");
+    assert!(app.config.backend.dangerously_skip_permissions);
+    std::fs::remove_dir_all(dir).unwrap();
+}

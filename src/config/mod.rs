@@ -398,7 +398,7 @@ sandbox = false
 mode = "dark"
 # Built-in preset when mode = "dark": "ocean-blue" (default), "tokyo-night", "catppuccin", "nord", "glacial-mint", "rose-pine", "gruvbox", "emerald"
 preset = "ocean-blue"
-# Transparent glass background by default ([g] / Ctrl+G toggles solid dark mode)
+# Transparent glass background by default (Ctrl+G toggles solid dark mode)
 glass = true
 # Accent watcher source when mode = "watcher": "caelestia", "matugen", or "pywal"
 watcher_source = "caelestia"
@@ -409,8 +409,6 @@ watcher_source = "caelestia"
 # Right sidebar is open by default (toggled with [Tab], auto-hides on narrow terminals)
 sidebar_open = true
 sidebar_width_percent = 32
-# Minimalist Braille Harmonic Pulse visualizer: "mini" (sidebar slot), "full", or "off" ([v] cycles)
-visualizer = "mini"
 expand_thinking_by_default = false
 diff_style = "unified"
 show_line_numbers = true

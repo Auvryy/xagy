@@ -257,6 +257,8 @@ pub struct ComposerState {
     pub col: usize,
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
+    /// What was being written before ↑ recalled an older prompt.
+    pub history_draft: String,
     pub file_popup: PopupState,
     pub cmd_popup: PopupState,
     pub images: Vec<ImageAttachment>,
@@ -272,6 +274,7 @@ impl Default for ComposerState {
             col: 0,
             history: Vec::new(),
             history_idx: None,
+            history_draft: String::new(),
             file_popup: PopupState::default(),
             cmd_popup: PopupState::default(),
             images: Vec::new(),
@@ -299,10 +302,17 @@ impl ComposerState {
         self.row = 0;
         self.col = 0;
         self.history_idx = None;
+        self.history_draft.clear();
         self.file_popup.active = false;
         self.cmd_popup.active = false;
         self.images.clear();
         self.vim.on_clear();
+    }
+
+    pub fn set_text(&mut self, text: &str) {
+        self.lines = text.split('\n').map(str::to_string).collect();
+        self.row = 0;
+        self.col = self.lines[0].chars().count();
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -607,6 +617,8 @@ pub struct AppState {
     pub preview_remove_rect: Option<Rect>,
     pub preview_close_rect: Option<Rect>,
     pub config_save_path: Option<std::path::PathBuf>,
+    /// Config as read from the file, and after command line flags were applied.
+    pub config_before_flags: Option<(Config, Config)>,
     pub theme_watcher_dirty: bool,
     pub theme_picker_pane: ThemePickerPane,
     pub theme_picker_category: usize,
@@ -728,6 +740,7 @@ impl AppState {
             preview_remove_rect: None,
             preview_close_rect: None,
             config_save_path: Some(Config::config_path()),
+            config_before_flags: None,
             theme_watcher_dirty: false,
             theme_picker_pane: ThemePickerPane::Left,
             theme_picker_category: 0,
@@ -855,8 +868,23 @@ impl AppState {
 
     pub fn save_config(&self) {
         if let Some(ref p) = self.config_save_path {
-            let _ = self.config.save_to(p);
+            let _ = self.config_to_save().save_to(p);
         }
+    }
+
+    /// The config without command line flags: those apply to one run only. Saving them could,
+    /// for example, skip permission prompts forever.
+    fn config_to_save(&self) -> Config {
+        let mut out = self.config.clone();
+        if let Some((file, launched)) = &self.config_before_flags {
+            out.backend = file.backend.clone();
+            out.ui.sidebar_open = file.ui.sidebar_open;
+            out.ui.visualizer = file.ui.visualizer;
+            if out.theme == launched.theme {
+                out.theme = file.theme.clone();
+            }
+        }
+        out
     }
 
     pub fn cycle_theme_mode(&mut self) {
