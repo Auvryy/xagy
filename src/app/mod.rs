@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod activity;
 pub mod agy_data;
 pub mod agy_settings;
 pub mod commands;

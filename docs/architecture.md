@@ -47,6 +47,7 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/app/speed.rs` | Tokens per second |
 | `src/app/commands.rs` | List of slash commands |
 | `src/app/run_command.rs` | What the slash commands do, `/btw` |
+| `src/app/activity.rs` | Counts the messages of each day from agy's saved conversations |
 | `src/app/session_list.rs` | Favorites and times in the session list |
 | `src/app/delete_sessions.rs` | Deleting conversations from the session list |
 | `src/app/question.rs` | Answering questions from agy |
@@ -73,6 +74,7 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/ui/requests.rs` | Permission dialog |
 | `src/ui/modals.rs` | The other dialogs |
 | `src/ui/welcome.rs` | Welcome screen with the logo |
+| `src/ui/activity.rs` | Activity graph on the welcome screen |
 | `src/ui/clipboard.rs` | Clipboard, image decoding, Kitty graphics output |
 | `tests/tui_tests.rs` | Interface tests |
 

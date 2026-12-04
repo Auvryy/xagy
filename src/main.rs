@@ -197,9 +197,6 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     if let Some(mode) = cli.theme {
         config.theme.mode = mode;
     }
-    if cli.no_sidebar {
-        config.ui.sidebar_open = false;
-    }
     if cli.solid {
         config.theme.glass = false;
     }
@@ -287,6 +284,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     };
 
     let mut app = AppState::new(config.clone(), cwd_str.clone());
+    app.sidebar_open &= !cli.no_sidebar;
     app.extra_dirs = extra_dirs;
     app.start_mode = cli.mode;
     app.config_before_flags = Some((file_config, config));

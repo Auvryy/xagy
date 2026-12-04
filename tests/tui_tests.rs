@@ -33,6 +33,8 @@ async fn setup_demo_app() -> (
         .unwrap();
 
     let mut app = AppState::new(Config::default(), "/tmp".to_string());
+    assert!(!app.sidebar_open);
+    app.sidebar_open = true; // most tests look at the panels
     app.is_demo = true;
     app.orch_settings_path = None;
     app.agy_settings = AgySettings::load(None, None);
@@ -327,7 +329,7 @@ async fn empty_session_renders_minimal_welcome_across_sizes() {
             screen.matches(['▀', '▄', '█']).count() == 82,
             "logo missing on {w}x{h}"
         );
-        assert!(screen.contains("the lighter way to use agy"));
+        assert!(screen.contains("an alternative TUI for agy"));
         let buf = term.backend().buffer();
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
@@ -2083,10 +2085,10 @@ async fn command_line_flags_are_never_saved_to_the_config_file() {
     let file = Config::default();
     app.config.backend.dangerously_skip_permissions = true;
     app.config.backend.command = "other-agent".to_string();
-    app.config.ui.sidebar_open = false;
     app.config.theme.glass = false;
     app.config_before_flags = Some((file, app.config.clone()));
 
+    app.config.ui.sidebar_open = true; // as Settings does it
     app.toggle_vim_mode();
     let saved = Config::load_from(&path).unwrap();
     assert!(saved.ui.vim_mode && saved.ui.sidebar_open && saved.theme.glass);
@@ -2987,4 +2989,46 @@ async fn an_own_command_is_set_and_removed_in_the_status_line() {
     press(&mut app, &backend, KeyCode::Enter).await;
     assert!(app.config.ui.status_command.is_empty());
     assert!(!app.config.ui.status_line.contains(&"script".to_string()));
+}
+
+#[tokio::test]
+async fn the_start_screen_has_a_tab_chip_and_the_activity_graph() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.turns.clear();
+    app.sidebar_open = false;
+    assert!(!draw(&mut app).contains("active day"));
+    let today = chrono::Local::now().date_naive();
+    app.activity.days = [(today, 3), (today - chrono::Days::new(2), 1200)].into();
+    let screen = draw(&mut app);
+    assert!(screen.contains("2 active days · 1,203 messages in the last year"));
+    assert!(
+        screen.contains("■") && screen.contains("Mon") && screen.contains("past conversations")
+    );
+
+    // The chip opens the panels with a click, and Tab closes and opens them
+    let chip = app.tab_chip_rect.unwrap();
+    assert_eq!(chip.right(), 130);
+    click(&mut app, &backend, chip.x, chip.y + 1).await;
+    draw(&mut app);
+    assert!(app.sidebar_open && app.tab_chip_rect.is_none());
+    press(&mut app, &backend, KeyCode::Tab).await;
+    draw(&mut app);
+    assert!(!app.sidebar_open && app.tab_chip_rect.is_some());
+
+    // Gone once there is a chat
+    app.push_user_turn("hi".into());
+    let screen = draw(&mut app);
+    assert!(app.tab_chip_rect.is_none() && !screen.contains("active day"));
+
+    // Every size, with a graph, one line, or neither
+    app.turns.clear();
+    for (w, h) in [(24, 8), (60, 24), (80, 24), (80, 40), (100, 30), (250, 70)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    }
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(app.tab_chip_rect.is_none());
+    press(&mut app, &backend, KeyCode::Tab).await;
+    assert!(!app.sidebar_open && app.toast.is_some());
 }

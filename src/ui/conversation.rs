@@ -89,7 +89,15 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
     if app.turns.is_empty() {
         app.conv_max_scroll = 0;
         app.conv_scroll = 0;
-        render_welcome(area, frame.buffer_mut(), &app.config.keys, &app.palette);
+        app.refresh_activity();
+        let days = &app.activity.days;
+        render_welcome(
+            area,
+            frame.buffer_mut(),
+            &app.config.keys,
+            days,
+            &app.palette,
+        );
         return;
     }
 

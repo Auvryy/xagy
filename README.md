@@ -19,6 +19,7 @@
 - **Chat.** Separate blocks for prompts, thinking and answers. Code blocks have syntax highlighting and a copy key.
 - **Status.** A line under the chat shows `Thinking`, `Running tool` or `Writing` while agy works. `Esc` interrupts it.
 - **Side panels.** Thinking, tools, changed files and live activity.
+- **Activity graph.** The start screen shows on which days you used agy, and how much.
 - **Diff view.** File changes, unified or side by side.
 - **Shell commands.** `!command` runs in the folder shown above the prompt. `!cd` changes it.
 - **Past conversations.** `/resume` searches them, keeps your favorites on top and deletes old ones.
@@ -97,7 +98,7 @@ Commands, settings, skills and past conversations from `agy` work in xagy, so yo
 | `/` and `@` | Command menu / file picker |
 | `Esc` while scrolled up | Jump to the bottom |
 | `Esc` while agy works | Interrupt (press twice in vim mode) |
-| `Tab` | Show or hide the side panels |
+| `Tab` | Show or hide the side panels (closed at the start) |
 | `Alt+1` / `Alt+2` | Show or hide Thinking / Live Activity |
 | `Ctrl+P` | Resume a past conversation |
 | `Alt+M` | Choose the model |

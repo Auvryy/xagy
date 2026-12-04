@@ -1579,6 +1579,10 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             if app.modal != ActiveModal::None {
                 return;
             }
+            if app.tab_chip_rect.is_some_and(hit) {
+                app.toggle_sidebar();
+                return;
+            }
             if app.jump_rect.is_some_and(hit) {
                 app.jump_to_bottom();
                 return;

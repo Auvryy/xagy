@@ -39,6 +39,7 @@ use crate::markdown::Join;
 use crate::theme::ThemePalette;
 use crate::ui::clipboard::ImageAttachment;
 use crate::ui::diff_inspector::DiffRows;
+use crate::ui::layout::SIDEBAR_MIN_WIDTH;
 
 const BTW_TITLE: &str = "Side question";
 
@@ -865,6 +866,9 @@ pub struct AppState {
     pub shell_previous_cwd: Option<String>,
     /// Output of `!commands`, added to the next prompt.
     pub shell_context: String,
+    pub activity: super::activity::Activity,
+    /// The "Tab" chip at the right edge.
+    pub tab_chip_rect: Option<Rect>,
     pub status_script: super::status_script::Script,
     pub title_script: super::status_script::Script,
     pub extra_dirs: Vec<String>,
@@ -1047,6 +1051,8 @@ impl AppState {
             shell_cwd: cwd,
             shell_previous_cwd: None,
             shell_context: String::new(),
+            activity: Default::default(),
+            tab_chip_rect: None,
             status_script: Default::default(),
             title_script: Default::default(),
             extra_dirs: Vec::new(),
@@ -1546,7 +1552,6 @@ impl AppState {
         let mut out = self.config.clone();
         if let Some((file, launched)) = &self.config_before_flags {
             out.backend = file.backend.clone();
-            out.ui.sidebar_open = file.ui.sidebar_open;
             if out.theme == launched.theme {
                 out.theme = file.theme.clone();
             }
@@ -1880,6 +1885,14 @@ impl AppState {
 
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_open = !self.sidebar_open;
+        let width = self.screen.area.width;
+        if self.sidebar_open && (1..SIDEBAR_MIN_WIDTH).contains(&width) {
+            self.sidebar_open = false;
+            self.set_toast(format!(
+                "The side panels need a window of {SIDEBAR_MIN_WIDTH} columns"
+            ));
+            return;
+        }
         if self.sidebar_open && !self.show_inspector && !self.show_activity {
             self.show_inspector = true;
             self.show_activity = true;

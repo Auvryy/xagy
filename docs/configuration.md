@@ -10,6 +10,7 @@ This page covers the config file, themes, command-line flags, and the files xagy
 - [Command-line flags](#command-line-flags)
 - [Settings changed inside the app](#settings-changed-inside-the-app)
 - [Files xagy reads and writes](#files-xagy-reads-and-writes)
+- [Activity graph](#activity-graph)
 - [Terminal notes](#terminal-notes)
 
 ## Config file
@@ -58,7 +59,7 @@ watcher_source = "caelestia"  # "caelestia", "matugen" or "pywal"
 # watcher_path = "/path/to/colors.json"
 
 [ui]
-sidebar_open = true
+sidebar_open = false
 sidebar_width_percent = 32    # 24 to 40
 expand_thinking_by_default = false
 diff_style = "unified"        # "unified" or "split"
@@ -103,7 +104,7 @@ The last two only pass a flag to the agent. xagy does not approve tools or creat
 
 | Key | Type | Default | Allowed values | Meaning |
 | :--- | :--- | :--- | :--- | :--- |
-| `sidebar_open` | boolean | `true` | `true`, `false` | Show the side panels at startup. They need [96 columns](#terminal-width). |
+| `sidebar_open` | boolean | `false` | `true`, `false` | Show the side panels at startup. They need [96 columns](#terminal-width). |
 | `sidebar_width_percent` | integer | `32` | `24` to `40` | Width of the side panels. Values outside the range are moved to the nearest limit. |
 | `expand_thinking_by_default` | boolean | `false` | `true`, `false` | Show thinking blocks in the chat expanded. |
 | `diff_style` | string | `"unified"` | `"unified"`, `"split"` | Diff layout at startup. |
@@ -307,6 +308,7 @@ Press `Alt+S` or type `/settings`. Use `Up` and `Down` to select, and `Left`, `R
 | Glass or solid | Yes | `config.toml` |
 | Vim mode, also `/vim` | Yes | `config.toml` |
 | Diff style in Settings | Yes | `config.toml` |
+| Side panels at the start | Yes | `config.toml` |
 | Code line numbers | Yes | `config.toml` |
 | Diff style with `s` in the diff view | No | This run only |
 | Side panels (`Tab`, `Alt+1`, `Alt+2`) | No | This run only |
@@ -335,6 +337,8 @@ Paths are for Linux. On macOS, the first three files are in `~/Library/Applicati
 | `~/.config/xagy/favorites.json` | When opening the session list | When you add or remove a favorite | Favorite conversations |
 | `~/.gemini/antigravity-cli/settings.json` | At startup, in Settings, in the model picker, and when restoring the model | When you choose a model or change an agy setting | agy's own settings |
 | `~/.cache/xagy/agy-settings-schema.json` | In Settings | By `r` in Settings | List of agy settings from Google |
+| `~/.gemini/antigravity-cli/brain/` | On the start screen | Never | Times of your messages, for the [activity graph](#activity-graph) |
+| `~/.cache/xagy/activity.json` | On the start screen | When there are new messages | The same times, so they are not read again |
 | caelestia, matugen or pywal color file | In `watcher` mode and in the theme picker | Never | Accent colors |
 | `~/.config/matugen/config.toml` | When looking for the matugen file | Never | Finds template output paths |
 | `~/.gemini/config/config.json` | By `/permissions` and "Always allow" | When you change a rule | Permission rules for all projects |
@@ -346,6 +350,12 @@ In agy's `settings.json`, xagy changes only the setting you change and keeps the
 `--demo` reads and writes none of agy's files, and saves no settings.
 
 The `@` picker skips hidden files and files ignored by Git. It looks up to 8 levels deep and lists up to 8000 files. The agent reads and edits files itself, and stores the conversations.
+
+## Activity graph
+
+The start screen shows a square for each day of the last year. Brighter squares are days with more messages. xagy counts the messages you sent in the conversations agy has saved on this computer, also those you had in `agy` itself. Deleted conversations do not count. A small window shows only the totals.
+
+The times of the messages are kept in `xagy/activity.json` in your cache folder, so the next start is fast. The file holds no text from your chats, and you can delete it at any time.
 
 ## Terminal notes
 

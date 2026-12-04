@@ -1,10 +1,13 @@
+use chrono::Local;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::app::activity::Days;
 use crate::app::keymap::{Keys, with_current_keys};
 use crate::theme::ThemePalette;
 use crate::theme::contrast::lerp_rgb;
+use crate::ui::activity;
 use crate::ui::modals::{put_str, text_width};
 
 // Block letters, two shaded pixels per cell. The A keeps its flat top and crossbar on purpose:
@@ -50,7 +53,7 @@ const X_ANSI: [Color; 6] = [
     Color::Blue,
 ];
 
-const TAGLINE: &str = "the lighter way to use agy";
+const TAGLINE: &str = "an alternative TUI for agy";
 
 /// Blending opposite hues gives grey; restore brightness and saturation, keeping the hue.
 fn vivid((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
@@ -132,7 +135,13 @@ fn put_pixels(
 }
 
 /// Opening screen: logo, tagline and a few shortcuts, centred over transparent glass.
-pub fn render_welcome(area: Rect, buf: &mut Buffer, keys: &Keys, palette: &ThemePalette) {
+pub fn render_welcome(
+    area: Rect,
+    buf: &mut Buffer,
+    keys: &Keys,
+    days: &Days,
+    palette: &ThemePalette,
+) {
     if area.width < 28 || area.height < 10 {
         return;
     }
@@ -140,9 +149,20 @@ pub fn render_welcome(area: Rect, buf: &mut Buffer, keys: &Keys, palette: &Theme
     let bg = palette.bg_base;
     let centered = |w: u16| area.x + area.width.saturating_sub(w) / 2;
 
+    // The graph and a gap. If there is no room for it, one line has to do.
+    const FULL: u16 = activity::HEIGHT + 1;
+    let today = Local::now().date_naive();
+    let room = |h: u16| area.height >= LOGO_H + 8 + h;
+    let graph_h = match () {
+        () if days.is_empty() => 0,
+        () if room(FULL) && area.width >= 60 => FULL,
+        () if room(2) => 2,
+        () => 0,
+    };
+
     let sub_y = if area.width >= LOGO_W + 4 && area.height >= LOGO_H + 8 {
         // Logo, gap, tagline, gap, three shortcut lines
-        let top = area.y + (area.height - (LOGO_H + 6)) / 2;
+        let top = area.y + (area.height - (LOGO_H + 6 + graph_h)) / 2;
         let x = centered(LOGO_W);
         for (i, (x_row, agy_row)) in LOGO_X.iter().zip(LOGO_AGY).enumerate() {
             let y = top + i as u16;
@@ -170,12 +190,32 @@ pub fn render_welcome(area: Rect, buf: &mut Buffer, keys: &Keys, palette: &Theme
     let tag_style = style.fg(palette.accent_primary);
     put_str(buf, tag_x, sub_y, TAGLINE, tag_style, 28);
 
+    let graph = Rect {
+        y: sub_y + 2,
+        height: graph_h,
+        ..area
+    };
+    if graph_h == FULL {
+        activity::render(graph, buf, days, today, palette);
+    } else if graph_h > 0 {
+        let line = activity::summary(days, today);
+        let w = text_width(&line).min(area.width);
+        put_str(
+            buf,
+            centered(w),
+            graph.y,
+            &line,
+            style.fg(palette.fg_muted),
+            w,
+        );
+    }
+
     let lines = [
         "@  add a file   ·   /  commands   ·   !  run a command",
         "Ctrl+P  past conversations   ·   Alt+M  model",
         "Ctrl+V  attach an image   ·   /help  all keys",
     ];
-    for (y, line) in (sub_y + 2..area.bottom().saturating_sub(1)).zip(lines) {
+    for (y, line) in (sub_y + 2 + graph_h..area.bottom().saturating_sub(1)).zip(lines) {
         let line = with_current_keys(keys, line);
         let width = text_width(&line);
         if width <= area.width {

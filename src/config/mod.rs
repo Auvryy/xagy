@@ -299,7 +299,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            sidebar_open: true,
+            sidebar_open: false,
             sidebar_width_percent: 32,
             expand_thinking_by_default: false,
             diff_style: DiffStyle::Unified,
@@ -420,8 +420,8 @@ watcher_source = "caelestia"
 # watcher_path = "/home/user/.local/state/caelestia/scheme.json"
 
 [ui]
-# Right sidebar is open by default (toggled with [Tab], auto-hides on narrow terminals)
-sidebar_open = true
+# Show the side panels at the start (Tab shows or hides them at any time)
+sidebar_open = false
 sidebar_width_percent = 32
 expand_thinking_by_default = false
 diff_style = "unified"
@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(parsed.backend.command, "agy");
         assert_eq!(parsed.theme.mode, ThemeMode::Dark);
         assert_eq!(parsed.theme.preset, ThemePreset::OceanBlue);
-        assert!(parsed.ui.sidebar_open);
+        assert!(!parsed.ui.sidebar_open);
         assert_eq!(parsed.ui.diff_style, DiffStyle::Unified);
         assert!(!parsed.ui.vim_mode);
     }
@@ -463,7 +463,7 @@ mod tests {
     fn missing_config_returns_default() {
         let cfg = Config::load_from(Path::new("/nonexistent/xagy/config.toml")).unwrap();
         assert_eq!(cfg.backend.command, "agy");
-        assert!(cfg.ui.sidebar_open);
+        assert!(!cfg.ui.sidebar_open);
     }
 
     #[test]

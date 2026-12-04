@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod clipboard;
 pub mod composer;
 pub mod conversation;

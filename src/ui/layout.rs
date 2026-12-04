@@ -34,6 +34,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     app.refresh_branch();
     status_script::refresh(app);
     app.jump_rect = None;
+    app.tab_chip_rect = None;
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);
@@ -100,6 +101,13 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
         }
         app.main_pane_rect = root[2];
         app.sidebar_rect = None;
+        if app.turns.is_empty()
+            && !app.sidebar_open
+            && !app.diff_inspector_open
+            && root[2].width >= SIDEBAR_MIN_WIDTH
+        {
+            app.tab_chip_rect = render_tab_chip(root[2], frame.buffer_mut(), &app.palette);
+        }
         None
     };
 
@@ -233,4 +241,24 @@ pub fn render_sleek_scrollbar(
         );
 
     frame.render_stateful_widget(scrollbar, area, &mut state);
+}
+
+/// A handle at the right edge: the side panels are there, and Tab or a click opens them.
+fn render_tab_chip(area: Rect, buf: &mut Buffer, p: &ThemePalette) -> Option<Rect> {
+    let rows = ["╭─", "│T", "│a", "│b", "╰─"];
+    let height = rows.len() as u16;
+    if area.height < height {
+        return None;
+    }
+    let chip = Rect {
+        x: area.right() - 2,
+        y: area.y + (area.height - height) / 2,
+        width: 2,
+        height,
+    };
+    let style = Style::default().fg(p.accent_primary).bg(p.bg_base);
+    for (y, row) in (chip.y..).zip(rows) {
+        buf.set_string(chip.x, y, row, style);
+    }
+    Some(chip)
 }

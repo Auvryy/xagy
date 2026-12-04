@@ -49,6 +49,12 @@ fn panel(app: &AppState) -> Panel {
             "Show the terminal's own background (Ctrl+G)",
         ),
         (
+            "panels",
+            "Side panels at the start",
+            on_off(ui.sidebar_open),
+            "Tab shows or hides them at any time",
+        ),
+        (
             "diff",
             "Diff style",
             ui.diff_style.label(),
@@ -116,6 +122,10 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: Option<&str>) -> bool {
             return true;
         }
         Some("glass") => app.toggle_glass(),
+        Some("panels") => {
+            app.config.ui.sidebar_open = !app.config.ui.sidebar_open;
+            app.save_config();
+        }
         Some("diff") => {
             app.diff_style = app.diff_style.toggle();
             app.config.ui.diff_style = app.diff_style;
