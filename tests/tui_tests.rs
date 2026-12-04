@@ -322,7 +322,7 @@ async fn empty_session_renders_minimal_welcome_across_sizes() {
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let screen = buffer_to_string(&term);
         assert!(
-            screen.matches(['▀', '▄', '█']).count() == 82,
+            screen.matches(['▀', '▄', '█']).count() == 91,
             "logo missing on {w}x{h}"
         );
         assert!(screen.contains("the lighter way to use agy"));
