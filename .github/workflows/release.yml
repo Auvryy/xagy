@@ -84,7 +84,7 @@ jobs:
         run: |
           cd dist
           test "$(ls *.sha256 | wc -l)" = 5
-          cat *.sha256 | sha256sum -c
+          cat *.sha256 | tr -d '\r' | sha256sum -c
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
