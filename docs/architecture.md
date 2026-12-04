@@ -106,7 +106,7 @@ A timer tick sets `dirty` only while animating or when a toast has expired, so a
 
 **Kitty images.** Drawing code does not write images. It adds entries to `AppState::kitty_placements`. After the frame, the loop compares ids and positions with the last ones. If they changed, or after a resize, it clears all images and sends them again. `supports_kitty_graphics()` checks environment variables for Kitty, Ghostty and WezTerm. Other terminals get half-block characters.
 
-**Waiting in handlers.** Key handlers are async and the loop waits for them. `start_prompt` and `cancel` return at once, but `session/list`, `session/load`, `session/new`, `session/set_model` and `session/set_mode` block the interface until agy answers. Run slow work in a task and report through `ui_tx`, as `trigger_usage_fetch` does.
+**Waiting in handlers.** Key handlers are async and the loop waits for them. `start_prompt` and `cancel` return at once, but `session/list`, `session/load`, `session/new`, `session/set_model` and `session/set_mode` block the interface until agy answers. Run slow work in a task and report through `ui_tx`, as `AppState::refresh_usage` does.
 
 **Jobs.** Work that needs the normal terminal, such as opening agy or an editor, or a new connection, is put in `AppState::job`. The loop then drops the `EventStream`, restores the terminal, runs `run_job` and sets everything up again. Do not call `Terminal::clear` after that: it asks for the cursor position, which fails right after an `EventStream` was dropped.
 

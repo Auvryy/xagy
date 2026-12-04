@@ -71,7 +71,7 @@ xagy sends an empty `mcpServers` list. MCP servers configured in agy are agy's o
       "auth": { "terminal": true },
       "elicitation": { "form": {} }
     },
-    "clientInfo": { "name": "xagy", "version": "0.1.0" }
+    "clientInfo": { "name": "xagy", "version": "<version of xagy>" }
   }
 }
 ```
@@ -198,7 +198,7 @@ Choosing an option sends its `optionId`:
 { "jsonrpc": "2.0", "id": 12, "result": { "outcome": { "outcome": "cancelled" } } }
 ```
 
-The response reuses the `id` from agy exactly as it came. The options are shown in the order and with the names agy sends. xagy never answers by itself. `--dangerously-skip-permissions` is passed on to agy.
+The response reuses the `id` from agy exactly as it came. The options are shown in the order and with the names agy sends. xagy never answers by itself. If agy offers no "always" option, xagy can add one for simple commands: it saves a permission rule in agy and allows the request. `--dangerously-skip-permissions` is passed on to agy.
 
 ## Questions
 
@@ -260,14 +260,15 @@ Observed in the `initialize` result of agy 1.5.23:
 Some features bypass the protocol (`src/app/agy_data.rs`, `src/app/models.rs`):
 
 - `/usage` calls `RetrieveUserQuotaSummary` on agy's local server. If that fails, it runs `agy usage --json`, which takes seconds. Both also happen at startup, and after a turn if the data is more than 5 seconds old.
+- `/rename`, `/rewind`, `/artifact`, `/projects`, the background commands in `/tasks` and voice input also use agy's local server (`src/acp/agy_api.rs`). It listens on `127.0.0.1` and only accepts requests with a token that xagy makes at each start. Google does not document it.
 - `/mcp`, `/plugins`, `/agents` and `/changelog` run the `agy` command with that name.
-- `/agy` and commands that only agy's own screen has run `agy --conversation <id>` in the terminal.
+- `/agy` runs `agy --conversation <id>` in the terminal.
 - Deleting in the session list runs `agy conversations clean`. If one ID is unknown, agy deletes none, so xagy leaves that one out and tries again. A running `agy acp` keeps listing deleted sessions it had open, so xagy hides them.
 - agy saves a session as soon as it is opened. xagy deletes the ones it opened but never sent a message to, when it leaves them and when it ends, also if the terminal window is closed.
 - After `/btw`, `agy conversations clean --yes <id>` removes the copy that was made for it.
 - `/settings` and the model picker read and write `~/.gemini/antigravity-cli/settings.json`.
 
-These always use the `agy` binary and its settings file, even if `[backend] command` names another agent.
+The commands and the settings file are those of `agy`, even if `[backend] command` names another agent. xagy then does not delete unused sessions by itself.
 
 ## Checking a new agy version
 

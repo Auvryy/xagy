@@ -167,8 +167,7 @@ fn parse_usage(data: &Value) -> Option<UsageData> {
 
 pub fn mock_usage_data() -> UsageData {
     UsageData {
-        description: "Demo quota overview (live account quota is fetched from `agy usage --json`)."
-            .to_string(),
+        description: "Made-up numbers for the demo.".to_string(),
         groups: vec![
             QuotaGroup {
                 name: "Gemini Models".to_string(),

@@ -328,7 +328,7 @@ The saved model is used for new sessions at startup and with `/new`. It is not a
 
 ## Files xagy reads and writes
 
-Paths are for Linux. On macOS, the first three files are in `~/Library/Application Support/xagy/`.
+Paths are for Linux. Files in `~/.config/xagy` are in `~/Library/Application Support/xagy` on macOS and `%APPDATA%\xagy` on Windows. Files in `~/.cache/xagy` are in `~/Library/Caches/xagy` and `%LOCALAPPDATA%\xagy`.
 
 | File | Read | Written | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -337,19 +337,22 @@ Paths are for Linux. On macOS, the first three files are in `~/Library/Applicati
 | `~/.config/xagy/favorites.json` | When opening the session list | When you add or remove a favorite | Favorite conversations |
 | `~/.gemini/antigravity-cli/settings.json` | At startup, in Settings, in the model picker, and when restoring the model | When you choose a model or change an agy setting | agy's own settings |
 | `~/.cache/xagy/agy-settings-schema.json` | In Settings | By `r` in Settings | List of agy settings from Google |
-| `~/.gemini/antigravity-cli/brain/` | On the start screen | Never | Times of your messages, for the [activity graph](#activity-graph) |
+| `~/.gemini/antigravity-cli/brain/` | On the start screen | When a conversation is deleted, its folder here is removed too | Times of your messages, for the [activity graph](#activity-graph) |
+| `~/.gemini/antigravity-cli/log/` | When xagy needs agy's local server | Never by xagy | The port of the server |
 | `~/.cache/xagy/activity.json` | On the start screen | When there are new messages | The same times, so they are not read again |
 | caelestia, matugen or pywal color file | In `watcher` mode and in the theme picker | Never | Accent colors |
 | `~/.config/matugen/config.toml` | When looking for the matugen file | Never | Finds template output paths |
 | `~/.gemini/config/config.json` | By `/permissions` and "Always allow" | When you change a rule | Permission rules for all projects |
-| `~/.gemini/config/hooks.json`, `.agents/hooks.json` | By `/hooks` | When you turn a hook on or off | Hooks |
+| `~/.gemini/config/hooks.json`, `.agents/hooks.json` | By `/hooks` | When you turn a hook on or off, or create the file there | Hooks |
 | Files in the working folder | File names for `@`, contents for `/codesearch` | Never | The `@` file picker and the search |
 
 In agy's `settings.json`, xagy changes only the setting you change and keeps the rest. If the file is not valid JSON, xagy leaves it alone and says so.
 
 `--demo` reads and writes none of agy's files, and saves no settings.
 
-The `@` picker skips hidden files and files ignored by Git. It looks up to 8 levels deep and lists up to 8000 files. The agent reads and edits files itself, and stores the conversations.
+The `@` picker skips hidden files and files ignored by Git. It looks up to 8 levels deep and lists up to 8000 files. The agent reads and edits files itself, and stores the conversations. Deleting one in `/resume` runs `agy conversations clean`.
+
+Prompts you write with `Alt+E` are in a temporary file while the editor is open.
 
 ## Activity graph
 

@@ -1,8 +1,23 @@
 # agy features in xagy
 
-xagy runs your installed `agy`, so models, tools, MCP servers, plugins, skills, hooks, rules, permissions and chat history are the same in both. This page lists what `agy` offers and where to find it in xagy. It was written for agy 1.5.23.
+xagy runs your installed `agy`, so both use the same models, tools, MCP servers, plugins, skills, hooks and chat history. This page lists what `agy` offers and where to find it in xagy. It was written for agy 1.5.23, and the changes in 1.5.24 were checked in its changelog.
 
-Everything below works inside xagy. `/agy` opens the same conversation in `agy` if you want to see it there. Type `/exit` to come back.
+"Same" means that the command does the same job. It can look different.
+
+`/agy` opens the same conversation in `agy`. Type `/exit` to come back.
+
+## What is missing or different
+
+- **Print mode** (`agy -p`) and its options. Use `agy` for scripts.
+- **`--remote-agent`, `--project`, `--new-project`, `--settings` and `--remote-control`** as start options. `/projects` and `/remote-control` work inside xagy.
+- **Spoken conversation.** Voice input only turns speech into text.
+- **`/context`** shows the total, not the parts.
+- **`/theme`** changes the colors of xagy. The color schemes of agy do not apply here.
+- **Shortcuts.** xagy has its own. It does not read the ones you changed in agy.
+- **Permission rules in `settings.json`.** agy ignores them over the connection that xagy uses. Rules from `/permissions` count in both.
+- **New commands on agy's own screen** are missing until someone adds them to xagy.
+
+Voice input, changing the credits setting and turning on remote control were tested less than the rest.
 
 ## Commands
 
@@ -17,7 +32,7 @@ Everything below works inside xagy. `/agy` opens the same conversation in `agy` 
 | `/add-dir <folder>` | Same |
 | `/copy [n]` | Same. `/copy btw` copies the side answer. |
 | `/diff` | Same. Opens the diff view, or `git diff` if agy changed nothing. |
-| `/context` | Same. Shows the total, not the parts. |
+| `/context` | Shows the total, not the parts |
 | `/usage`, `/quota` | Same. Also `Alt+U`. |
 | `/config`, `/settings` | Same. Also `Alt+S`. |
 | `/thinking` | Same. Also the Thinking panel. |
@@ -31,19 +46,18 @@ Everything below works inside xagy. `/agy` opens the same conversation in `agy` 
 | `/artifact` | Read the plans agy wrote, comment on lines, approve |
 | `/codesearch [text]` | Search the workspace. `Enter` adds the place to the prompt. |
 | `/credits` | Show AI credits, and turn their use on or off |
-| `/feedback` | Opens a GitHub issue page for xagy or agy |
+| `/feedback` | Different: opens a GitHub issue page for xagy or agy |
 | `/hooks` | Turn hooks on or off, or edit the file |
-| `/keybindings` | Change xagy's shortcuts |
+| `/keybindings` | Different: changes xagy's shortcuts, not agy's |
 | `/permissions` | Choose what agy may do without asking, everywhere or in one project |
 | `/projects` | Create, rename, archive or delete projects, and start conversations in them |
 | `/remote-control` | Use agy on this computer from another device. It covers the whole computer, not only this conversation. |
 | `/rename [name]` | Rename the conversation |
 | `/rewind` | Go back to an earlier message, with or without the files |
+| `/theme` | Different: changes xagy's colors, not agy's |
 | `/statusline`, `/title` | Choose what the top line and the window title show. They can also show the output of your own command. |
 | `/tasks` | Running commands of you and agy, with their output. `x` stops one. |
 | `/voice` | Talk instead of typing. Also `Alt+V`. agy turns it into text, which you can change before you send it. |
-
-`/agy` opens the conversation in agy at any time.
 
 ## While agy works
 
@@ -75,8 +89,6 @@ Everything below works inside xagy. `/agy` opens the same conversation in `agy` 
 
 Press `e` there to open `settings.json` in your editor.
 
-Over the connection that xagy uses, agy ignores the permission rules in `settings.json`. Use `/permissions` instead. Those rules count in both.
-
 ## Command line
 
 | agy | xagy |
@@ -87,8 +99,8 @@ Over the connection that xagy uses, agy ignores the permission rules in `setting
 | `--sandbox`, `--dangerously-skip-permissions` | Same |
 | `-i <prompt>` | Same |
 | `-p <prompt>` (print and exit) | Use `agy -p`. It has no screen. |
-| `agy update` | Same command, or `/update` |
-| `agy mcp`, `agy plugin`, `agy conversations` | Same commands. Both programs see the changes. `/resume` can also delete conversations. |
+| `agy update` | Run `agy update`, or type `/update` in xagy |
+| `agy mcp`, `agy plugin`, `agy conversations` | Run them with `agy`. Both programs see the changes. `/resume` can also delete conversations. |
 
 ## When agy gets new features
 
@@ -103,4 +115,4 @@ Over the connection that xagy uses, agy ignores the permission rules in `setting
 
 A weekly job in this repository compares xagy with Google's published settings and commands, and opens an issue if something is new.
 
-Renaming, rewinding, plans, projects, background tasks and voice input use a local server that agy starts. Google does not document it, so a new agy can change it. If one of them stops working, update xagy. Chat does not depend on it.
+Renaming, rewinding, plans, projects, background tasks, voice input and the quota use a local server that agy starts. Google does not document it, so a new agy can change it. If one of them stops working, update xagy. If there is no update yet, use `/agy`, and please [open an issue](https://github.com/Auvryy/xagy/issues). Chat does not depend on it.

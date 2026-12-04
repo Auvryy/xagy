@@ -1415,7 +1415,7 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         String::new()
     };
-    let hdr_title = "Antigravity Account Quota (`agy usage`)";
+    let hdr_title = "Account quota of agy";
     put_str(
         buf,
         popup.x + 2,

@@ -1,6 +1,6 @@
 # Keybindings
 
-Every keyboard shortcut, mouse action and slash command in `xagy`.
+The keyboard shortcuts, mouse actions and slash commands of `xagy`.
 Type `/help` in the app for a short version.
 
 - [Everywhere](#everywhere)
@@ -342,6 +342,7 @@ Themes are previewed as you move.
 | Click a row in a panel | Select it. Click it again to open it |
 | Wheel in a menu, picker or settings | Move the selection |
 | Wheel in help or lists | Scroll |
+| Click the "Tab" chip on the start screen | Show the side panels |
 | Click "Jump to bottom" | Go to the end of the chat |
 | Click a conversation in the session list | Select it. Click it again to resume |
 | `Ctrl` and click a conversation | Select several for deleting |

@@ -15,22 +15,24 @@
 <p align="center">
   <img src="assets/demo.gif" alt="A prompt with an image in xagy: live thinking, tools, themes, the answer and the quota" width="1000">
   <br>
-  <sub>Shortened, and some parts are sped up.</sub>
+  <sub>Edited: parts are cut, sped up or slowed down. The answers take longer in real use.</sub>
 </p>
 
 `xagy` runs `agy acp` in the background and shows the conversation, tool calls and file changes in separate panels. It uses your existing `agy` login, models, MCP servers, skills and chat history.
+
+xagy is only an interface. agy and its models do the work, and xagy uses the same quota. It does not make the answers better or faster.
 
 ## Features
 
 - **Chat.** Separate blocks for prompts, thinking and answers. Code blocks have syntax highlighting and a copy key.
 - **Status.** A line under the chat shows `Thinking`, `Running tool` or `Writing` while agy works. `Esc` interrupts it.
 - **Side panels.** Thinking, tools, changed files and live activity.
-- **Activity graph.** The start screen shows on which days you used agy, and how much.
+- **Activity graph.** The start screen shows on which days you wrote to agy, and how much, from the chats saved on your computer.
 - **Diff view.** File changes, unified or side by side.
 - **Shell commands.** `!command` runs in the folder shown above the prompt. `!cd` changes it.
-- **Past conversations.** `/resume` searches them, keeps your favorites on top and deletes old ones.
+- **Past conversations.** `/resume` searches them and keeps your favorites on top. You can delete the ones you do not need.
 - **Prompt editor.** Multiple lines, undo, history, an `@file` picker, a `/` command menu, image attachments and voice input.
-- **agy's tools.** `/rewind`, `/permissions`, `/hooks`, `/tasks`, `/projects`, `/codesearch` and the others have their own panels.
+- **agy's tools.** `/rewind`, `/permissions`, `/hooks`, `/tasks`, `/projects`, `/codesearch` and some others have their own panels.
 - **Your own keys.** `/keybindings` changes the shortcuts.
 - **Vim mode.** Optional and off by default. Type `/vim` to turn it on.
 - **Mouse support.** Scroll and click menus, or drag to copy text.
@@ -38,7 +40,7 @@
 
 ## Install
 
-xagy works on Linux, macOS and Windows. It needs [agy](https://antigravity.google/docs/cli/install).
+xagy runs on Linux, macOS and Windows, and needs [agy](https://antigravity.google/docs/cli/install). The automated tests run on all three. Most of the real use so far was on Linux, so reports from macOS and Windows are welcome.
 
 **Linux and macOS**
 
@@ -91,7 +93,11 @@ xagy --help       # all options
 
 ## Coming from agy
 
-Commands, settings, skills and past conversations from `agy` work in xagy, so you do not have to open `agy`. See the [full list of agy features](docs/agy-features.md).
+Most commands and settings of `agy`, and your skills and past conversations, work in xagy. The [list of agy features](docs/agy-features.md) shows where to find them, and [what is missing or different](docs/agy-features.md#what-is-missing-or-different).
+
+`agy` stays installed, and you can use both. `/agy` opens the current conversation there.
+
+Google does not support xagy. Some commands, such as `/rename` and `/rewind`, use a part of agy that Google does not document, so an agy update can break them until xagy is updated.
 
 ## Essential keys
 
@@ -127,9 +133,13 @@ Type `/help` inside the app for the full list.
 - [Architecture and development](docs/architecture.md)
 - [How xagy talks to agy](docs/acp-protocol.md)
 
+## Privacy
+
+xagy has no telemetry. Your prompts go to `agy`, which sends them to Google, as it does without xagy. By default, xagy starts `agy` with `--disable-telemetry`. The only thing xagy itself gets from the internet is Google's list of agy settings, when you press `r` in `/settings`. [These files](docs/configuration.md#files-xagy-reads-and-writes) are read and written on your computer.
+
 ## Disclaimer
 
-`xagy` is an independent, unofficial client. It is not affiliated with, endorsed by or sponsored by Google. Google and Antigravity are trademarks of Google LLC.
+`xagy` is an independent, unofficial client. It is not affiliated with, endorsed by or sponsored by Google. Google, Gemini, Antigravity and other names belong to their owners.
 
 ## License
 

@@ -86,7 +86,7 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     add_dir: Vec<PathBuf>,
 
-    /// Run with an offline scripted demo backend (no `agy` subprocess required)
+    /// Try xagy with made-up answers, without agy
     #[arg(long)]
     demo: bool,
 
@@ -100,19 +100,19 @@ struct Cli {
     )]
     session: Option<String>,
 
-    /// Working directory for the ACP session (defaults to current directory)
+    /// Working folder (default: the current one)
     #[arg(long, value_name = "DIR")]
     cwd: Option<PathBuf>,
 
-    /// Override theme tier (dark, ansi, watcher)
+    /// Where the colors come from
     #[arg(long, value_enum)]
     theme: Option<ThemeMode>,
 
-    /// Start with the right sidebar closed
+    /// Start with the side panels closed
     #[arg(long)]
     no_sidebar: bool,
 
-    /// Override ACP backend binary (defaults to `agy`)
+    /// Program to start instead of `agy`
     #[arg(long, value_name = "CMD")]
     backend_cmd: Option<String>,
 
@@ -120,31 +120,31 @@ struct Cli {
     #[arg(long)]
     dangerously_skip_permissions: bool,
 
-    /// Run `agy acp` in sandbox mode
+    /// Pass --sandbox to the agent
     #[arg(long)]
     sandbox: bool,
 
-    /// Disable glass transparency (use solid deep-space void background)
+    /// Use a solid background instead of the terminal's own
     #[arg(long)]
     solid: bool,
 
-    /// Render a headless snapshot frame to stdout for visual inspection and exit
+    /// Print one frame of the demo as text and exit
     #[arg(long)]
     snapshot: bool,
 
-    /// Snapshot viewport width
+    /// Width for --snapshot
     #[arg(long, default_value_t = 130)]
     width: u16,
 
-    /// Snapshot viewport height
+    /// Height for --snapshot
     #[arg(long, default_value_t = 36)]
     height: u16,
 
-    /// Write default config to ~/.config/xagy/config.toml and exit
+    /// Create the config file with the defaults and exit
     #[arg(long)]
     init_config: bool,
 
-    /// Run a live headless ACP handshake smoke test (initialize -> list -> new -> close) and exit
+    /// Check the connection to the agent without sending a prompt, and exit
     #[arg(long)]
     smoke_test: bool,
 }

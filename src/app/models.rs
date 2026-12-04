@@ -199,14 +199,13 @@ pub fn resolve_orchestrator_model_id(orch_family: &ModelFamily, planner_family: 
         .unwrap_or_default()
 }
 
+/// What the level means. How fast or good a model is, only Google can say.
 pub fn effort_description(label: &str) -> &'static str {
     match label.trim().to_ascii_lowercase().as_str() {
-        "low" => "Fastest response and lowest latency for quick tasks",
-        "medium" | "med" => "Balanced speed and reasoning quality for most tasks",
-        "high" => "Deep reasoning for complex multi-file engineering",
-        "xhigh" | "extra" | "extra high" => {
-            "Maximum reasoning depth for hard architecture & debugging"
-        }
+        "low" => "The model thinks less before it answers",
+        "medium" | "med" => "Between low and high",
+        "high" => "The model thinks more, which takes longer and uses more quota",
+        "xhigh" | "extra" | "extra high" => "Even more thinking than high",
         _ => "",
     }
 }
@@ -235,31 +234,7 @@ pub struct ModelFamily {
     pub is_orchestrator: bool,
 }
 
-impl ModelFamily {
-    pub fn describe(&self, variant: &ModelVariant) -> String {
-        if self.is_orchestrator {
-            return match variant.label.to_ascii_lowercase().as_str() {
-                "neon" => {
-                    "Multi-agent orchestrator · Neon tier (fast parallel routing)".to_string()
-                }
-                "carbon" => {
-                    "Multi-agent orchestrator · Carbon tier (balanced planning)".to_string()
-                }
-                "argon" => "Multi-agent orchestrator · Argon tier (deepest synthesis)".to_string(),
-                _ => format!("Multi-agent orchestrator · {} tier", variant.label),
-            };
-        }
-        match variant.label.to_ascii_lowercase().as_str() {
-            "low" => "Fastest response & lowest latency for quick edits".to_string(),
-            "medium" | "med" => "Balanced speed and reasoning for everyday tasks".to_string(),
-            "high" => "Deep reasoning & complex multi-file coding".to_string(),
-            "xhigh" | "extra" | "extra high" => {
-                "Maximum reasoning depth for hard architecture & debugging".to_string()
-            }
-            _ => variant.model_id.clone(),
-        }
-    }
-}
+impl ModelFamily {}
 
 fn parse_family_and_variant(name: &str) -> (String, String) {
     let trimmed = name.trim();
