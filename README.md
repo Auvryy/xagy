@@ -12,6 +12,12 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
 </p>
 
+<p align="center">
+  <img src="assets/demo.gif" alt="A prompt with an image in xagy: live thinking, tools, themes, the answer and the quota" width="1000">
+  <br>
+  <sub>Shortened, and some parts are sped up.</sub>
+</p>
+
 `xagy` runs `agy acp` in the background and shows the conversation, tool calls and file changes in separate panels. It uses your existing `agy` login, models, MCP servers, skills and chat history.
 
 ## Features
