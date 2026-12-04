@@ -29,22 +29,18 @@
 
 ## Install
 
-xagy works on Linux, macOS and Windows. It needs [agy](https://antigravity.google/docs/cli/install), and [Rust](https://rustup.rs) to build it.
+xagy works on Linux, macOS and Windows. It needs [agy](https://antigravity.google/docs/cli/install).
 
 **Linux and macOS**
 
 ```bash
-git clone https://github.com/Auvryy/xagy
-cd xagy
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/Auvryy/xagy/main/install.sh | sh
 ```
 
 **Windows** (PowerShell)
 
 ```powershell
-git clone https://github.com/Auvryy/xagy
-cd xagy
-powershell -ExecutionPolicy Bypass -File install.ps1
+irm https://raw.githubusercontent.com/Auvryy/xagy/main/install.ps1 | iex
 ```
 
 Then open a terminal in your project and type:
@@ -55,15 +51,23 @@ xagy
 
 If you are not signed in to agy yet, xagy helps you do that first.
 
-### Update
+**Update:** run the install command again.
+
+**Uninstall:** delete `~/.local/bin/xagy`, or `%LOCALAPPDATA%\Programs\xagy` on Windows.
+
+You can also download an archive from the [releases](https://github.com/Auvryy/xagy/releases).
+
+### Build it yourself
+
+This needs [Rust](https://rustup.rs).
 
 ```bash
+git clone https://github.com/Auvryy/xagy
 cd xagy
-git pull
 ./install.sh   # Windows: powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-To uninstall, delete `~/.local/bin/xagy`, or `%LOCALAPPDATA%\Programs\xagy` on Windows.
+To update, run `git pull` and the install script again.
 
 ## Start
 

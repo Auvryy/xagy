@@ -59,7 +59,7 @@ If it happens again, run `agy update`, then look at the newest `acp-*.log` file 
 
 ## Something broke after an agy update
 
-1. Update xagy (see the [README](../README.md#update)).
+1. Update xagy (see the [README](../README.md#install)).
 2. If that does not help, type `/agy` to keep working in agy, and [open an issue](https://github.com/Auvryy/xagy/issues) with the output of `xagy doctor`.
 
 ## The config cannot be read

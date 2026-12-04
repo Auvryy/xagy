@@ -257,11 +257,11 @@ cargo run -- --smoke-test                        # handshake with the real agy, 
 
 `.github/workflows/release.yml` publishes a release when a tag starting with `v` is pushed. Changes to the file itself, or starting it by hand, only build the archives. It does not run the tests, so wait for CI first. To release:
 
-1. Set the new version in `Cargo.toml`, and `pkgver` in `packaging/arch/PKGBUILD`.
+1. Set the new version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and set `pkgver` in `packaging/arch/PKGBUILD`. Write `.github/release-notes.md`.
 2. Merge to `main` and wait for CI.
 3. Push the tag, for example `git tag v0.2.0 && git push origin v0.2.0`.
 
-The workflow builds for Linux (x86_64 and arm64, musl), macOS (Apple silicon and Intel) and Windows x86_64. It attaches an archive and a `.sha256` file for each to the GitHub release. The install scripts use them when they are not run from a clone.
+The workflow builds for Linux (x86_64 and arm64, musl), macOS (Apple silicon and Intel) and Windows x86_64. When all of them are ready, one job checks them and publishes the release with an archive and a `.sha256` file for each. The install scripts use them when they are not run from a clone.
 
 ### Arch package
 
