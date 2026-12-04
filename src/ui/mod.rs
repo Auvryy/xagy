@@ -5,6 +5,7 @@ pub mod diff_inspector;
 pub mod header;
 pub mod layout;
 pub mod modals;
+pub mod panel;
 pub mod sidebar;
 
 pub use layout::draw;

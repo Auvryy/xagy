@@ -35,6 +35,7 @@ use xagy::app::run_command::{
     apply_start_mode, delete_unused_sessions, finish_btw, follow_cd, send_queued, set_effort,
 };
 use xagy::app::state::{AppState, Job, Turn, UiAsyncEvent};
+use xagy::app::status::window_title;
 use xagy::app::vim::{self, VimMode};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
 use xagy::setup;
@@ -540,7 +541,7 @@ async fn run_in_terminal(program: PathBuf, args: &[String], cwd: &str) -> Result
     Ok(())
 }
 
-async fn open_editor(app: &AppState, file: &std::path::Path) -> Result<()> {
+async fn open_editor(app: &AppState, file: &std::path::Path, line: Option<usize>) -> Result<()> {
     let configured = app.agy_settings.text("editor");
     let command = Some(configured)
         .filter(|e| !e.is_empty() && e != "auto")
@@ -557,8 +558,30 @@ async fn open_editor(app: &AppState, file: &std::path::Path) -> Result<()> {
         anyhow::bail!("No editor is set");
     }
     let program = resolve_command(&parts.remove(0));
-    parts.push(file.to_string_lossy().into_owned());
+    parts.extend(editor_args(&program, file, line));
     run_in_terminal(program, &parts, &app.cwd).await
+}
+
+/// The file for this editor, at the line if the editor is known to support it.
+fn editor_args(
+    program: &std::path::Path,
+    file: &std::path::Path,
+    line: Option<usize>,
+) -> Vec<String> {
+    let path = file.to_string_lossy().into_owned();
+    let Some(line) = line else {
+        return vec![path];
+    };
+    let name = program.file_stem().unwrap_or_default().to_string_lossy();
+    match name.to_lowercase().as_str() {
+        "vi" | "vim" | "nvim" | "view" | "nano" | "emacs" | "emacsclient" | "kak" | "micro"
+        | "ne" | "joe" => vec![format!("+{line}"), path],
+        "hx" | "helix" | "zed" | "zeditor" | "subl" => vec![format!("{path}:{line}")],
+        "code" | "code-insiders" | "codium" | "cursor" | "windsurf" | "antigravity" => {
+            vec!["-g".to_string(), format!("{path}:{line}")]
+        }
+        _ => vec![path],
+    }
 }
 
 /// Do a job that needs the normal terminal. xagy's screen is already closed.
@@ -624,14 +647,14 @@ async fn run_job(
             reconnect(app, backend, backend_rx).await?;
             app.set_toast("agy was updated and restarted");
         }
-        Job::Edit(path) => {
-            open_editor(app, &path).await?;
+        Job::Edit(path, line) => {
+            open_editor(app, &path, line).await?;
             app.reload_agy_settings();
         }
         Job::EditPrompt => {
             let file = std::env::temp_dir().join(format!("xagy-prompt-{}.md", std::process::id()));
             write_private(&file, &app.composer.text())?;
-            let edited = open_editor(app, &file).await;
+            let edited = open_editor(app, &file, None).await;
             let text = fs::read_to_string(&file);
             let _ = fs::remove_file(&file);
             edited?;
@@ -714,15 +737,10 @@ async fn run_event_loop(
                 let _ = execute!(io::stdout(), shape);
                 last_cursor = cursor;
             }
-            if app.session_title != last_title {
-                let title: String = app
-                    .session_title
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(80)
-                    .collect();
-                let _ = execute!(io::stdout(), SetTitle(format!("{title} · xagy")));
-                last_title.clone_from(&app.session_title);
+            let title = window_title(app);
+            if title != last_title {
+                let _ = execute!(io::stdout(), SetTitle(&title));
+                last_title = title;
             }
             let _ = io::stdout().write_all(b"\x1b[?2026l");
             let _ = io::stdout().flush();

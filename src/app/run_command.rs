@@ -15,6 +15,7 @@ use crate::app::commands::{CommandKind, LocalCommand, split_args};
 use crate::app::state::{
     ActiveModal, AppState, Btw, Confirm, Job, Turn, UiAsyncEvent, display_path,
 };
+use crate::app::tools::{Tool, code_search, keybindings, status_items};
 use crate::ui::clipboard::copy_to_clipboard;
 
 pub async fn execute(
@@ -46,7 +47,7 @@ pub async fn execute(
         "diff" => show_diff(app),
         "context" => show_context(app),
         "thinking" => app.toggle_all_thinking(),
-        "open" => app.job = Some(Job::Edit(expand_path(&app.shell_cwd, arg))),
+        "open" => app.job = Some(Job::Edit(expand_path(&app.shell_cwd, arg), None)),
         "mcp" => run_agy_command(app, "MCP servers", "mcp", "list", arg),
         "plugins" => run_agy_command(app, "Plugins", "plugin", "list", arg),
         "agents" => run_agy_command(app, "Agents", "agents", "", arg),
@@ -58,6 +59,10 @@ pub async fn execute(
             }
             app.open_info("Commands and skills from agy", lines);
         }
+        "codesearch" => code_search::open(app, arg),
+        "keybindings" => keybindings::open(app),
+        "statusline" => status_items::open(app, Tool::StatusLine),
+        "title" => status_items::open(app, Tool::WindowTitle),
         "theme" => app.open_theme_picker(),
         "glass" => app.toggle_glass(),
         "vim" => app.toggle_vim_mode(),

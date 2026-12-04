@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::app::keymap::Keys;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -319,6 +321,10 @@ pub struct UiConfig {
     pub show_line_numbers: bool,
     pub syntax_theme: String,
     pub vim_mode: bool,
+    /// Parts of the line at the top, see `/statusline`.
+    pub status_line: Vec<String>,
+    /// Parts of the window title, see `/title`. Empty leaves the title alone.
+    pub window_title: Vec<String>,
 }
 
 impl Default for UiConfig {
@@ -332,6 +338,8 @@ impl Default for UiConfig {
             show_line_numbers: true,
             syntax_theme: "base16-ocean.dark".to_string(),
             vim_mode: false,
+            status_line: ["model", "mode", "context", "speed"].map(Into::into).into(),
+            window_title: ["conversation", "app"].map(Into::into).into(),
         }
     }
 }
@@ -342,6 +350,8 @@ pub struct Config {
     pub backend: BackendConfig,
     pub theme: ThemeConfig,
     pub ui: UiConfig,
+    /// Changed shortcuts, see `/keybindings`.
+    pub keys: Keys,
 }
 
 impl Config {

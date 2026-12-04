@@ -141,12 +141,12 @@ pub const COMMANDS: &[LocalCommand] = &[
         "codesearch",
         &["cs", "search"],
         "Search code in the workspace",
-        InAgy,
+        Native,
     ),
     cmd("credits", &[], "Show AI credits", InAgy),
     cmd("feedback", &[], "Send feedback to Google", InAgy),
     cmd("hooks", &[], "Show hooks", InAgy),
-    cmd("keybindings", &[], "Change agy's own keys", InAgy),
+    cmd("keybindings", &["keys"], "Change shortcuts", Native),
     cmd("permissions", &[], "Edit which tools are allowed", InAgy),
     cmd("projects", &[], "Manage projects", InAgy),
     cmd(
@@ -157,9 +157,9 @@ pub const COMMANDS: &[LocalCommand] = &[
     ),
     cmd("rename", &[], "Rename this conversation", InAgy),
     cmd("rewind", &["undo"], "Go back to an earlier message", InAgy),
-    cmd("statusline", &[], "Set up agy's status line", InAgy),
+    cmd("statusline", &[], "Choose what the top line shows", Native),
     cmd("tasks", &[], "Show background tasks", InAgy),
-    cmd("title", &[], "Set up agy's window title", InAgy),
+    cmd("title", &[], "Choose what the window title shows", Native),
     cmd("voice", &["record"], "Talk instead of typing", InAgy),
 ];
 

@@ -4,6 +4,7 @@ use std::time::Instant;
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::acp::backend::BackendEvent;
 use crate::acp::protocol::{
@@ -21,8 +22,10 @@ use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
     find_active_position, group_models, load_agy_orchestrator_settings, xagy_last_model_path,
 };
+use crate::app::panel::Panel;
 use crate::app::question::QuestionState;
 use crate::app::session_list::{favorites_path, toggle_favorite};
+use crate::app::tools::ToolState;
 use crate::app::vim::VimState;
 use crate::config::{
     Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, VisualizerMode, WatcherSource,
@@ -104,8 +107,18 @@ pub enum SidebarTab {
     Files,
 }
 
-#[derive(Debug, Clone)]
+/// A change that work in the background makes when it is done.
+pub struct Update(pub Box<dyn FnOnce(&mut AppState) + Send>);
+
+impl std::fmt::Debug for Update {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Update")
+    }
+}
+
+#[derive(Debug)]
 pub enum UiAsyncEvent {
+    Update(Update),
     UsageLoaded(Result<UsageData, String>),
     InfoLoaded {
         title: String,
@@ -137,7 +150,8 @@ pub enum Job {
     Doctor,
     UpdateAgy,
     Reconnect,
-    Edit(std::path::PathBuf),
+    /// Open a file, at a line if one is given.
+    Edit(std::path::PathBuf, Option<usize>),
     EditPrompt,
 }
 
@@ -184,6 +198,7 @@ pub enum ActiveModal {
     Question,
     Confirm,
     DeleteSessions,
+    Panel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,21 +586,28 @@ pub fn display_path(path: &str, max_chars: usize) -> String {
 /// Break a line into parts that fit the width, at spaces where possible.
 pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
+    let line = line.replace('\t', "    ");
     let mut out = Vec::new();
-    let mut rest: Vec<char> = line.chars().collect();
-    while rest.len() > width {
-        let cut = rest[..=width]
-            .iter()
-            .rposition(|c| *c == ' ')
-            .filter(|&i| i > width / 2)
-            .unwrap_or(width);
-        out.push(rest[..cut].iter().collect());
-        rest.drain(..cut);
-        if rest.first() == Some(&' ') {
-            rest.remove(0);
+    let mut rest = line.as_str();
+    while rest.width() > width {
+        // Where the width is reached, and the last space before that
+        let (mut used, mut cut, mut space) = (0, rest.len(), None);
+        for (i, c) in rest.char_indices() {
+            if c == ' ' && used > width / 2 {
+                space = Some(i);
+            }
+            used += c.width().unwrap_or(0);
+            if used > width {
+                cut = i;
+                break;
+            }
         }
+        let at = space.unwrap_or(cut);
+        out.push(rest[..at].to_string());
+        rest = &rest[at..];
+        rest = rest.strip_prefix(' ').unwrap_or(rest);
     }
-    out.push(rest.into_iter().collect());
+    out.push(rest.to_string());
     out
 }
 
@@ -674,6 +696,12 @@ pub struct AppState {
     pub deleted_sessions: std::collections::HashSet<String>,
     /// Buttons of the session list and the delete dialog, with the key each one stands for.
     pub key_buttons: Vec<(Rect, KeyEvent)>,
+    pub panel: Option<Panel>,
+    pub tools: ToolState,
+    /// The next key becomes the shortcut of this action.
+    pub key_capture: Option<String>,
+    pub git_branch: Option<String>,
+    branch_checked: Option<Instant>,
     pub favorites: Vec<String>,
     pub favorites_path: Option<std::path::PathBuf>,
     pub session_modal_rect: Option<Rect>,
@@ -848,6 +876,11 @@ impl AppState {
             delete_request: None,
             deleted_sessions: std::collections::HashSet::new(),
             key_buttons: Vec::new(),
+            panel: None,
+            tools: ToolState::default(),
+            key_capture: None,
+            git_branch: None,
+            branch_checked: None,
             favorites: Vec::new(),
             favorites_path: favorites_path(),
             session_modal_rect: None,
@@ -952,6 +985,65 @@ impl AppState {
         });
     }
 
+    /// Do something in the background, and then change the state with what it returns.
+    pub fn spawn<F>(&self, work: impl Future<Output = Option<F>> + Send + 'static)
+    where
+        F: FnOnce(&mut Self) + Send + 'static,
+    {
+        if let Some(tx) = self.ui_tx.clone() {
+            tokio::spawn(async move {
+                if let Some(change) = work.await {
+                    let _ = tx.send(UiAsyncEvent::Update(Update(Box::new(change))));
+                }
+            });
+        }
+    }
+
+    /// Put text into the prompt, with a space before it if needed.
+    pub fn insert_in_prompt(&mut self, text: &str) {
+        let c = &mut self.composer;
+        let before = c.lines[c.row].chars().nth(c.col.wrapping_sub(1));
+        if before.is_some_and(|b| !b.is_whitespace()) {
+            c.insert_char(' ');
+        }
+        c.insert_str(text);
+        self.focus = Focus::Composer;
+        if self.config.ui.vim_mode {
+            self.composer.vim.mode = super::vim::VimMode::Insert;
+        }
+    }
+
+    /// Read the branch again if it is shown somewhere and a few seconds have passed.
+    pub fn refresh_branch(&mut self) {
+        let ui = &self.config.ui;
+        let used = |ids: &[String]| ids.iter().any(|i| i == "branch");
+        let open = self.modal == ActiveModal::Panel;
+        if !(open || used(&ui.status_line) || used(&ui.window_title))
+            || self
+                .branch_checked
+                .is_some_and(|t| t.elapsed().as_secs() < 3)
+        {
+            return;
+        }
+        self.branch_checked = Some(Instant::now());
+        self.git_branch = super::status::git_branch(std::path::Path::new(&self.cwd));
+    }
+
+    /// agy waits for an answer from the user.
+    pub fn needs_answer(&self) -> bool {
+        self.pending_permission.is_some() || self.question.is_some()
+    }
+
+    /// Commands that run now: the user's and agy's.
+    pub fn running_tasks(&self) -> usize {
+        usize::from(self.shell_running)
+            + self
+                .tool_calls
+                .iter()
+                .filter(|t| t.status == ToolStatus::InProgress)
+                .count()
+    }
+
     /// The conversation has messages, not only `!commands` and notes from xagy.
     pub fn has_chat(&self) -> bool {
         self.turns
@@ -964,6 +1056,7 @@ impl AppState {
         if self.cwd != cwd {
             self.cwd.clone_from(&cwd);
             self.workspace_files.clear();
+            self.branch_checked = None;
             self.index_files();
         }
         if self.shell_cwd != cwd {
@@ -1561,6 +1654,7 @@ impl AppState {
                 }
                 self.info_modal_scroll = 0;
             }
+            UiAsyncEvent::Update(update) => (update.0)(self),
             UiAsyncEvent::DeletionSize { ids, size } => {
                 if let Some(request) = self.delete_request.as_mut().filter(|r| r.ids == ids) {
                     request.size = Some(size);

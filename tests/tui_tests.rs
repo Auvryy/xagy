@@ -2637,3 +2637,68 @@ async fn several_conversations_are_selected_with_keys_or_the_mouse() {
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
     }
 }
+
+#[tokio::test]
+async fn shortcuts_can_be_changed_and_reset() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+    command(&mut app, &backend, "/keybindings").await;
+    assert!(draw(&mut app).contains("Choose the model"));
+    press(&mut app, &backend, KeyCode::Down).await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(draw(&mut app).contains("press the new key now"));
+    // A key that is needed for typing is refused
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+    )
+    .await;
+    assert!(app.config.keys.is_empty());
+    press(&mut app, &backend, KeyCode::Enter).await;
+    press(&mut app, &backend, KeyCode::F(3)).await;
+    assert!(draw(&mut app).contains("F3"));
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.modal, ActiveModal::None);
+
+    handle_key_event(&mut app, &backend, alt('m')).await;
+    assert_eq!(app.modal, ActiveModal::None);
+    press(&mut app, &backend, KeyCode::F(3)).await;
+    assert_eq!(app.modal, ActiveModal::ModelPicker);
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    command(&mut app, &backend, "/keybindings").await;
+    press(&mut app, &backend, KeyCode::Down).await;
+    press(&mut app, &backend, KeyCode::Char('r')).await;
+    assert!(app.config.keys.is_empty());
+}
+
+#[tokio::test]
+async fn the_top_line_and_title_show_what_the_user_chose() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.session_title = "Fix\u{7} the parser".to_string();
+    assert_eq!(
+        xagy::app::status::window_title(&app),
+        "Fix the parser · xagy"
+    );
+    command(&mut app, &backend, "/title").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(xagy::app::status::window_title(&app), "xagy");
+
+    command(&mut app, &backend, "/statusline").await;
+    press(&mut app, &backend, KeyCode::Char('J')).await;
+    assert_eq!(app.config.ui.status_line[..2], ["mode", "model"]);
+    for _ in 0..4 {
+        press(&mut app, &backend, KeyCode::Home).await;
+        press(&mut app, &backend, KeyCode::Enter).await;
+    }
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(app.config.ui.status_line.is_empty());
+    for (w, h) in [(80, 24), (30, 8), (200, 60)] {
+        command(&mut app, &backend, "/statusline").await;
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        press(&mut app, &backend, KeyCode::Esc).await;
+    }
+}

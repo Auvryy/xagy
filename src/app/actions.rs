@@ -7,7 +7,6 @@ use crate::acp::protocol::{PermissionDecision, PromptImage};
 use crate::app::agy_data::{fetch_agy_usage, mock_usage_data};
 use crate::app::agy_settings::{self, write_settings};
 use crate::app::commands::{self, split_command};
-use crate::app::delete_sessions;
 use crate::app::editing;
 use crate::app::models::{
     ModelPickerFocus, load_last_model_from, resolve_orchestrator_model_id,
@@ -19,7 +18,9 @@ use crate::app::state::{
     ActiveModal, AppState, Focus, Job, PopupState, SidebarTab, TextSelection, ThemeCategory,
     ThemePickerPane, UiAsyncEvent,
 };
+use crate::app::tools::keybindings;
 use crate::app::vim::{self, VimAction, VimMode};
+use crate::app::{delete_sessions, keymap, panel};
 use crate::ui::clipboard::{
     ImageAttachment, copy_to_clipboard, read_clipboard_image, read_clipboard_text,
 };
@@ -99,6 +100,13 @@ fn translate_vim_key(app: &AppState, key: KeyEvent) -> KeyEvent {
 }
 
 pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
+    if app.key_capture.is_some() {
+        keybindings::capture(app, key);
+        return;
+    }
+    let Some(key) = keymap::translate(&app.config.keys, key) else {
+        return;
+    };
     let key = translate_vim_key(app, key);
     let esc_armed = app.esc_armed();
     app.esc_armed_at = None;
@@ -313,6 +321,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 }
                 _ => {}
             }
+            return;
+        }
+        ActiveModal::Panel => {
+            panel::handle_key(app, backend, key).await;
             return;
         }
         ActiveModal::DeleteSessions => {
@@ -1628,6 +1640,12 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
                 return;
             }
+            ActiveModal::Panel => {
+                if let Some(panel) = app.panel.as_mut() {
+                    panel.step(step);
+                }
+                return;
+            }
             ActiveModal::Confirm | ActiveModal::DeleteSessions => return,
             ActiveModal::UsageModal | ActiveModal::ImagePreview => return,
             _ => {}
@@ -1768,10 +1786,14 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             }
             if matches!(
                 app.modal,
-                ActiveModal::SessionSwitcher | ActiveModal::DeleteSessions
+                ActiveModal::SessionSwitcher | ActiveModal::DeleteSessions | ActiveModal::Panel
             ) && let Some(&(_, key)) = app.key_buttons.iter().find(|(r, _)| hit(*r))
             {
                 app.clicked_key = Some(key);
+                return;
+            }
+            if app.modal == ActiveModal::Panel {
+                app.clicked_key = panel::click(app, mx, my);
                 return;
             }
             if app.modal == ActiveModal::SessionSwitcher {
@@ -2050,7 +2072,7 @@ fn handle_settings_modal_key(app: &mut AppState, key: KeyEvent) {
         }
         KeyCode::Char('e') => {
             if let Some(path) = app.orch_settings_path.clone() {
-                app.job = Some(Job::Edit(path));
+                app.job = Some(Job::Edit(path, None));
             }
         }
         KeyCode::Char('r') => refresh_settings_list(app),

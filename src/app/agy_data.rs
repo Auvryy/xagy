@@ -103,6 +103,17 @@ pub struct UsageData {
     pub groups: Vec<QuotaGroup>,
 }
 
+impl UsageData {
+    /// What is left of the quota that runs out first, in percent.
+    pub fn lowest_remaining(&self) -> Option<f64> {
+        self.groups
+            .iter()
+            .flat_map(|g| &g.buckets)
+            .map(|b| b.remaining_fraction * 100.0)
+            .reduce(f64::min)
+    }
+}
+
 pub fn parse_agy_usage_json(raw: &str) -> Option<UsageData> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let data = val.pointer("/command/data")?;

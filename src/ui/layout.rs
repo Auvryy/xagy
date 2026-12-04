@@ -25,6 +25,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     app.session_modal_rect = None;
     app.session_rows_rect = None;
     app.key_buttons.clear();
+    app.refresh_branch();
     app.jump_rect = None;
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)

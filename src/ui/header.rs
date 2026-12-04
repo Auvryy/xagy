@@ -4,18 +4,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::AppState;
+use crate::app::{AppState, status};
 use crate::ui::conversation::{pulse_level, pulse_style};
 
 pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
     let p = &app.palette;
     let bg = p.bg_base;
-    let ctx_pct = if app.context_size > 0 {
-        (app.context_used as f64 / app.context_size as f64 * 100.0).min(100.0)
-    } else {
-        0.0
-    };
-
     let dot = if app.streaming { "◉" } else { "●" };
     let dot_style = if let Some(since) = app.working_since {
         pulse_style(p, pulse_level(since.elapsed().as_secs_f32()))
@@ -58,16 +52,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         ));
     }
 
-    let vel_part = if app.visualizer.tok_per_sec > 0.5 {
-        format!(" · {:.1} t/s", app.visualizer.tok_per_sec)
-    } else {
-        String::new()
-    };
-    let right = format!(
-        "{} · {} · {ctx_pct:.0}% ctx{vel_part}  ",
-        app.current_model_label(),
-        app.current_mode_label(),
-    );
+    let right = status::parts(app, &app.config.ui.status_line).join(" · ") + "  ";
 
     let left_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let right_len = right.chars().count();

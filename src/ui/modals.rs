@@ -5,8 +5,11 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Clear;
 
+use unicode_width::UnicodeWidthStr;
+
 use crate::app::actions::{SettingRow, setting_rows};
 use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
+use crate::app::keymap::with_current_keys;
 use crate::app::models::{ModelPickerFocus, effort_description};
 use crate::app::session_list::time_ago;
 use crate::app::state::{
@@ -29,6 +32,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             app.key_buttons.clear();
             render_delete_dialog(frame, area, app);
         }
+        ActiveModal::Panel => crate::ui::panel::render_panel(frame, area, app),
         ActiveModal::PermissionPrompt => render_permission_modal(frame, area, app),
         ActiveModal::ModelPicker => render_model_picker(frame, area, app),
         ActiveModal::ModePicker => render_mode_picker(frame, area, app),
@@ -62,7 +66,7 @@ fn centered_rect(pct_x: u16, pct_y: u16, area: Rect) -> Rect {
         .split(vert[1])[1]
 }
 
-fn draw_cinema_modal_box(area: Rect, buf: &mut Buffer, title: &str, p: &ThemePalette) {
+pub fn draw_cinema_modal_box(area: Rect, buf: &mut Buffer, title: &str, p: &ThemePalette) {
     let scrim = p.bg_elevated;
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
@@ -129,12 +133,21 @@ fn draw_cinema_modal_box(area: Rect, buf: &mut Buffer, title: &str, p: &ThemePal
     );
 }
 
-fn put_str(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style, max_w: u16) {
-    for (i, ch) in s.chars().take(max_w as usize).enumerate() {
-        if let Some(c) = buf.cell_mut((x + i as u16, y)) {
-            c.set_char(ch).set_style(style);
-        }
+pub fn text_width(s: &str) -> u16 {
+    u16::try_from(s.width()).unwrap_or(u16::MAX)
+}
+
+/// Write text in at most `max_w` columns. Tabs and control characters become spaces.
+pub fn put_str(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style, max_w: u16) {
+    let area = *buf.area();
+    if y < area.y || y >= area.bottom() || x >= area.right() || max_w == 0 {
+        return;
     }
+    let s: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    buf.set_stringn(x, y, s, max_w as usize, style);
 }
 
 fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
@@ -336,7 +349,7 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
 }
 
 /// Hints in a row that also work as buttons. Leaves out what does not fit.
-fn draw_key_buttons(
+pub fn draw_key_buttons(
     buf: &mut Buffer,
     row: Rect,
     buttons: Vec<(String, KeyEvent)>,
@@ -347,7 +360,7 @@ fn draw_key_buttons(
     let mut x = row.x;
     for (i, (label, key)) in buttons.into_iter().enumerate() {
         let gap = if i == 0 { 0 } else { 3 };
-        let w = label.chars().count() as u16;
+        let w = text_width(&label);
         if x + gap + w > row.x + row.width {
             break;
         }
@@ -1188,6 +1201,12 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             "Interrupt agy (press twice in vim mode)",
         ),
         ("Ctrl+C", "Interrupt agy (or quit when idle)"),
+        ("/codesearch", "Find text in the workspace"),
+        ("/keybindings", "Change these shortcuts"),
+        (
+            "/statusline / /title",
+            "Choose what the top line / title shows",
+        ),
         ("/vim", "Turn vim keybindings on or off"),
     ];
     if app.config.ui.vim_mode {
@@ -1215,7 +1234,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             buf,
             popup.x + 2,
             popup.y + 2 + i as u16,
-            &format!("{k:<19} {desc}"),
+            &format!("{:<19} {desc}", with_current_keys(&app.config.keys, k)),
             Style::default().fg(p.fg_primary).bg(scrim),
             mw,
         );
