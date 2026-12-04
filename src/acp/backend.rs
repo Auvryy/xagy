@@ -1,3 +1,8 @@
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::acp::agy_api::AgyApi;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 
@@ -35,6 +40,19 @@ pub trait AcpBackend: Send + Sync {
     async fn load_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit>;
 
     async fn close_session(&self, session_id: &str) -> Result<()>;
+
+    /// Call a method of agy's local server.
+    async fn api(&self, _method: &str, _request: Value) -> Result<Value> {
+        bail!("this agent cannot do that")
+    }
+
+    /// agy's local server itself, for answers that come in parts.
+    fn local_server(&self) -> Option<Arc<AgyApi>> {
+        None
+    }
+
+    /// Treat a session that was made in another way like one from `new_session`.
+    async fn add_unused_session(&self, _session_id: &str) {}
 
     /// Sessions this connection created and never sent a prompt to, except `keep`. agy keeps them
     /// on disk although they are empty. Each one is returned once.

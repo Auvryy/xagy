@@ -12,7 +12,7 @@ use crate::acp::protocol::{
     SessionStateInit, SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
     is_sign_in_error,
 };
-use crate::app::agy_data::{ShellResult, UsageData, fetch_agy_usage};
+use crate::app::agy_data::{UsageData, fetch_agy_usage};
 use crate::app::agy_settings::{AgySettings, schema_cache_path};
 use crate::app::commands::{COMMANDS, CommandKind};
 use crate::app::delete_sessions::DeleteRequest;
@@ -25,6 +25,7 @@ use crate::app::models::{
 use crate::app::panel::Panel;
 use crate::app::question::QuestionState;
 use crate::app::session_list::{favorites_path, toggle_favorite};
+use crate::app::shell::{ShellResult, ShellTask};
 use crate::app::tools::ToolState;
 use crate::app::vim::VimState;
 use crate::config::{
@@ -124,7 +125,6 @@ pub enum UiAsyncEvent {
         title: String,
         content: String,
     },
-    ShellDone(ShellResult),
     DeletionSize {
         ids: Vec<String>,
         size: String,
@@ -326,6 +326,7 @@ pub enum Turn {
     Interrupted,
     /// `!command` run by the user. No output yet while it runs.
     Shell {
+        id: u64,
         command: String,
         /// Folder it ran in.
         cwd: String,
@@ -772,7 +773,9 @@ pub struct AppState {
     pub finished_btw: Option<String>,
     /// Prompts held until agy is done (agy's `queuedMessages` setting).
     pub queued: Vec<String>,
-    pub shell_running: bool,
+    /// `!commands` that run, and the last ones that are done.
+    pub shells: Vec<ShellTask>,
+    pub next_shell_id: u64,
     /// Folder for `!commands`. `!cd` changes it.
     pub shell_cwd: String,
     pub shell_previous_cwd: Option<String>,
@@ -940,7 +943,8 @@ impl AppState {
             btw: None,
             finished_btw: None,
             queued: Vec::new(),
-            shell_running: false,
+            shells: Vec::new(),
+            next_shell_id: 0,
             shell_cwd: cwd,
             shell_previous_cwd: None,
             shell_context: String::new(),
@@ -1029,6 +1033,42 @@ impl AppState {
         self.git_branch = super::status::git_branch(std::path::Path::new(&self.cwd));
     }
 
+    /// A `!command` has ended.
+    pub fn shell_done(&mut self, done_id: u64, done: ShellResult) {
+        let mut text = done.output;
+        if self.shells.iter().any(|t| t.id == done_id && t.stopped) {
+            text = format!("{text}\n(stopped)").trim_start().to_string();
+        }
+        for turn in self.turns.iter_mut().rev() {
+            if let Turn::Shell {
+                id,
+                command,
+                cwd,
+                moved_to,
+                output,
+                ok,
+            } = turn
+                && *id == done_id
+            {
+                let shared = truncate_tail(&text, 8000);
+                self.shell_context.push_str(&format!(
+                    "I ran `{command}` in {cwd}. Output:\n```\n{shared}\n```\n\n"
+                ));
+                // Unless another command has moved on since
+                if let Some(now) = done.cwd.filter(|n| n != cwd && *cwd == self.shell_cwd) {
+                    self.shell_previous_cwd = Some(cwd.clone());
+                    self.shell_cwd.clone_from(&now);
+                    *moved_to = Some(now);
+                }
+                *output = Some(text);
+                *ok = done.ok;
+                break;
+            }
+        }
+        super::tools::tasks::finished(self, done_id, done.ok);
+        self.render_dirty = true;
+    }
+
     /// agy waits for an answer from the user.
     pub fn needs_answer(&self) -> bool {
         self.pending_permission.is_some() || self.question.is_some()
@@ -1036,7 +1076,7 @@ impl AppState {
 
     /// Commands that run now: the user's and agy's.
     pub fn running_tasks(&self) -> usize {
-        usize::from(self.shell_running)
+        self.shells.iter().filter(|t| t.took.is_none()).count()
             + self
                 .tool_calls
                 .iter()
@@ -1665,39 +1705,6 @@ impl AppState {
                 if cwd == self.cwd {
                     self.workspace_files = files;
                 }
-            }
-            UiAsyncEvent::ShellDone(done) => {
-                self.shell_running = false;
-                let ShellResult {
-                    output: text,
-                    ok: success,
-                    cwd: now,
-                } = done;
-                for turn in self.turns.iter_mut().rev() {
-                    if let Turn::Shell {
-                        command,
-                        cwd,
-                        moved_to,
-                        output,
-                        ok,
-                    } = turn
-                        && output.is_none()
-                    {
-                        let shared = truncate_tail(&text, 8000);
-                        self.shell_context.push_str(&format!(
-                            "I ran `{command}` in {cwd}. Output:\n```\n{shared}\n```\n\n"
-                        ));
-                        if let Some(now) = now.filter(|n| n != cwd) {
-                            self.shell_previous_cwd = Some(cwd.clone());
-                            self.shell_cwd.clone_from(&now);
-                            *moved_to = Some(now);
-                        }
-                        *output = Some(text);
-                        *ok = success;
-                        break;
-                    }
-                }
-                self.render_dirty = true;
             }
             UiAsyncEvent::SettingsListRefreshed(res) => match res {
                 Ok(()) => {
@@ -2467,6 +2474,7 @@ impl AppState {
                     self.rendered_lines.push(Line::default());
                 }
                 Turn::Shell {
+                    id,
                     command,
                     cwd,
                     moved_to,
@@ -2498,11 +2506,23 @@ impl AppState {
                             ]));
                         }
                     }
+                    let live = match self.shells.iter().find(|t| t.id == *id) {
+                        Some(task) if output.is_none() => {
+                            let text = task.output.text();
+                            let skip = text.lines().count().saturating_sub(8);
+                            let mut live: Vec<&str> = text.lines().skip(skip).collect();
+                            let time = super::tools::tasks::duration(task.started.elapsed());
+                            let state = format!("running for {time} · /tasks can stop it");
+                            live.push(&state);
+                            live.join("\n")
+                        }
+                        _ => String::new(),
+                    };
                     let arrived = moved_to
                         .as_ref()
                         .map(|m| format!("→ {}", display_path(m, width.saturating_sub(6))));
                     let text = match output.as_deref() {
-                        None => "running…",
+                        None => live.as_str(),
                         Some("") if arrived.is_some() => arrived.as_deref().unwrap_or(""),
                         Some("") if *ok => "(no output)",
                         Some("") => "(failed without output)",

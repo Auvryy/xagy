@@ -136,7 +136,12 @@ pub const COMMANDS: &[LocalCommand] = &[
     cmd("agy", &[], "Open this conversation in agy itself", Native),
     cmd("help", &[], "Show keys and commands", Native),
     cmd("quit", &["exit"], "Quit xagy", Native),
-    cmd("artifact", &[], "Review plans and other artifacts", InAgy),
+    cmd(
+        "artifact",
+        &["plans"],
+        "Read and answer plans agy wrote",
+        Native,
+    ),
     cmd(
         "codesearch",
         &["cs", "search"],
@@ -155,10 +160,10 @@ pub const COMMANDS: &[LocalCommand] = &[
         "Control this session from another device",
         InAgy,
     ),
-    cmd("rename", &[], "Rename this conversation", InAgy),
-    cmd("rewind", &["undo"], "Go back to an earlier message", InAgy),
+    cmd("rename", &[], "Rename this conversation", Native),
+    cmd("rewind", &["undo"], "Go back to an earlier message", Native),
     cmd("statusline", &[], "Choose what the top line shows", Native),
-    cmd("tasks", &[], "Show background tasks", InAgy),
+    cmd("tasks", &["ps"], "Show and stop running commands", Native),
     cmd("title", &[], "Choose what the window title shows", Native),
     cmd("voice", &["record"], "Talk instead of typing", InAgy),
 ];

@@ -250,7 +250,11 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
     buttons.push(delete);
     buttons.push(("Tab select".to_string(), key(KeyCode::Tab)));
     if app.session_marks.is_empty() {
-        buttons.extend([esc, ("Ctrl+N new".to_string(), ctrl('n'))]);
+        let rename = match app.session_view {
+            true => ("r rename".to_string(), key(KeyCode::Char('r'))),
+            false => ("Ctrl+R rename".to_string(), ctrl('r')),
+        };
+        buttons.extend([rename, esc, ("Ctrl+N new".to_string(), ctrl('n'))]);
     } else {
         buttons.extend([("Ctrl+A all".to_string(), ctrl('a')), esc]);
     }

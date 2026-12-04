@@ -10,12 +10,15 @@ use crate::app::actions::{
     open_diff_inspector, open_help, open_session_switcher, open_settings_modal, open_usage_modal,
     restore_last_model, send_prompt_text,
 };
-use crate::app::agy_data::{delete_in_background, run_agy, run_shell};
+use crate::app::agy_data::{delete_in_background, run_agy};
 use crate::app::commands::{CommandKind, LocalCommand, split_args};
+use crate::app::shell::run_shell;
 use crate::app::state::{
     ActiveModal, AppState, Btw, Confirm, Job, Turn, UiAsyncEvent, display_path,
 };
-use crate::app::tools::{Tool, code_search, keybindings, status_items};
+use crate::app::tools::{
+    Tool, artifacts, code_search, keybindings, rename, rewind, status_items, tasks,
+};
 use crate::ui::clipboard::copy_to_clipboard;
 
 pub async fn execute(
@@ -60,6 +63,10 @@ pub async fn execute(
             app.open_info("Commands and skills from agy", lines);
         }
         "codesearch" => code_search::open(app, arg),
+        "tasks" => tasks::open(app, backend),
+        "rename" => rename::current(app, backend, arg).await,
+        "rewind" => rewind::open(app, backend).await,
+        "artifact" => artifacts::open(app, backend).await,
         "keybindings" => keybindings::open(app),
         "statusline" => status_items::open(app, Tool::StatusLine),
         "title" => status_items::open(app, Tool::WindowTitle),
@@ -239,14 +246,7 @@ async fn fork(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         Ok(init) => {
             // A fork keeps the history on screen but starts with agy's default model and mode
             app.apply_session_init(init, false);
-            if let (Some(new), Some(model)) = (app.session_id.clone(), model)
-                && backend.set_model(&new, &model).await.is_ok()
-            {
-                app.current_model_id = Some(model);
-            }
-            if let Some(mode) = mode {
-                set_mode(app, backend, &mode).await;
-            }
+            app.restore_choices(backend, model, mode).await;
             app.turns.push(Turn::Notice(
                 "You are in a copy now. The original is in /resume.".to_string(),
             ));
@@ -354,14 +354,7 @@ async fn add_dir(app: &mut AppState, backend: &Arc<dyn AcpBackend>, arg: &str) {
         Ok(init) => {
             app.extra_dirs = dirs;
             app.apply_session_init(init, false);
-            if let (Some(sid), Some(model)) = (app.session_id.clone(), model)
-                && backend.set_model(&sid, &model).await.is_ok()
-            {
-                app.current_model_id = Some(model);
-            }
-            if let Some(mode) = mode {
-                set_mode(app, backend, &mode).await;
-            }
+            app.restore_choices(backend, model, mode).await;
             app.set_toast(format!("Added {dir}"));
         }
         Err(e) => {
@@ -469,32 +462,10 @@ fn spawn_info(
 
 /// `!command`: run it here, show the output, and add it to the next prompt.
 pub fn run_bang(app: &mut AppState, command: &str) {
-    if app.shell_running {
-        app.set_toast("A command is still running");
-        return;
-    }
-    let Some(tx) = app.ui_tx.clone() else {
-        return;
-    };
     if !Path::new(&app.shell_cwd).is_dir() {
         app.shell_cwd = app.cwd.clone(); // the folder was deleted
     }
-    app.shell_running = true;
-    app.turns.push(Turn::Shell {
-        command: command.to_string(),
-        cwd: app.shell_cwd.clone(),
-        moved_to: None,
-        output: None,
-        ok: true,
-    });
-    app.conv_follow_tail = true;
-    app.render_dirty = true;
-    let (command, cwd) = (command.to_string(), app.shell_cwd.clone());
-    let previous = app.shell_previous_cwd.clone();
-    tokio::spawn(async move {
-        let done = run_shell(&command, &cwd, previous.as_deref()).await;
-        let _ = tx.send(UiAsyncEvent::ShellDone(done));
-    });
+    tasks::start(app, command);
 }
 
 /// After `!cd`: before the first message agy moves along. Later it stays where it started,
@@ -520,17 +491,29 @@ pub async fn follow_cd(app: &mut AppState, backend: &Arc<dyn AcpBackend>, before
                 let _ = backend.close_session(&old).await;
             }
             app.apply_session_init(init, false);
-            if let (Some(sid), Some(model)) = (app.session_id.clone(), model)
-                && backend.set_model(&sid, &model).await.is_ok()
-            {
-                app.current_model_id = Some(model);
-            }
-            if let Some(mode) = mode {
-                set_mode(app, backend, &mode).await;
-            }
+            app.restore_choices(backend, model, mode).await;
         }
         // Without a session the next message reconnects in the new folder
         Err(e) => report_error(app, "agy could not move there", &e),
+    }
+}
+
+impl AppState {
+    /// agy opens a conversation with its default model and mode. Choose the former ones again.
+    pub async fn restore_choices(
+        &mut self,
+        backend: &Arc<dyn AcpBackend>,
+        model: Option<String>,
+        mode: Option<String>,
+    ) {
+        if let (Some(id), Some(model)) = (self.session_id.clone(), model)
+            && backend.set_model(&id, &model).await.is_ok()
+        {
+            self.current_model_id = Some(model);
+        }
+        if let Some(mode) = mode.filter(|m| self.current_mode_id.as_ref() != Some(m)) {
+            set_mode(self, backend, &mode).await;
+        }
     }
 }
 

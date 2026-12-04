@@ -36,6 +36,7 @@ use xagy::app::run_command::{
 };
 use xagy::app::state::{AppState, Job, Turn, UiAsyncEvent};
 use xagy::app::status::window_title;
+use xagy::app::tools::{artifacts, tasks};
 use xagy::app::vim::{self, VimMode};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
 use xagy::setup;
@@ -396,6 +397,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     )
     .await;
 
+    tasks::stop_all(&mut app);
     // Before anything that can fail: the terminal may be gone
     delete_unused_sessions(backend.as_ref(), None).await;
     restore_terminal(&mut terminal)?;
@@ -649,6 +651,7 @@ async fn run_job(
         }
         Job::Edit(path, line) => {
             open_editor(app, &path, line).await?;
+            artifacts::reread(app);
             app.reload_agy_settings();
         }
         Job::EditPrompt => {
@@ -829,9 +832,13 @@ async fn run_event_loop(
                 }
             }
             Some(bev) = backend_rx.recv() => {
+                let worked = app.streaming;
                 app.handle_backend_event(bev);
                 while let Ok(more) = backend_rx.try_recv() {
                     app.handle_backend_event(more);
+                }
+                if worked && !app.streaming {
+                    artifacts::announce(app, backend);
                 }
                 finish_btw(app, backend).await;
                 send_queued(app, backend).await;

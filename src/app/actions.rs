@@ -18,7 +18,7 @@ use crate::app::state::{
     ActiveModal, AppState, Focus, Job, PopupState, SidebarTab, TextSelection, ThemeCategory,
     ThemePickerPane, UiAsyncEvent,
 };
-use crate::app::tools::keybindings;
+use crate::app::tools::{keybindings, rename};
 use crate::app::vim::{self, VimAction, VimMode};
 use crate::app::{delete_sessions, keymap, panel};
 use crate::ui::clipboard::{
@@ -555,7 +555,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     }
 }
 
-async fn interrupt(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+pub async fn interrupt(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     let Some(sid) = app.session_id.clone() else {
         return;
     };
@@ -1104,6 +1104,10 @@ async fn handle_session_switcher_key(
         // Scrolls in the vim list, where `d` deletes
         KeyCode::Char('d') if ctrl != app.session_view => {
             app.ask_to_delete();
+            return;
+        }
+        KeyCode::Char('r') if ctrl != app.session_view => {
+            rename::in_list(app);
             return;
         }
         KeyCode::Esc if !app.session_marks.is_empty() => {

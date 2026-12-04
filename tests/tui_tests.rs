@@ -2345,7 +2345,7 @@ async fn bang(
     let before = app.shell_cwd.clone();
     loop {
         app.handle_ui_async_event(rx.recv().await.unwrap());
-        if !app.shell_running {
+        if app.shells.iter().all(|t| t.took.is_some()) {
             break;
         }
     }

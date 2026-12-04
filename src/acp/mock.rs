@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
 use crate::acp::backend::{AcpBackend, BackendEvent};
@@ -20,6 +21,9 @@ pub struct MockAcpBackend {
     pub last_sent_images: Arc<Mutex<Vec<PromptImage>>>,
     pub last_prompt: Arc<Mutex<String>>,
     pub answers: Arc<Mutex<Vec<QuestionAnswer>>>,
+    /// What the local server answers, by method.
+    pub api_answers: Mutex<HashMap<String, Value>>,
+    pub api_calls: Mutex<Vec<(String, Value)>>,
 }
 
 impl MockAcpBackend {
@@ -30,6 +34,8 @@ impl MockAcpBackend {
             last_sent_images: Arc::new(Mutex::new(Vec::new())),
             last_prompt: Arc::default(),
             answers: Arc::default(),
+            api_answers: Mutex::default(),
+            api_calls: Mutex::default(),
         }
     }
 
@@ -331,6 +337,17 @@ impl AcpBackend for MockAcpBackend {
         init.session_id = session_id.to_string();
         self.seed_demo_conversation(session_id);
         Ok(init)
+    }
+
+    async fn api(&self, method: &str, request: Value) -> Result<Value> {
+        self.api_calls
+            .lock()
+            .await
+            .push((method.to_string(), request));
+        match self.api_answers.lock().await.get(method) {
+            Some(answer) => Ok(answer.clone()),
+            None => bail!("not available in the demo"),
+        }
     }
 
     async fn close_session(&self, _session_id: &str) -> Result<()> {

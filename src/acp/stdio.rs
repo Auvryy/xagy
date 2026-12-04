@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use crate::acp::agy_api::{AgyApi, TOKEN_VARIABLE, new_token};
 use crate::acp::backend::{AcpBackend, BackendEvent};
 use crate::acp::protocol::{
     InitializeResult, PermissionDecision, PermissionRequest, PermissionRequestParams, PromptImage,
@@ -17,6 +18,7 @@ use crate::acp::protocol::{
     SessionSummary, SessionUpdateNotification,
 };
 use crate::app::agy_data::resolve_command;
+use crate::app::models::agy_settings_path;
 use crate::config::BackendConfig;
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -28,6 +30,7 @@ pub struct StdioAcpBackend {
     closed: Arc<AtomicBool>,
     extra_dirs: Mutex<Vec<String>>,
     unused: Mutex<HashSet<String>>,
+    server: Option<Arc<AgyApi>>,
     next_id: AtomicU64,
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     _child: Arc<Mutex<Child>>,
@@ -52,6 +55,8 @@ impl StdioAcpBackend {
             cmd.arg("--sandbox");
         }
 
+        let token = new_token()?;
+        cmd.env(TOKEN_VARIABLE, &token);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -61,6 +66,11 @@ impl StdioAcpBackend {
             .spawn()
             .with_context(|| format!("failed to spawn ACP backend `{}`", cfg.command))?;
 
+        let folder = agy_settings_path().and_then(|p| Some(p.parent()?.join("log")));
+        let server = child
+            .id()
+            .zip(folder)
+            .map(|(pid, folder)| Arc::new(AgyApi::new(token, &cfg.args, folder, pid)));
         let stdin = child.stdin.take().context("missing ACP child stdin")?;
         let stdout = child.stdout.take().context("missing ACP child stdout")?;
         let stderr = child.stderr.take().context("missing ACP child stderr")?;
@@ -198,6 +208,7 @@ impl StdioAcpBackend {
             closed,
             extra_dirs: Mutex::new(Vec::new()),
             unused: Mutex::default(),
+            server,
             next_id: AtomicU64::new(1),
             event_tx,
             _child: Arc::new(Mutex::new(child)),
@@ -317,6 +328,19 @@ impl AcpBackend for StdioAcpBackend {
             .collect();
         unused.retain(|id| Some(id.as_str()) == keep);
         taken
+    }
+
+    async fn api(&self, method: &str, request: Value) -> Result<Value> {
+        let server = self.server.as_ref().context("agy is not running")?;
+        server.call(method, &request).await
+    }
+
+    fn local_server(&self) -> Option<Arc<AgyApi>> {
+        self.server.clone()
+    }
+
+    async fn add_unused_session(&self, session_id: &str) {
+        self.unused.lock().await.insert(session_id.to_string());
     }
 
     async fn close_session(&self, session_id: &str) -> Result<()> {
