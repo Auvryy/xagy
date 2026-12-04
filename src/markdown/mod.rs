@@ -1,4 +1,4 @@
 pub mod highlight;
 pub mod parser;
 
-pub use parser::{CodeBlock, RenderedMarkdown, render_markdown};
+pub use parser::{CodeBlock, Join, MarkdownLook, RenderedMarkdown, Row, render_markdown};

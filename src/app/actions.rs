@@ -22,6 +22,7 @@ use crate::app::tools::{keybindings, rename, voice};
 use crate::app::vim::{self, VimAction, VimMode};
 use crate::app::{delete_sessions, keymap, panel, requests};
 use crate::ui::clipboard::{copy_to_clipboard, read_clipboard_image, read_clipboard_text};
+use crate::ui::composer::move_row;
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
 
 const ENTER: KeyEvent = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -123,6 +124,12 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     let typed = app.modal == ActiveModal::None && app.focus == Focus::Composer;
     app.request_guard.last_key = Some((std::time::Instant::now(), typed));
 
+    // Its preview ends only when it is closed, so nothing else may open on top
+    if app.modal == ActiveModal::ThemePicker && !(ctrl && key.code == KeyCode::Char('c')) {
+        handle_theme_picker_key(app, key);
+        return;
+    }
+
     // 2. Global shortcuts (available regardless of focus)
     if ctrl {
         match key.code {
@@ -135,7 +142,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 return;
             }
             KeyCode::Char('y') => {
-                copy_latest_code_block(app);
+                copy_code_block(app);
                 return;
             }
             KeyCode::Char('t') => {
@@ -252,10 +259,6 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             handle_mode_picker_key(app, backend, key).await;
             return;
         }
-        ActiveModal::ThemePicker => {
-            handle_theme_picker_key(app, key);
-            return;
-        }
         ActiveModal::Help => {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('?' | 'q') => app.modal = ActiveModal::None,
@@ -321,7 +324,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             handle_confirm_key(app, backend, key).await;
             return;
         }
-        ActiveModal::PermissionPrompt | ActiveModal::Question | ActiveModal::None => {}
+        ActiveModal::PermissionPrompt
+        | ActiveModal::Question
+        | ActiveModal::ThemePicker
+        | ActiveModal::None => {}
     }
 
     // While the chat is scrolled up, Esc goes back to the bottom first
@@ -364,7 +370,11 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         return;
     }
 
-    if app.config.ui.vim_mode && app.focus != Focus::Composer && handle_vim_view_key(app, key) {
+    // The diff covers the chat
+    if app.diff_inspector_open && app.focus == Focus::Conversation {
+        app.focus = Focus::DiffInspector;
+    }
+    if app.focus != Focus::Composer && handle_vim_view_key(app, key) {
         return;
     }
 
@@ -373,27 +383,28 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 app.diff_inspector_open = false;
-                app.focus = if app.sidebar_open {
+                app.focus = if app.sidebar_rect.is_some() && app.show_inspector {
                     Focus::Sidebar
                 } else {
                     Focus::Conversation
                 };
             }
+            KeyCode::Char('i') => {
+                app.focus = Focus::Composer;
+                app.composer.vim.mode = VimMode::Insert;
+            }
+            KeyCode::Char('?') => open_help(app),
+            KeyCode::Tab => app.toggle_sidebar(),
             KeyCode::Char('s') => {
                 app.diff_style = app.diff_style.toggle();
+                app.diff_scroll = 0;
                 app.set_toast(format!("Diff view: {}", app.diff_style.label()));
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                app.diff_scroll = app.diff_scroll.saturating_add(1).min(app.diff_max_scroll);
+                app.diff_scroll = scroll_by(app.diff_scroll, 1, app.diff_max_scroll);
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                app.diff_scroll = app.diff_scroll.saturating_sub(1);
-            }
-            KeyCode::PageDown => {
-                app.diff_scroll = app.diff_scroll.saturating_add(16).min(app.diff_max_scroll);
-            }
-            KeyCode::PageUp => {
-                app.diff_scroll = app.diff_scroll.saturating_sub(16);
+                app.diff_scroll = scroll_by(app.diff_scroll, -1, app.diff_max_scroll);
             }
             KeyCode::Char('n') if !app.changed_files.is_empty() => {
                 app.diff_selected_file = (app.diff_selected_file + 1) % app.changed_files.len();
@@ -457,63 +468,9 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         KeyCode::Char(']') => {
             jump_prompt(app, true);
         }
-        KeyCode::Char('d') | KeyCode::Enter
-            if app.focus == Focus::Sidebar || !app.changed_files.is_empty() =>
-        {
-            open_diff_inspector(app);
-        }
-        KeyCode::Char('j') | KeyCode::Down => {
-            if app.focus == Focus::Sidebar {
-                match app.sidebar_tab {
-                    SidebarTab::Thinking => {
-                        app.thinking_scroll = app.thinking_scroll.saturating_add(1);
-                    }
-                    SidebarTab::Tools => {
-                        if !app.tool_calls.is_empty() {
-                            app.sidebar_selected =
-                                (app.sidebar_selected + 1).min(app.tool_calls.len() - 1);
-                        }
-                    }
-                    SidebarTab::Files => {
-                        if !app.changed_files.is_empty() {
-                            app.sidebar_selected =
-                                (app.sidebar_selected + 1).min(app.changed_files.len() - 1);
-                        }
-                    }
-                }
-            } else {
-                app.conv_scroll = app.conv_scroll.saturating_add(1).min(app.conv_max_scroll);
-                app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
-            }
-        }
-        KeyCode::Char('k') | KeyCode::Up => {
-            if app.focus == Focus::Sidebar {
-                if app.sidebar_tab == SidebarTab::Thinking {
-                    app.thinking_follow_tail = false;
-                    app.thinking_scroll = app.thinking_scroll.saturating_sub(1);
-                } else {
-                    app.sidebar_selected = app.sidebar_selected.saturating_sub(1);
-                }
-            } else {
-                app.conv_follow_tail = false;
-                app.conv_scroll = app.conv_scroll.saturating_sub(1);
-            }
-        }
-        KeyCode::PageDown => {
-            app.conv_scroll = app.conv_scroll.saturating_add(18).min(app.conv_max_scroll);
-            app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
-        }
-        KeyCode::PageUp => {
-            app.conv_follow_tail = false;
-            app.conv_scroll = app.conv_scroll.saturating_sub(18);
-        }
-        KeyCode::Char('G') | KeyCode::End => {
-            app.conv_follow_tail = true;
-        }
-        KeyCode::Home => {
-            app.conv_follow_tail = false;
-            app.conv_scroll = 0;
-        }
+        KeyCode::Char('d') | KeyCode::Enter => open_diff_inspector(app),
+        KeyCode::Char('j') | KeyCode::Down => move_view(app, 1),
+        KeyCode::Char('k') | KeyCode::Up => move_view(app, -1),
         KeyCode::Char('g') => {
             app.toggle_glass();
         }
@@ -530,7 +487,9 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             app.focus = Focus::Conversation;
         }
         KeyCode::Right | KeyCode::Char('l')
-            if app.focus == Focus::Conversation && app.sidebar_open && app.show_inspector =>
+            if app.focus == Focus::Conversation
+                && app.sidebar_rect.is_some()
+                && app.show_inspector =>
         {
             app.focus = Focus::Sidebar;
         }
@@ -594,45 +553,29 @@ fn scroll_by(pos: usize, delta: isize, max: usize) -> usize {
     pos.saturating_add_signed(delta).min(max)
 }
 
+/// A page, with a few lines that stay in view.
+fn page_rows(app: &AppState) -> isize {
+    app.main_pane_rect.height.saturating_sub(2).max(1) as isize
+}
+
 fn scroll_conversation(app: &mut AppState, delta: isize) {
     app.conv_scroll = scroll_by(app.conv_scroll, delta, app.conv_max_scroll);
     app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
 }
 
-/// `gg`, `G`, Ctrl+D/U and Ctrl+F/B while reading the chat, sidebar or a diff.
-fn handle_vim_view_key(app: &mut AppState, key: KeyEvent) -> bool {
-    let had_g = std::mem::take(&mut app.composer.vim.view_g);
-    let page = app.main_pane_rect.height.max(2) as isize;
-    let delta = if key.modifiers.contains(KeyModifiers::CONTROL) {
-        match key.code {
-            KeyCode::Char('d') => page / 2,
-            KeyCode::Char('u') => -(page / 2),
-            KeyCode::Char('f') => page,
-            KeyCode::Char('b') => -page,
-            _ => return false,
-        }
-    } else {
-        match key.code {
-            KeyCode::Char('g') if key.modifiers.is_empty() => {
-                if !had_g {
-                    app.composer.vim.view_g = true;
-                    return true;
-                }
-                isize::MIN
-            }
-            KeyCode::Char('G') => isize::MAX,
-            _ => return false,
-        }
-    };
+fn scroll_thinking(app: &mut AppState, delta: isize) {
+    app.thinking_scroll = scroll_by(app.thinking_scroll, delta, app.thinking_max_scroll);
+    app.thinking_follow_tail = app.thinking_scroll >= app.thinking_max_scroll;
+}
 
+/// Scroll what has the focus, or move its selection.
+fn move_view(app: &mut AppState, delta: isize) {
     match app.focus {
         Focus::DiffInspector => {
             app.diff_scroll = scroll_by(app.diff_scroll, delta, app.diff_max_scroll);
         }
         Focus::Sidebar if app.sidebar_tab == SidebarTab::Thinking => {
-            // The renderer clamps the scroll to the content
-            app.thinking_follow_tail = delta == isize::MAX;
-            app.thinking_scroll = scroll_by(app.thinking_scroll, delta, u16::MAX as usize);
+            scroll_thinking(app, delta);
         }
         Focus::Sidebar => {
             let total = if app.sidebar_tab == SidebarTab::Tools {
@@ -644,6 +587,40 @@ fn handle_vim_view_key(app: &mut AppState, key: KeyEvent) -> bool {
         }
         _ => scroll_conversation(app, delta),
     }
+}
+
+/// Ctrl+D/U, Ctrl+F/B, PageUp and PageDown while reading the chat, sidebar or a diff, and `gg`
+/// in vim mode.
+fn handle_vim_view_key(app: &mut AppState, key: KeyEvent) -> bool {
+    let had_g = std::mem::take(&mut app.composer.vim.view_g);
+    let page = page_rows(app);
+    let delta = if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('d') => page / 2,
+            KeyCode::Char('u') => -(page / 2),
+            KeyCode::Char('f') => page,
+            KeyCode::Char('b') => -page,
+            _ => return false,
+        }
+    } else {
+        match key.code {
+            KeyCode::PageDown => page,
+            KeyCode::PageUp => -page,
+            KeyCode::Home => isize::MIN,
+            KeyCode::End => isize::MAX,
+            KeyCode::Char('g') if key.modifiers.is_empty() && app.config.ui.vim_mode => {
+                if !had_g {
+                    app.composer.vim.view_g = true;
+                    return true;
+                }
+                isize::MIN
+            }
+            KeyCode::Char('G') => isize::MAX,
+            _ => return false,
+        }
+    };
+
+    move_view(app, delta);
     true
 }
 
@@ -846,7 +823,11 @@ async fn handle_composer_key(
             app.toggle_sidebar();
         }
         KeyCode::Esc => {
-            app.focus = Focus::Conversation;
+            app.focus = if app.diff_inspector_open {
+                Focus::DiffInspector
+            } else {
+                Focus::Conversation
+            };
         }
         KeyCode::Enter if shift || alt => {
             checkpoint_unless_vim(app, None);
@@ -869,17 +850,19 @@ async fn handle_composer_key(
             refresh_composer_popups(app);
         }
         KeyCode::Up => {
-            if !app.composer.move_up() {
+            let width = app.composer_rect.width;
+            if !move_row(&mut app.composer, width, false) {
                 recall_history(app, false);
             }
         }
         KeyCode::Down => {
-            if !app.composer.move_down() {
+            let width = app.composer_rect.width;
+            if !move_row(&mut app.composer, width, true) {
                 recall_history(app, true);
             }
         }
         KeyCode::PageUp | KeyCode::PageDown => {
-            let page = app.main_pane_rect.height.saturating_sub(2).max(1) as isize;
+            let page = page_rows(app);
             let down = key.code == KeyCode::PageDown;
             scroll_conversation(app, if down { page } else { -page });
         }
@@ -1542,6 +1525,26 @@ async fn handle_confirm_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, k
     }
 }
 
+/// Scroll the pane under the mouse.
+fn wheel_pane(app: &mut AppState, mouse: MouseEvent, step: isize) {
+    app.selection = None;
+    let at = (mouse.column, mouse.row).into();
+    if app.sidebar_rect.is_some_and(|r| r.contains(at)) {
+        if app.sidebar_tab == SidebarTab::Thinking {
+            scroll_thinking(app, step * 3);
+        } else if app.focus == Focus::Sidebar {
+            move_view(app, step);
+        } else {
+            // The renderer clamps the scroll to the content
+            app.sidebar_scroll = app.sidebar_scroll.saturating_add_signed(step * 2);
+        }
+    } else if app.diff_inspector_open {
+        app.diff_scroll = scroll_by(app.diff_scroll, step * 3, app.diff_max_scroll);
+    } else {
+        scroll_conversation(app, step * 3);
+    }
+}
+
 pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
     let wheel = match mouse.kind {
         MouseEventKind::ScrollUp => Some(-1),
@@ -1607,29 +1610,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             ActiveModal::InfoModal => {
                 app.info_modal_scroll = app.info_modal_scroll.saturating_sub(3);
             }
-            _ => {
-                app.selection = None;
-                if let Some(sr) = app.sidebar_rect
-                    && mouse.column >= sr.x
-                    && mouse.column < sr.x + sr.width
-                    && mouse.row >= sr.y
-                    && mouse.row < sr.y + sr.height
-                {
-                    if app.sidebar_tab == SidebarTab::Thinking {
-                        app.thinking_follow_tail = false;
-                        app.thinking_scroll = app.thinking_scroll.saturating_sub(3);
-                    } else {
-                        app.sidebar_scroll = app.sidebar_scroll.saturating_sub(2);
-                    }
-                    return;
-                }
-                if app.diff_inspector_open {
-                    app.diff_scroll = app.diff_scroll.saturating_sub(3);
-                } else {
-                    app.conv_follow_tail = false;
-                    app.conv_scroll = app.conv_scroll.saturating_sub(3);
-                }
-            }
+            _ => wheel_pane(app, mouse, -1),
         },
         MouseEventKind::ScrollDown => match app.modal {
             ActiveModal::ModelPicker => {
@@ -1659,28 +1640,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                     .saturating_add(3)
                     .min(app.info_modal_rows.saturating_sub(1));
             }
-            _ => {
-                app.selection = None;
-                if let Some(sr) = app.sidebar_rect
-                    && mouse.column >= sr.x
-                    && mouse.column < sr.x + sr.width
-                    && mouse.row >= sr.y
-                    && mouse.row < sr.y + sr.height
-                {
-                    if app.sidebar_tab == SidebarTab::Thinking {
-                        app.thinking_scroll = app.thinking_scroll.saturating_add(3);
-                    } else {
-                        app.sidebar_scroll = app.sidebar_scroll.saturating_add(2);
-                    }
-                    return;
-                }
-                if app.diff_inspector_open {
-                    app.diff_scroll = app.diff_scroll.saturating_add(3).min(app.diff_max_scroll);
-                } else {
-                    app.conv_scroll = app.conv_scroll.saturating_add(3).min(app.conv_max_scroll);
-                    app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
-                }
-            }
+            _ => wheel_pane(app, mouse, 1),
         },
         MouseEventKind::Down(MouseButton::Left) => {
             let mx = mouse.column;
@@ -2091,36 +2051,29 @@ fn step_agy_setting(app: &mut AppState, index: usize, forward: bool) {
 }
 
 fn jump_prompt(app: &mut AppState, forward: bool) {
-    if app.prompt_line_offsets.is_empty() {
-        return;
-    }
-    app.conv_follow_tail = false;
-    if forward {
-        if let Some(&target) = app
-            .prompt_line_offsets
-            .iter()
-            .find(|&&off| off > app.conv_scroll + 1)
-        {
-            app.conv_scroll = target;
-        }
-    } else if let Some(&target) = app
-        .prompt_line_offsets
-        .iter()
-        .rev()
-        .find(|&&off| off < app.conv_scroll)
-    {
-        app.conv_scroll = target;
+    let at = app.conv_scroll;
+    let target = if forward {
+        app.transcript.prompts().find(|&line| line > at + 1)
+    } else {
+        app.transcript.prompts().rev().find(|&line| line < at)
+    };
+    if let Some(line) = target {
+        app.conv_scroll = line.min(app.conv_max_scroll);
+        app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
     }
 }
 
-fn copy_latest_code_block(app: &mut AppState) {
-    if let Some(cb) = app.code_blocks.last() {
+/// Copy the lowest code block on screen.
+fn copy_code_block(app: &mut AppState) {
+    let bottom = app.conv_scroll + app.main_pane_rect.height as usize;
+    if let Some(cb) = app.transcript.code_above(bottom) {
         copy_to_clipboard(&cb.code);
-        let line_count = cb.code.lines().count().max(1);
-        app.set_toast(format!(
-            "Copied {} code block #{} ({line_count} lines)",
+        let lines = cb.code.lines().count().max(1);
+        let text = format!(
+            "Copied {} code block #{} ({lines} lines)",
             cb.language, cb.index
-        ));
+        );
+        app.set_toast(text);
     } else {
         app.set_toast("No code block to copy");
     }
@@ -2131,34 +2084,28 @@ pub(super) fn open_diff_inspector(app: &mut AppState) {
         app.set_toast("No file diffs in this session yet");
         return;
     }
-    let file_idx = if app.focus == Focus::Sidebar && app.sidebar_tab == SidebarTab::Files {
-        app.sidebar_selected.min(app.changed_files.len() - 1)
-    } else if app.focus == Focus::Sidebar && app.sidebar_selected < app.tool_calls.len() {
-        let tc = &app.tool_calls[app.sidebar_selected];
-        app.changed_files
-            .iter()
-            .position(|f| f.tool_call_id == tc.id)
-            .or_else(|| {
-                app.changed_files
-                    .iter()
-                    .position(|f| tc.locations.iter().any(|loc| loc == &f.path))
-            })
-            .unwrap_or(0)
-    } else {
-        app.sidebar_selected
-            .saturating_sub(app.tool_calls.len())
-            .min(app.changed_files.len() - 1)
+    let last = app.changed_files.len() - 1;
+    let file_idx = match (app.focus, app.sidebar_tab) {
+        (Focus::Sidebar, SidebarTab::Files) => app.sidebar_selected.min(last),
+        (Focus::Sidebar, SidebarTab::Tools) if !app.tool_calls.is_empty() => {
+            let tool = &app.tool_calls[app.sidebar_selected.min(app.tool_calls.len() - 1)];
+            let files = &app.changed_files;
+            let changed = files
+                .iter()
+                .position(|f| f.tool_call_id == tool.id)
+                .or_else(|| files.iter().position(|f| tool.locations.contains(&f.path)));
+            let Some(i) = changed else {
+                app.set_toast("This tool changed no file");
+                return;
+            };
+            i
+        }
+        _ => last,
     };
     app.diff_selected_file = file_idx;
     app.diff_scroll = 0;
     app.diff_inspector_open = true;
     app.focus = Focus::DiffInspector;
-}
-
-impl AppState {
-    pub fn sidebar_item_count(&self) -> usize {
-        self.tool_calls.len() + self.changed_files.len()
-    }
 }
 
 fn step_theme_picker(app: &mut AppState, down: bool) {

@@ -17,6 +17,7 @@ pub mod shell;
 pub mod state;
 pub mod status;
 pub mod tools;
+pub mod transcript;
 pub mod vim;
 
 pub use state::{ActiveModal, AppState, Focus, SidebarTab, ToolStatus, UiAsyncEvent};

@@ -113,32 +113,37 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
     };
 
     let render_w = (inner.width as usize).min(98);
-    app.rebuild_conversation_cache(render_w);
+    app.update_transcript(render_w);
 
-    let total_lines = app.rendered_lines.len();
+    let total_lines = app.transcript.len();
     let view_h = inner.height as usize;
     let max_scroll = total_lines.saturating_sub(view_h);
     app.conv_max_scroll = max_scroll;
 
-    if app.conv_follow_tail {
+    // Text does not move away while the mouse selects it
+    let selecting = app.selection.is_some_and(|s| s.active);
+    if app.conv_follow_tail && !selecting {
         app.conv_scroll = max_scroll;
     } else {
         app.conv_scroll = app.conv_scroll.min(max_scroll);
     }
 
-    let para = Paragraph::new(app.rendered_lines.clone())
-        .style(Style::default().bg(app.palette.bg_base))
-        .scroll((app.conv_scroll as u16, 0));
+    let rows = app.transcript.visible(app.conv_scroll, view_h);
+    for (y, row) in (inner.y..).zip(&rows) {
+        app.copy_rows.insert(y, (inner.x + row.gutter, row.join));
+    }
+    let lines: Vec<Line> = rows.into_iter().map(|r| r.line).collect();
+    let para = Paragraph::new(lines).style(Style::default().bg(app.palette.bg_base));
 
     frame.render_widget(para, inner);
 
     // Render attached images inside scroll-safe conversation slots
     if app.modal == ActiveModal::None && !app.diff_inspector_open {
-        for slot in &app.conv_image_slots {
-            if slot.line_start >= app.conv_scroll
-                && slot.line_start + slot.line_height <= app.conv_scroll + view_h
+        for (line_start, slot) in app.transcript.images() {
+            if line_start >= app.conv_scroll
+                && line_start + slot.line_height <= app.conv_scroll + view_h
             {
-                let y = inner.y + (slot.line_start - app.conv_scroll) as u16;
+                let y = inner.y + (line_start - app.conv_scroll) as u16;
                 let slot_w = inner.width.saturating_sub(4).min(28);
                 let slot_rect = Rect {
                     x: inner.x + 2,

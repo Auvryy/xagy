@@ -2,7 +2,8 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::text::Line;
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 
 use crate::app::{AppState, Focus};
 use crate::theme::ThemePalette;
@@ -16,6 +17,9 @@ use crate::ui::sidebar::render_sidebar;
 /// Narrower terminals show the chat only.
 pub const SIDEBAR_MIN_WIDTH: u16 = 96;
 
+/// Columns and rows that the dialogs need.
+const MIN_SIZE: (u16, u16) = (24, 8);
+
 pub fn draw(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     app.kitty_placements.clear();
@@ -25,11 +29,26 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     app.session_modal_rect = None;
     app.session_rows_rect = None;
     app.key_buttons.clear();
+    app.copy_rows.clear();
+    app.copy_panes.clear();
     app.refresh_branch();
     app.jump_rect = None;
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);
+
+    if area.width < MIN_SIZE.0 || area.height < MIN_SIZE.1 {
+        // Nothing can be clicked or selected now
+        app.main_pane_rect = Rect::default();
+        app.composer_rect = Rect::default();
+        app.sidebar_rect = None;
+        let text = Paragraph::new("Make this window larger").wrap(Wrap { trim: true });
+        frame.render_widget(
+            text.style(Style::default().fg(app.palette.fg_primary)),
+            area,
+        );
+        return;
+    }
 
     let comp_h = composer_height(app, area.width).min(area.height.saturating_sub(6));
     let root = Layout::default()
@@ -102,52 +121,16 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
 
     render_modal(frame, area, app);
 
-    // Snapshot rendered cells for mouse text selection & copy
-    let buf = frame.buffer_mut();
-    app.screen_cells = (0..area.height)
-        .map(|y| {
-            (0..area.width)
-                .map(|x| {
-                    buf.cell((x, y))
-                        .map(|c| c.symbol().to_string())
-                        .unwrap_or_default()
-                })
-                .collect()
-        })
-        .collect();
-
+    // For selecting text with the mouse
+    app.screen.clone_from(frame.buffer_mut());
     if let Some(sel) = app.selection {
-        let clamp = app.selection_clamp_rect(&sel);
-        let x_lo = clamp.map_or(0, |r| r.x);
-        let x_hi = clamp
-            .map_or(area.width.saturating_sub(1), |r| {
-                r.x + r.width.saturating_sub(1)
-            })
-            .min(area.width.saturating_sub(1));
         for y in 0..area.height {
-            let Some(row_cells) = app.screen_cells.get(y as usize) else {
+            let Some((from, to)) = app.selected_columns(&sel, y) else {
                 continue;
             };
-            let mut first_ch: Option<u16> = None;
-            let mut last_ch: Option<u16> = None;
-            for x in x_lo..=x_hi {
-                let sym = row_cells.get(x as usize).map_or("", String::as_str);
-                if !sym.trim().is_empty() {
-                    if first_ch.is_none() {
-                        first_ch = Some(x);
-                    }
-                    last_ch = Some(x);
-                }
-            }
-            let (Some(lo), Some(hi)) = (first_ch, last_ch) else {
-                continue;
-            };
-            for x in lo..=hi {
-                if sel.contains(x, y, clamp)
-                    && let Some(c) = buf.cell_mut((x, y))
-                {
-                    c.set_style(c.style().add_modifier(Modifier::REVERSED));
-                }
+            for x in from..=to {
+                let cell = &mut frame.buffer_mut()[(x, y)];
+                cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
             }
         }
     }
@@ -161,6 +144,13 @@ fn fill_bg(area: Rect, buf: &mut Buffer, bg: Color) {
             }
         }
     }
+}
+
+/// Draw lines from `scroll` on. Only what is visible is drawn, however long the list is.
+pub fn draw_lines(frame: &mut Frame, area: Rect, lines: Vec<Line>, scroll: usize, bg: Color) {
+    let rows = lines.into_iter().skip(scroll).take(area.height as usize);
+    let text: Vec<Line> = rows.collect();
+    frame.render_widget(Paragraph::new(text).style(Style::default().bg(bg)), area);
 }
 
 pub fn draw_hline(

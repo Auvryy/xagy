@@ -2,14 +2,18 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
-use unicode_width::UnicodeWidthChar;
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
-use crate::app::state::{KittyImagePlacement, display_path};
+use crate::app::keymap::with_current_keys;
+use crate::app::state::{ComposerState, KittyImagePlacement, display_path};
 use crate::app::vim::{self, VimMode};
 use crate::app::{ActiveModal, AppState, Focus};
+use crate::markdown::Join;
 use crate::ui::clipboard::fit_kitty_cells;
 use crate::ui::layout::{adjust_scroll, draw_hline, render_sleek_scrollbar};
+use crate::ui::modals::{put_str, text_width};
 
 /// Entries visible at once in the `/command` and `@file` popups.
 const POPUP_ROWS: usize = 8;
@@ -92,6 +96,42 @@ pub fn style_composer_line(app: &AppState, row_idx: usize, line: &str) -> Vec<Sl
     kinds
 }
 
+const TAB: &str = "    ";
+
+fn column_width(g: &str) -> usize {
+    if g == "\t" { TAB.len() } else { g.width() }
+}
+
+/// Columns for the text of the prompt.
+fn prompt_width(area_width: u16) -> usize {
+    area_width.saturating_sub(7).max(6) as usize
+}
+
+/// Move the cursor one row on screen. False at the first or last row.
+pub fn move_row(c: &mut ComposerState, area_width: u16, down: bool) -> bool {
+    let (rows, row, col) = wrap_composer(&c.lines, c.row, c.col, prompt_width(area_width));
+    let target = if down { row + 1 } else { row.wrapping_sub(1) };
+    let Some(target) = rows.get(target) else {
+        return false;
+    };
+    let (mut used, mut chars) = (0, 0);
+    let mut parts = target.text.graphemes(true).peekable();
+    while let Some(g) = parts.next() {
+        let goes_on = rows
+            .iter()
+            .any(|r| r.row_idx == target.row_idx && r.char_start > target.char_start);
+        // The place behind the last character belongs to the next row
+        if used + column_width(g) > col || (parts.peek().is_none() && goes_on) {
+            break;
+        }
+        used += column_width(g);
+        chars += g.chars().count();
+    }
+    c.row = target.row_idx;
+    c.col = target.char_start + chars;
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrappedLine {
     pub is_prompt_start: bool,
@@ -117,9 +157,10 @@ pub fn wrap_composer(
         let mut is_first_wrap = true;
         let mut seg_start = 0usize;
 
-        for (char_idx, ch) in line.chars().enumerate() {
-            let ch_w = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if buf_w + ch_w > content_w && !buf.is_empty() {
+        let mut char_idx = 0;
+        for g in line.graphemes(true) {
+            let width = column_width(g);
+            if buf_w + width > content_w && !buf.is_empty() {
                 visual.push(WrappedLine {
                     is_prompt_start: row_idx == 0 && is_first_wrap,
                     row_idx,
@@ -130,12 +171,14 @@ pub fn wrap_composer(
                 is_first_wrap = false;
                 seg_start = char_idx;
             }
-            if row_idx == cursor_row && char_idx == cursor_col {
+            let chars = g.chars().count();
+            if row_idx == cursor_row && (char_idx..char_idx + chars).contains(&cursor_col) {
                 cur_vis_row = visual.len();
                 cur_vis_col = buf_w;
             }
-            buf.push(ch);
-            buf_w += ch_w;
+            buf.push_str(g);
+            buf_w += width;
+            char_idx += chars;
         }
 
         if row_idx == cursor_row && cursor_col >= line.chars().count() {
@@ -164,8 +207,7 @@ pub fn wrap_composer(
 }
 
 pub fn composer_height(app: &AppState, area_width: u16) -> u16 {
-    let input_w = area_width.saturating_sub(4).max(10);
-    let content_w = input_w.saturating_sub(3).max(6) as usize;
+    let content_w = prompt_width(area_width);
     let (visual, _, _) = wrap_composer(
         &app.composer.lines,
         app.composer.row,
@@ -212,7 +254,7 @@ pub fn render_composer(
     // Where `!commands` run. Hidden while writing to agy.
     let shell = app.typing_shell_command();
     let idle = !app.composer.has_text() && app.composer.images.is_empty() && !app.streaming;
-    if shell || idle {
+    if (shell || idle) && chunks[0].height > 0 {
         let end = sidebar_x.unwrap_or(area.x + area.width);
         let room = end.saturating_sub(area.x + 6);
         let text = format!(" {} ", display_path(&app.shell_cwd, room as usize));
@@ -241,11 +283,11 @@ pub fn render_composer(
     let input_area = Rect {
         x: text_chunk.x.saturating_add(2),
         y: text_chunk.y,
-        width: text_chunk.width.saturating_sub(4).max(10),
+        width: text_chunk.width.saturating_sub(4),
         height: text_chunk.height,
     };
 
-    let content_w = input_area.width.saturating_sub(3).max(6) as usize;
+    let content_w = prompt_width(text_chunk.width);
     let max_visible = input_area.height.max(1) as usize;
     let (visual_lines, cur_vis_row, cur_vis_col) = wrap_composer(
         &app.composer.lines,
@@ -306,6 +348,10 @@ pub fn render_composer(
                 let selected = vim::selected_cols(&app.composer, vl.row_idx);
                 let mut run_kind: Option<(SlashHighlight, bool)> = None;
                 let mut run_text = String::new();
+                let push = |text: &mut String, ch: char| match ch {
+                    '\t' => text.push_str(TAB),
+                    ch => text.push(ch),
+                };
                 let style_for = |(k, selected): (SlashHighlight, bool)| match k {
                     _ if selected => Style::default()
                         .fg(p.fg_primary)
@@ -334,14 +380,14 @@ pub fn render_composer(
                     let col = vl.char_start + offset;
                     let k = (k, selected.is_some_and(|(s, e)| col >= s && col < e));
                     if run_kind == Some(k) {
-                        run_text.push(ch);
+                        push(&mut run_text, ch);
                     } else {
                         if let Some(prev) = run_kind {
                             spans
                                 .push(Span::styled(std::mem::take(&mut run_text), style_for(prev)));
                         }
                         run_kind = Some(k);
-                        run_text.push(ch);
+                        push(&mut run_text, ch);
                     }
                 }
                 if let Some(prev) = run_kind {
@@ -356,6 +402,16 @@ pub fn render_composer(
         Paragraph::new(display_lines).style(Style::default().bg(bg)),
         input_area,
     );
+
+    let rows = visual_lines.iter().skip(scroll_y).take(max_visible);
+    for (y, row) in (input_area.y..).zip(rows) {
+        let join = if row.char_start > 0 {
+            Join::Nothing
+        } else {
+            Join::Newline
+        };
+        app.copy_rows.insert(y, (input_area.x + 2, join));
+    }
 
     if is_focused {
         let vis_y = cur_vis_row.saturating_sub(scroll_y) as u16;
@@ -379,9 +435,27 @@ pub fn render_composer(
     let legend = if shell {
         format!("  {shell_hint}")
     } else {
-        format!(
-            "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · /theme · /usage · /settings · Tab panels · /help"
-        )
+        // The last ones go first when there is no room
+        let keys = |text| with_current_keys(&app.config.keys, text);
+        let mut hints = vec![
+            (0, "Enter send".to_string()),
+            (6, "/help".to_string()),
+            (5, keys("Tab panels")),
+            (1, "S-Enter newline".to_string()),
+            (2, keys("Ctrl+V img")),
+            (4, "/settings".to_string()),
+            (3, "/usage".to_string()),
+        ];
+        let line = |hints: &[(u8, String)]| {
+            let mut hints: Vec<_> = hints.iter().collect();
+            hints.sort_by_key(|h| h.0);
+            let texts: Vec<&str> = hints.iter().map(|h| h.1.as_str()).collect();
+            format!("  {tok_prefix}{}", texts.join(" · "))
+        };
+        while hints.len() > 2 && line(&hints).width() > area.width as usize {
+            hints.pop();
+        }
+        line(&hints)
     };
     let dim = Style::default().fg(p.fg_dim).bg(bg);
     let legend_line = if app.config.ui.vim_mode {
@@ -449,10 +523,13 @@ pub fn render_composer(
     }
 
     let total = rows.len();
-    let h = (total.min(POPUP_ROWS) as u16 + 2).min(chunks[0].y.max(3));
+    let h = (total.min(POPUP_ROWS) as u16 + 2).min(chunks[0].y);
+    if h < 3 {
+        return;
+    }
     let popup_area = Rect {
         x: input_area.x,
-        y: chunks[0].y.saturating_sub(h),
+        y: chunks[0].y - h,
         width: input_area.width.min(max_w),
         height: h,
     };
@@ -509,17 +586,17 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let bg = p.bg_base;
     let buf = frame.buffer_mut();
 
+    let keys = |text| with_current_keys(&app.config.keys, text);
     let hdr = format!(
-        "Attachments ({}) · Ctrl+V add · Alt+P zoom · Alt+X remove · click [×] to remove",
-        app.composer.images.len()
+        "Attachments ({}) · {} add · {} zoom · {} remove",
+        app.composer.images.len(),
+        keys("Ctrl+V"),
+        keys("Alt+P"),
+        keys("Alt+X")
     );
+    let muted = Style::default().fg(p.fg_muted).bg(bg);
     let hdr_w = area.width.saturating_sub(4);
-    for (i, ch) in hdr.chars().take(hdr_w as usize).enumerate() {
-        if let Some(c) = buf.cell_mut((area.x + 2 + i as u16, area.y)) {
-            c.set_char(ch)
-                .set_style(Style::default().fg(p.fg_muted).bg(bg));
-        }
-    }
+    put_str(buf, area.x + 2, area.y, &hdr, muted, hdr_w);
 
     let card_y = area.y + 1;
     let mut cur_x = area.x + 2;
@@ -537,6 +614,9 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
         };
         let info_w = 15u16;
         if cur_x + thumb_w + 1 + info_w > right_edge {
+            let more = format!("+{} more", app.composer.images.len() - idx);
+            let x = cur_x.min(right_edge.saturating_sub(text_width(&more)));
+            put_str(buf, x, card_y, &more, muted, right_edge.saturating_sub(x));
             break;
         }
 
@@ -567,28 +647,11 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
         let info_x = cur_x + thumb_w + 1;
         let id_str = format!("Img #{}", img.id);
-        for (i, ch) in id_str.chars().enumerate() {
-            if let Some(c) = buf.cell_mut((info_x + i as u16, card_y)) {
-                c.set_char(ch).set_style(
-                    Style::default()
-                        .fg(p.fg_primary)
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                );
-            }
-        }
+        let bold = Style::default().bg(bg).add_modifier(Modifier::BOLD);
+        put_str(buf, info_x, card_y, &id_str, bold.fg(p.fg_primary), info_w);
         let x_btn_x = info_x + id_str.chars().count() as u16 + 1;
         if x_btn_x + 3 <= right_edge {
-            for (i, ch) in "[×]".chars().enumerate() {
-                if let Some(c) = buf.cell_mut((x_btn_x + i as u16, card_y)) {
-                    c.set_char(ch).set_style(
-                        Style::default()
-                            .fg(p.error)
-                            .bg(bg)
-                            .add_modifier(Modifier::BOLD),
-                    );
-                }
-            }
+            put_str(buf, x_btn_x, card_y, "[×]", bold.fg(p.error), 3);
             remove_rects.push((
                 img.id,
                 Rect {
@@ -600,29 +663,14 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
             ));
         }
 
-        let dim_str = format!("{}×{}", img.width, img.height);
-        for (i, ch) in dim_str.chars().take(info_w as usize).enumerate() {
-            if let Some(c) = buf.cell_mut((info_x + i as u16, card_y + 1)) {
-                c.set_char(ch)
-                    .set_style(Style::default().fg(p.fg_secondary).bg(bg));
-            }
-        }
-
         let kb = (img.byte_len as f64 / 1024.0).max(0.1);
-        let size_str = format!("{kb:.1} KB");
-        for (i, ch) in size_str.chars().take(info_w as usize).enumerate() {
-            if let Some(c) = buf.cell_mut((info_x + i as u16, card_y + 2)) {
-                c.set_char(ch)
-                    .set_style(Style::default().fg(p.fg_muted).bg(bg));
-            }
-        }
-
-        let zoom_str = "[Alt+P] zoom";
-        for (i, ch) in zoom_str.chars().take(info_w as usize).enumerate() {
-            if let Some(c) = buf.cell_mut((info_x + i as u16, card_y + 3)) {
-                c.set_char(ch)
-                    .set_style(Style::default().fg(p.accent_primary).bg(bg));
-            }
+        let rows = [
+            (format!("{}×{}", img.width, img.height), p.fg_secondary),
+            (format!("{kb:.1} KB"), p.fg_muted),
+            (format!("[{}] zoom", keys("Alt+P")), p.accent_primary),
+        ];
+        for (y, (text, color)) in (card_y + 1..).zip(rows) {
+            put_str(buf, info_x, y, &text, muted.fg(color), info_w);
         }
 
         cur_x += thumb_w + 1 + info_w + 2;
@@ -642,103 +690,32 @@ fn render_floating_popup(
     rows: Vec<(bool, String)>,
     p: &crate::theme::ThemePalette,
 ) {
-    frame.render_widget(Clear, area);
-    let buf = frame.buffer_mut();
     let scrim = p.bg_elevated;
+    let dark = Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2);
+    let chosen = Style::default().fg(dark).bg(p.accent_primary);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(scrim));
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let buf = frame.buffer_mut();
+    let top = Rect { height: 1, ..area };
+    buf.set_style(top, Style::default().fg(p.accent_primary));
+    let title_style = chosen.add_modifier(Modifier::BOLD);
+    let title_w = area.width.saturating_sub(4);
+    put_str(buf, area.x + 2, area.y, title, title_style, title_w);
 
-    for y in area.y..area.y + area.height {
-        for x in area.x..area.x + area.width {
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.set_char(' ').set_style(Style::default().bg(scrim));
-            }
-        }
-    }
-    for x in area.x..area.x + area.width {
-        if let Some(c) = buf.cell_mut((x, area.y)) {
-            c.set_char('─')
-                .set_style(Style::default().fg(p.accent_primary).bg(scrim));
-        }
-        if let Some(c) = buf.cell_mut((x, area.y + area.height - 1)) {
-            c.set_char('─')
-                .set_style(Style::default().fg(p.border).bg(scrim));
-        }
-    }
-    for y in area.y..area.y + area.height {
-        if let Some(c) = buf.cell_mut((area.x, y)) {
-            c.set_char('│')
-                .set_style(Style::default().fg(p.border).bg(scrim));
-        }
-        if let Some(c) = buf.cell_mut((area.x + area.width - 1, y)) {
-            c.set_char('│')
-                .set_style(Style::default().fg(p.border).bg(scrim));
-        }
-    }
-    if area.width >= 2 && area.height >= 2 {
-        if let Some(c) = buf.cell_mut((area.x, area.y)) {
-            c.set_char('╭')
-                .set_style(Style::default().fg(p.accent_primary).bg(scrim));
-        }
-        if let Some(c) = buf.cell_mut((area.x + area.width - 1, area.y)) {
-            c.set_char('╮')
-                .set_style(Style::default().fg(p.accent_primary).bg(scrim));
-        }
-        if let Some(c) = buf.cell_mut((area.x, area.y + area.height - 1)) {
-            c.set_char('╰')
-                .set_style(Style::default().fg(p.border).bg(scrim));
-        }
-        if let Some(c) = buf.cell_mut((area.x + area.width - 1, area.y + area.height - 1)) {
-            c.set_char('╯')
-                .set_style(Style::default().fg(p.border).bg(scrim));
-        }
-    }
-    for (i, ch) in title
-        .chars()
-        .take(area.width.saturating_sub(4) as usize)
-        .enumerate()
-    {
-        if let Some(c) = buf.cell_mut((area.x + 2 + i as u16, area.y)) {
-            c.set_char(ch).set_style(
-                Style::default()
-                    .fg(Color::Rgb(
-                        p.bg_base_rgb.0,
-                        p.bg_base_rgb.1,
-                        p.bg_base_rgb.2,
-                    ))
-                    .bg(p.accent_primary)
-                    .add_modifier(Modifier::BOLD),
-            );
-        }
-    }
-
-    for (idx, (sel, text)) in rows
-        .into_iter()
-        .take(area.height.saturating_sub(2) as usize)
-        .enumerate()
-    {
-        let y = area.y + 1 + idx as u16;
-        let (fg, bg) = if sel {
-            (
-                Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2),
-                p.accent_primary,
-            )
+    let width = area.width.saturating_sub(2);
+    for (y, (selected, text)) in (area.y + 1..area.bottom() - 1).zip(rows) {
+        let style = if selected {
+            chosen
         } else {
-            (p.fg_secondary, scrim)
+            Style::default().fg(p.fg_secondary).bg(scrim)
         };
-        for x in area.x + 1..area.x + area.width.saturating_sub(1) {
-            if let Some(c) = buf.cell_mut((x, y)) {
-                c.set_char(' ').set_style(Style::default().bg(bg));
-            }
-        }
-        for (i, ch) in text
-            .chars()
-            .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
-            .take(area.width.saturating_sub(2) as usize)
-            .enumerate()
-        {
-            if let Some(c) = buf.cell_mut((area.x + 1 + i as u16, y)) {
-                c.set_char(ch).set_style(Style::default().fg(fg).bg(bg));
-            }
-        }
+        let row = Rect::new(area.x + 1, y, width, 1);
+        buf.set_style(row, style);
+        put_str(buf, row.x, y, &text, style, width);
     }
 }
 
@@ -762,8 +739,37 @@ mod tests {
     }
 
     #[test]
+    fn moves_by_rows_on_screen_and_whole_characters() {
+        let mut c = ComposerState::default();
+        c.insert_str("abcdefghij\tkl\r\nxy\rz");
+        assert_eq!(c.lines, ["abcdefghij\tkl", "xy", "z"]);
+        (c.row, c.col) = (1, 1);
+        // Area 13 leaves 6 columns: abcdef / ghij / <tab>kl
+        assert!(move_row(&mut c, 13, false));
+        assert_eq!((c.row, c.col), (0, 10));
+        assert!(move_row(&mut c, 13, false) && move_row(&mut c, 13, false));
+        assert_eq!((c.row, c.col), (0, 0));
+        assert!(!move_row(&mut c, 13, false));
+        (c.row, c.col) = (2, 1);
+        assert!(!move_row(&mut c, 13, true));
+
+        c.set_text("a👍🏽e\u{301}");
+        c.col = 5;
+        c.move_left();
+        assert_eq!(c.col, 3);
+        c.backspace();
+        assert_eq!(c.text(), "ae\u{301}");
+        c.delete();
+        assert_eq!(c.text(), "a");
+    }
+
+    #[test]
     fn slash_command_highlighter_distinguishes_valid_partial_typo_and_paths() {
-        let app = AppState::new(crate::config::Config::default(), "/tmp".to_string());
+        let mut app = AppState::new(crate::config::Config::default(), "/tmp".to_string());
+        app.available_commands = vec![crate::acp::protocol::AvailableCommand {
+            name: "goal".to_string(),
+            description: String::new(),
+        }];
         let valid = style_composer_line(&app, 0, "/goal fix bug");
         assert_eq!(&valid[0..5], &[SlashHighlight::Valid; 5]);
         assert_eq!(valid[5], SlashHighlight::Normal);

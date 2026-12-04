@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -5,9 +7,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::state::{ToolCallRecord, Turn};
+use crate::app::keymap::with_current_keys;
+use crate::app::state::{ToolCallRecord, Turn, display_path, fit, wrap_line};
 use crate::app::{AppState, Focus, SidebarTab, ToolStatus};
-use crate::ui::layout::{adjust_scroll, draw_hline, render_sleek_scrollbar};
+use crate::ui::layout::{adjust_scroll, draw_hline, draw_lines, render_sleek_scrollbar};
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -61,8 +64,9 @@ fn render_inspector_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
 /// Right-aligned shortcut on a panel's title row, if the title leaves room for it.
 fn render_panel_key(frame: &mut Frame, area: Rect, title_w: usize, key: &str, app: &AppState) {
-    let w = key.len() as u16;
-    if area.height == 0 || (area.width as usize) < title_w + key.len() + 3 {
+    let key = with_current_keys(&app.config.keys, key);
+    let w = key.width() as u16;
+    if area.height == 0 || (area.width as usize) < title_w + key.width() + 3 {
         return;
     }
     let rect = Rect {
@@ -74,7 +78,7 @@ fn render_panel_key(frame: &mut Frame, area: Rect, title_w: usize, key: &str, ap
     let style = Style::default()
         .fg(app.palette.fg_dim)
         .bg(app.palette.bg_base);
-    frame.render_widget(Paragraph::new(Span::styled(key.to_string(), style)), rect);
+    frame.render_widget(Paragraph::new(Span::styled(key, style)), rect);
 }
 
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
@@ -143,88 +147,73 @@ fn render_thinking_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let spin = SPINNER[app.spinner_tick % SPINNER.len()];
-
-    let thought_turns: Vec<(usize, &str, u64, bool)> = app
-        .turns
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, t)| match t {
+    let mut prompt = 0;
+    for (i, turn) in app.turns.iter().enumerate() {
+        let (thinking, ms, streaming) = match turn {
+            Turn::User { prompt_index, .. } => {
+                prompt = *prompt_index;
+                continue;
+            }
             Turn::Assistant {
                 thinking,
                 thinking_duration_ms,
                 streaming,
                 ..
-            } if !thinking.trim().is_empty() => Some((
-                idx + 1,
-                thinking.as_str(),
-                *thinking_duration_ms,
-                *streaming,
-            )),
-            _ => None,
-        })
-        .collect();
+            } if !thinking.trim().is_empty() => (thinking, *thinking_duration_ms, *streaming),
+            _ => continue,
+        };
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        let secs = ms as f32 / 1000.0;
+        let (mark, word, color) = if streaming {
+            (spin, "Thinking", p.accent_primary)
+        } else {
+            ('◈', "Thought", p.accent_secondary)
+        };
+        let title = format!("{mark} {word} · prompt #{prompt} ({secs:.1}s)");
+        let style = Style::default().fg(color).bg(bg);
+        lines.push(Line::from(Span::styled(
+            title,
+            style.add_modifier(Modifier::BOLD),
+        )));
 
-    if thought_turns.is_empty() {
+        // Wrap it again only when it changed
+        let width = inner_w.saturating_sub(2);
+        let mut hasher = DefaultHasher::new();
+        (thinking, width).hash(&mut hasher);
+        let key = hasher.finish();
+        let rows = app.thinking_rows.entry(i).or_default();
+        if rows.0 != key {
+            let wrapped = thinking.lines().flat_map(|l| wrap_line(l, width));
+            *rows = (key, wrapped.collect());
+        }
+        for row in &rows.1 {
+            lines.push(Line::from(vec![
+                Span::styled("┊ ", Style::default().fg(p.thinking_border).bg(bg)),
+                Span::styled(row.clone(), Style::default().fg(p.thinking_fg).bg(bg)),
+            ]));
+        }
+    }
+    if lines.is_empty() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            "No reasoning stream yet.",
+            "No thoughts yet",
             Style::default().fg(p.fg_muted).bg(bg),
         )));
-        lines.push(Line::from(Span::styled(
-            "Model thoughts appear live here (0 extra tokens).",
-            Style::default().fg(p.fg_dim).bg(bg),
-        )));
-    } else {
-        for (i, (turn_no, thinking, dur_ms, streaming)) in thought_turns.iter().enumerate() {
-            let secs = *dur_ms as f32 / 1000.0;
-            let hdr = if *streaming {
-                format!("{spin} Thinking · turn #{turn_no} ({secs:.1}s)")
-            } else {
-                format!("◈ Thought · turn #{turn_no} ({secs:.1}s)")
-            };
-            lines.push(Line::from(Span::styled(
-                hdr,
-                Style::default()
-                    .fg(if *streaming {
-                        p.accent_primary
-                    } else {
-                        p.accent_secondary
-                    })
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            for raw in thinking.lines() {
-                for chunk in wrap_sidebar_text(raw, inner_w.saturating_sub(2)) {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            "┊ ".to_string(),
-                            Style::default().fg(p.thinking_border).bg(bg),
-                        ),
-                        Span::styled(chunk, Style::default().fg(p.thinking_fg).bg(bg)),
-                    ]));
-                }
-            }
-            if i + 1 < thought_turns.len() {
-                lines.push(Line::default());
-            }
-        }
     }
 
     let total = lines.len();
     let view_h = inner.height as usize;
     let max_scroll = total.saturating_sub(view_h);
+    app.thinking_max_scroll = max_scroll;
     if app.thinking_follow_tail {
         app.thinking_scroll = max_scroll;
     } else {
         app.thinking_scroll = app.thinking_scroll.min(max_scroll);
     }
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(bg))
-            .scroll((app.thinking_scroll as u16, 0)),
-        inner,
-    );
+    draw_lines(frame, inner, lines, app.thinking_scroll, bg);
 
     if total > view_h {
         let sb_area = Rect {
@@ -272,7 +261,7 @@ fn render_tools_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
             };
             let cursor = if selected { "▸" } else { " " };
             let detail = tc.command_line.as_deref().unwrap_or(&tc.title);
-            let label = short_label(
+            let label = fit(
                 &format!("{} {}", tc.name, detail),
                 inner_w.saturating_sub(5),
             );
@@ -304,12 +293,7 @@ fn render_tools_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let max_scroll = total_lines.saturating_sub(view_h);
     app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(bg))
-            .scroll((app.sidebar_scroll as u16, 0)),
-        inner,
-    );
+    draw_lines(frame, inner, lines, app.sidebar_scroll, bg);
 
     if total_lines > view_h {
         let sb_area = Rect {
@@ -344,15 +328,13 @@ fn render_files_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
             Style::default().fg(p.fg_dim).bg(bg),
         )));
     } else {
-        let base_idx = app.tool_calls.len();
         for (i, f) in app.changed_files.iter().enumerate() {
-            let selected =
-                is_focused && (app.sidebar_selected == i || app.sidebar_selected == base_idx + i);
+            let selected = is_focused && app.sidebar_selected == i;
             if selected {
                 selected_line_idx = Some(lines.len());
             }
             let cursor = if selected { "▸" } else { " " };
-            let name = short_label(&f.path, inner_w.saturating_sub(13));
+            let name = display_path(&f.path, inner_w.saturating_sub(13));
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("{cursor}M "),
@@ -393,12 +375,7 @@ fn render_files_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let max_scroll = total_lines.saturating_sub(view_h);
     app.sidebar_scroll = app.sidebar_scroll.min(max_scroll);
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(bg))
-            .scroll((app.sidebar_scroll as u16, 0)),
-        inner,
-    );
+    draw_lines(frame, inner, lines, app.sidebar_scroll, bg);
 
     if total_lines > view_h {
         let sb_area = Rect {
@@ -444,7 +421,7 @@ fn render_activity_panel(frame: &mut Frame, area: Rect, app: &AppState) {
     } else if let Some(tc) = app
         .tool_calls
         .get(app.sidebar_selected)
-        .filter(|_| app.sidebar_tab == SidebarTab::Tools)
+        .filter(|_| app.focus == Focus::Sidebar && app.sidebar_tab == SidebarTab::Tools)
         .or_else(|| app.tool_calls.last())
     {
         let hdr_right = if app.streaming && app.visualizer.tok_per_sec > 0.5 {
@@ -513,8 +490,9 @@ fn push_tool_activity_lines(
     ]));
 
     let cmd_str = tc.command_line.as_deref().unwrap_or(&tc.title);
-    for (idx, chunk) in wrap_sidebar_text(cmd_str, inner_w.saturating_sub(2))
-        .into_iter()
+    for (idx, chunk) in cmd_str
+        .lines()
+        .flat_map(|l| wrap_line(l, inner_w.saturating_sub(2)))
         .take(3)
         .enumerate()
     {
@@ -531,7 +509,7 @@ fn push_tool_activity_lines(
     if !tc.output_preview.trim().is_empty() {
         let mut wrapped_out = Vec::new();
         for raw in tc.output_preview.lines() {
-            for c in wrap_sidebar_text(raw, inner_w.saturating_sub(2)) {
+            for c in wrap_line(raw, inner_w.saturating_sub(2)) {
                 wrapped_out.push(c);
             }
         }
@@ -542,64 +520,5 @@ fn push_tool_activity_lines(
                 Style::default().fg(p.fg_muted).bg(bg),
             )));
         }
-    }
-}
-
-fn wrap_sidebar_text(s: &str, max_w: usize) -> Vec<String> {
-    let w = max_w.max(10);
-    if s.is_empty() {
-        return vec![String::new()];
-    }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_w = 0usize;
-
-    for token in s.split_inclusive(char::is_whitespace) {
-        let trimmed_tok = token.trim_end_matches('\n');
-        let tw = trimmed_tok.width();
-        if cur_w > 0 && cur_w + tw > w {
-            out.push(cur.trim_end().to_string());
-            cur.clear();
-            cur_w = 0;
-        }
-        if tw > w {
-            for ch in trimmed_tok.chars() {
-                let cw = ch.to_string().width();
-                if cur_w + cw > w && !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                    cur_w = 0;
-                }
-                cur.push(ch);
-                cur_w += cw;
-            }
-        } else {
-            let add = if cur.is_empty() {
-                trimmed_tok.trim_start()
-            } else {
-                trimmed_tok
-            };
-            cur.push_str(add);
-            cur_w += add.width();
-        }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim_end().to_string());
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-fn short_label(s: &str, max_c: usize) -> String {
-    if max_c <= 2 {
-        return String::new();
-    }
-    let count = s.chars().count();
-    if count <= max_c {
-        s.to_string()
-    } else {
-        let tail: String = s.chars().skip(count.saturating_sub(max_c - 1)).collect();
-        format!("…{tail}")
     }
 }

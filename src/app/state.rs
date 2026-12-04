@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crossterm::event::KeyEvent;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::text::Line;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::acp::backend::BackendEvent;
 use crate::acp::protocol::{
@@ -29,14 +30,16 @@ use crate::app::send::{Open, Prompt};
 use crate::app::session_list::{favorites_path, toggle_favorite};
 use crate::app::shell::{ShellResult, ShellTask};
 use crate::app::tools::ToolState;
+use crate::app::transcript::Transcript;
 use crate::app::vim::VimState;
 use crate::config::{
     Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, VisualizerMode, WatcherSource,
 };
 use crate::diff::DiffDocument;
-use crate::markdown::{CodeBlock, render_markdown};
+use crate::markdown::Join;
 use crate::theme::ThemePalette;
 use crate::ui::clipboard::ImageAttachment;
+use crate::ui::diff_inspector::DiffRows;
 use crate::visualizer::{StreamKind, VisualizerEngine};
 
 const BTW_TITLE: &str = "Side question";
@@ -434,12 +437,16 @@ impl ComposerState {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        for ch in s.chars() {
-            if ch == '\n' {
+        // Many terminals paste a line break as `\r`
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        for (i, part) in s.split('\n').enumerate() {
+            if i > 0 {
                 self.insert_newline();
-            } else if ch != '\r' {
-                self.insert_char(ch);
             }
+            let line = &mut self.lines[self.row];
+            let at = char_to_byte_idx(line, self.col);
+            line.insert_str(at, part);
+            self.col += part.chars().count();
         }
     }
 
@@ -452,28 +459,43 @@ impl ComposerState {
         self.col = 0;
     }
 
+    /// Characters such as 👍🏽 and é can be several chars. The cursor skips them as one.
+    fn char_before(&self) -> usize {
+        let line = &self.lines[self.row];
+        let before = &line[..char_to_byte_idx(line, self.col)];
+        let last = before.graphemes(true).next_back();
+        last.map_or(0, |g| g.chars().count())
+    }
+
+    fn char_after(&self) -> usize {
+        let line = &self.lines[self.row];
+        let after = &line[char_to_byte_idx(line, self.col)..];
+        let first = after.graphemes(true).next();
+        first.map_or(0, |g| g.chars().count())
+    }
+
     pub fn backspace(&mut self) {
         if self.col > 0 {
+            let from = self.col - self.char_before();
             let line = &mut self.lines[self.row];
-            let start = char_to_byte_idx(line, self.col - 1);
+            let start = char_to_byte_idx(line, from);
             let end = char_to_byte_idx(line, self.col);
             line.replace_range(start..end, "");
-            self.col -= 1;
+            self.col = from;
         } else if self.row > 0 {
             let tail = self.lines.remove(self.row);
             self.row -= 1;
-            let prev_chars = self.lines[self.row].chars().count();
+            self.col = self.lines[self.row].chars().count();
             self.lines[self.row].push_str(&tail);
-            self.col = prev_chars;
         }
     }
 
     pub fn delete(&mut self) {
-        let len = self.lines[self.row].chars().count();
-        if self.col < len {
+        let after = self.char_after();
+        if after > 0 {
             let line = &mut self.lines[self.row];
             let start = char_to_byte_idx(line, self.col);
-            let end = char_to_byte_idx(line, self.col + 1);
+            let end = char_to_byte_idx(line, self.col + after);
             line.replace_range(start..end, "");
         } else if self.row + 1 < self.lines.len() {
             let next = self.lines.remove(self.row + 1);
@@ -505,7 +527,7 @@ impl ComposerState {
 
     pub fn move_left(&mut self) {
         if self.col > 0 {
-            self.col -= 1;
+            self.col -= self.char_before();
         } else if self.row > 0 {
             self.row -= 1;
             self.col = self.lines[self.row].chars().count();
@@ -513,32 +535,12 @@ impl ComposerState {
     }
 
     pub fn move_right(&mut self) {
-        let len = self.lines[self.row].chars().count();
-        if self.col < len {
-            self.col += 1;
+        let after = self.char_after();
+        if after > 0 {
+            self.col += after;
         } else if self.row + 1 < self.lines.len() {
             self.row += 1;
             self.col = 0;
-        }
-    }
-
-    pub fn move_up(&mut self) -> bool {
-        if self.row > 0 {
-            self.row -= 1;
-            self.col = self.col.min(self.lines[self.row].chars().count());
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn move_down(&mut self) -> bool {
-        if self.row + 1 < self.lines.len() {
-            self.row += 1;
-            self.col = self.col.min(self.lines[self.row].chars().count());
-            true
-        } else {
-            false
         }
     }
 
@@ -596,32 +598,81 @@ pub fn display_path(path: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
+/// One line of at most this width. What is cut off is shown as `…`.
+pub fn fit(text: &str, width: usize) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.width() <= width {
+        return text;
+    }
+    let mut out = String::new();
+    let mut used = 1;
+    for g in text.graphemes(true) {
+        used += g.width();
+        if used > width {
+            break;
+        }
+        out.push_str(g);
+    }
+    if width > 0 {
+        out.push('…');
+    }
+    out
+}
+
 /// Break a line into parts that fit the width, at spaces where possible.
 pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
-    let line = line.replace('\t', "    ");
+    let line = expand_tabs(line);
     let mut out = Vec::new();
-    let mut rest = line.as_str();
-    while rest.width() > width {
-        // Where the width is reached, and the last space before that
-        let (mut used, mut cut, mut space) = (0, rest.len(), None);
-        for (i, c) in rest.char_indices() {
-            if c == ' ' && used > width / 2 {
-                space = Some(i);
+    // Start of the part, its width so far, and its last good place to break
+    let (mut start, mut used, mut space) = (0, 0, None);
+    for (i, g) in line.grapheme_indices(true) {
+        let w = g.width();
+        if used + w > width && i > start {
+            let at = space.unwrap_or(i);
+            out.push(line[start..at].to_string());
+            start = at + usize::from(line[at..].starts_with(' '));
+            space = None;
+            if start > i {
+                used = 0; // the space itself was too much
+                continue;
             }
-            used += c.width().unwrap_or(0);
-            if used > width {
-                cut = i;
-                break;
-            }
+            used = line[start..i].width();
         }
-        let at = space.unwrap_or(cut);
-        out.push(rest[..at].to_string());
-        rest = &rest[at..];
-        rest = rest.strip_prefix(' ').unwrap_or(rest);
+        if g == " " && used > width / 2 {
+            space = Some(i);
+        }
+        used += w;
     }
-    out.push(rest.to_string());
+    out.push(line[start..].to_string());
     out
+}
+
+/// Break a line of code into parts that fill the width.
+pub fn wrap_code(line: &str, width: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut used = 0;
+    for g in expand_tabs(line).graphemes(true) {
+        if used + g.width() > width.max(2) {
+            out.push(String::new());
+            used = 0;
+        }
+        out.last_mut().unwrap().push_str(g);
+        used += g.width();
+    }
+    out
+}
+
+/// Tabs as spaces. Terminals do not draw them inside a window.
+pub fn expand_tabs(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.contains('\t') {
+        line.replace('\t', "    ").into()
+    } else {
+        line.into()
+    }
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
@@ -674,10 +725,7 @@ pub struct AppState {
     pub prompt_count: usize,
 
     // Rendered cache
-    pub rendered_lines: Vec<Line<'static>>,
-    pub prompt_line_offsets: Vec<usize>,
-    pub code_blocks: Vec<CodeBlock>,
-    pub last_render_width: usize,
+    pub transcript: Transcript,
     pub render_dirty: bool,
 
     // Navigation & layout
@@ -757,7 +805,13 @@ pub struct AppState {
 
     // Mouse text selection & pane bounds
     pub selection: Option<TextSelection>,
-    pub screen_cells: Vec<Vec<String>>,
+    /// What was drawn last.
+    pub screen: Buffer,
+    /// Of rows in the chat, the prompt and the diff: where the text starts, and how it goes on
+    /// from the row above.
+    pub copy_rows: HashMap<u16, (u16, Join)>,
+    /// Parts of the chat pane where the mouse selects text by itself.
+    pub copy_panes: Vec<Rect>,
     pub main_pane_rect: Rect,
     pub sidebar_rect: Option<Rect>,
     pub composer_rect: Rect,
@@ -772,6 +826,10 @@ pub struct AppState {
     /// Lower sidebar panel: Live Activity (Alt+2).
     pub show_activity: bool,
     pub thinking_scroll: usize,
+    pub thinking_max_scroll: usize,
+    /// Wrapped thinking of each message, and what it was made from.
+    pub thinking_rows: HashMap<usize, (u64, Vec<String>)>,
+    pub diff_rows: DiffRows,
     pub thinking_follow_tail: bool,
     pub sidebar_tab_rects: Vec<(SidebarTab, Rect)>,
     pub image_remove_rects: Vec<(usize, Rect)>,
@@ -832,7 +890,6 @@ pub struct AppState {
     pub info_modal_rows: usize,
     pub kitty_graphics: bool,
     pub kitty_placements: Vec<KittyImagePlacement>,
-    pub conv_image_slots: Vec<ConvImageSlot>,
     pub last_model_path: Option<std::path::PathBuf>,
     pub usage_fetched_at: Option<Instant>,
     pub preview_modal_rect: Option<Rect>,
@@ -881,10 +938,7 @@ impl AppState {
             tool_index: HashMap::new(),
             changed_files: Vec::new(),
             prompt_count: 0,
-            rendered_lines: Vec::new(),
-            prompt_line_offsets: Vec::new(),
-            code_blocks: Vec::new(),
-            last_render_width: 0,
+            transcript: Transcript::default(),
             render_dirty: true,
             focus: Focus::Composer,
             sidebar_open,
@@ -945,7 +999,9 @@ impl AppState {
             spinner_tick: 0,
             visualizer: VisualizerEngine::new(),
             selection: None,
-            screen_cells: Vec::new(),
+            screen: Buffer::default(),
+            copy_rows: HashMap::new(),
+            copy_panes: Vec::new(),
             main_pane_rect: Rect::default(),
             sidebar_rect: None,
             composer_rect: Rect::default(),
@@ -956,6 +1012,9 @@ impl AppState {
             show_inspector: true,
             show_activity: true,
             thinking_scroll: 0,
+            thinking_max_scroll: 0,
+            thinking_rows: HashMap::new(),
+            diff_rows: DiffRows::default(),
             thinking_follow_tail: true,
             sidebar_tab_rects: Vec::new(),
             image_remove_rects: Vec::new(),
@@ -1002,7 +1061,6 @@ impl AppState {
             info_modal_rows: 0,
             kitty_graphics: false,
             kitty_placements: Vec::new(),
-            conv_image_slots: Vec::new(),
             last_model_path: xagy_last_model_path(),
             usage_fetched_at: None,
             preview_modal_rect: None,
@@ -1366,106 +1424,71 @@ impl AppState {
         self.render_dirty = true;
     }
 
+    /// The pane where the selection started. It does not leave it.
     pub fn selection_clamp_rect(&self, sel: &TextSelection) -> Option<Rect> {
-        let in_rect = |r: Rect| {
-            r.width > 0
-                && r.height > 0
-                && sel.anchor_x >= r.x
-                && sel.anchor_x < r.x + r.width
-                && sel.anchor_y >= r.y
-                && sel.anchor_y < r.y + r.height
-        };
-        if in_rect(self.main_pane_rect) {
-            Some(self.main_pane_rect)
-        } else if let Some(sr) = self.sidebar_rect {
-            if in_rect(sr) {
-                Some(sr)
-            } else if in_rect(self.composer_rect) {
-                Some(self.composer_rect)
-            } else {
-                None
-            }
-        } else if in_rect(self.composer_rect) {
-            Some(self.composer_rect)
-        } else {
-            None
+        let panes = [
+            Some(self.main_pane_rect),
+            self.sidebar_rect,
+            Some(self.composer_rect),
+        ];
+        let panes = panes.into_iter().flatten();
+        self.copy_panes
+            .iter()
+            .copied()
+            .chain(panes)
+            .find(|r| r.contains((sel.anchor_x, sel.anchor_y).into()))
+    }
+
+    /// The columns of a screen row that are selected and have text.
+    pub fn selected_columns(&self, sel: &TextSelection, y: u16) -> Option<(u16, u16)> {
+        let pane = self
+            .selection_clamp_rect(sel)
+            .unwrap_or(self.screen.area)
+            .intersection(self.screen.area);
+        let ((sx, sy), (ex, ey)) = sel.ordered();
+        if y < pane.y.max(sy) || y >= pane.bottom() || y > ey {
+            return None;
         }
+        let gutter = match self.copy_rows.get(&y) {
+            Some(row) if self.sidebar_rect != Some(pane) => row.0,
+            _ => 0,
+        };
+        let from = if y == sy { sx } else { 0 }.max(pane.x).max(gutter);
+        let to = if y == ey { ex } else { u16::MAX }.min(pane.right() - 1);
+        let mut filled = (from..=to).filter(|&x| !self.screen[(x, y)].symbol().trim().is_empty());
+        let first = filled.next()?;
+        let first = if gutter > 0 { from } else { first };
+        Some((first, filled.next_back().unwrap_or(first)))
     }
 
     pub fn extract_selected_text(&self, sel: &TextSelection) -> String {
-        if self.screen_cells.is_empty() {
-            return String::new();
-        }
-        let clamp = self.selection_clamp_rect(sel);
-        let ((sx, sy), (ex, ey)) = sel.ordered();
-        let mut raw_lines: Vec<String> = Vec::new();
-        let max_y = self.screen_cells.len().saturating_sub(1) as u16;
-        let y_start = sy.min(max_y);
-        let y_end = ey.min(max_y);
-        for y in y_start..=y_end {
-            let row = &self.screen_cells[y as usize];
-            if row.is_empty() {
+        let in_sidebar =
+            self.sidebar_rect.is_some() && self.selection_clamp_rect(sel) == self.sidebar_rect;
+        let ((_, sy), (_, ey)) = sel.ordered();
+        let mut text = String::new();
+        for y in sy..=ey.min(self.screen.area.bottom().saturating_sub(1)) {
+            let join = match self.copy_rows.get(&y) {
+                Some(row) if !in_sidebar => row.1,
+                _ => Join::Newline,
+            };
+            if y > sy {
+                text.push_str(match join {
+                    Join::Newline => "\n",
+                    Join::Space => " ",
+                    Join::Nothing => "",
+                });
+            }
+            let Some((mut x, last)) = self.selected_columns(sel, y) else {
                 continue;
-            }
-            let max_x = row.len().saturating_sub(1) as u16;
-            let mut x_start = if y == sy { sx } else { 0 };
-            let mut x_end = if y == ey { ex } else { max_x };
-            if let Some(r) = clamp {
-                if y < r.y || y >= r.y + r.height {
-                    continue;
-                }
-                let r_end_x = r.x + r.width.saturating_sub(1);
-                x_start = x_start.max(r.x);
-                x_end = x_end.min(r_end_x);
-            }
-            x_end = x_end.min(max_x);
-            if x_start > x_end {
-                continue;
-            }
-            let mut line = String::new();
-            for x in x_start..=x_end {
-                line.push_str(&row[x as usize]);
-            }
-            raw_lines.push(line.trim_end().to_string());
-        }
-        while raw_lines.first().is_some_and(|l| l.trim().is_empty()) {
-            raw_lines.remove(0);
-        }
-        while raw_lines.last().is_some_and(|l| l.trim().is_empty()) {
-            raw_lines.pop();
-        }
-
-        let mut merged: Vec<(bool, String)> = Vec::new();
-        for raw in raw_lines {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                if merged.last().is_some_and(|(_, s)| !s.is_empty()) {
-                    merged.push((false, String::new()));
-                }
-                continue;
-            }
-            if is_code_or_table_line(trimmed) {
-                merged.push((false, raw.trim_start().to_string()));
-                continue;
-            }
-            let clean = collapse_prose_spaces(trimmed);
-            if !starts_new_block(&clean)
-                && let Some((true, prev)) = merged.last_mut()
-                && !prev.is_empty()
-            {
-                if !prev.ends_with('-') {
-                    prev.push(' ');
-                }
-                prev.push_str(&clean);
-            } else {
-                merged.push((true, clean));
+            };
+            while x <= last {
+                let symbol = self.screen[(x, y)].symbol();
+                text.push_str(symbol);
+                // Wide characters fill two columns
+                x += symbol.width().max(1) as u16;
             }
         }
-        merged
-            .into_iter()
-            .map(|(_, s)| s)
-            .collect::<Vec<_>>()
-            .join("\n")
+        text.trim_matches('\n').to_string()
     }
 
     pub fn save_config(&self) {
@@ -2315,17 +2338,12 @@ impl AppState {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        // agy sends its own list shortly after the start
-        let agy = [
-            "goal", "plan", "compact", "learn", "boost", "grill-me", "teamwork", "schedule",
-            "browser", "swarm",
-        ];
-        let aliases = COMMANDS.iter().flat_map(|c| c.aliases);
-        for extra in aliases.copied().chain(agy) {
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(extra)) {
-                names.push(extra.to_string());
-            }
-        }
+        names.extend(
+            COMMANDS
+                .iter()
+                .flat_map(|c| c.aliases)
+                .map(|a| (*a).to_string()),
+        );
         names
     }
 
@@ -2435,398 +2453,6 @@ impl AppState {
             }
         }
     }
-
-    pub fn rebuild_conversation_cache(&mut self, width: usize) {
-        if !self.render_dirty && self.last_render_width == width {
-            return;
-        }
-        self.last_render_width = width;
-        self.render_dirty = false;
-        self.rendered_lines.clear();
-        self.prompt_line_offsets.clear();
-        self.code_blocks.clear();
-        self.conv_image_slots.clear();
-
-        if self.turns.is_empty() {
-            use ratatui::style::{Modifier, Style};
-            use ratatui::text::Span;
-            self.rendered_lines.push(Line::default());
-            self.rendered_lines.push(Line::from(vec![
-                Span::styled(
-                    "  ◆ xagy ",
-                    Style::default()
-                        .fg(self.palette.accent_primary)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("connected to {}", self.agent_name),
-                    Style::default().fg(self.palette.fg_secondary),
-                ),
-            ]));
-            self.rendered_lines.push(Line::from(Span::styled(
-                "  Type a prompt below, use @file to attach context, / for commands, or Ctrl+P to resume a session.",
-                Style::default().fg(self.palette.fg_muted),
-            )));
-            return;
-        }
-
-        use ratatui::style::{Modifier, Style};
-        use ratatui::text::Span;
-
-        let inner_w = width.saturating_sub(4).max(24);
-        let mut next_code_idx = 1usize;
-        let valid_cmds = self.known_slash_command_names();
-
-        for turn in &self.turns {
-            match turn {
-                Turn::User {
-                    prompt_index,
-                    text,
-                    images,
-                } => {
-                    self.prompt_line_offsets.push(self.rendered_lines.len());
-                    self.rendered_lines.push(Line::from(vec![
-                        Span::styled(
-                            "┃ ".to_string(),
-                            Style::default().fg(self.palette.accent_primary),
-                        ),
-                        Span::styled(
-                            format!("YOU #{prompt_index}"),
-                            Style::default()
-                                .fg(self.palette.accent_primary)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-                    for img in images {
-                        self.rendered_lines.push(Line::from(vec![
-                            Span::styled(
-                                "┃ ".to_string(),
-                                Style::default().fg(self.palette.accent_primary),
-                            ),
-                            Span::styled(
-                                format!("🖼 Img #{} ({}×{})", img.id, img.width, img.height),
-                                Style::default()
-                                    .fg(self.palette.accent_secondary)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                        ]));
-                        let line_start = self.rendered_lines.len();
-                        let line_height = 6usize;
-                        for _ in 0..line_height {
-                            self.rendered_lines.push(Line::from(Span::styled(
-                                "┃ ".to_string(),
-                                Style::default().fg(self.palette.accent_primary),
-                            )));
-                        }
-                        self.conv_image_slots.push(ConvImageSlot {
-                            line_start,
-                            line_height,
-                            image_id: img.id,
-                            width: img.width,
-                            height: img.height,
-                            thumb_rgb: img.thumb_rgb.clone(),
-                            png_base64: img.thumb_png_base64.clone(),
-                        });
-                    }
-                    for raw_line in text.lines() {
-                        for chunk in wrap_plain(raw_line, inner_w.saturating_sub(2)) {
-                            let mut spans = vec![Span::styled(
-                                "┃ ".to_string(),
-                                Style::default().fg(self.palette.accent_primary),
-                            )];
-                            spans.extend(highlight_user_line_spans(
-                                &chunk,
-                                &valid_cmds,
-                                self.palette.fg_primary,
-                                self.palette.success,
-                            ));
-                            self.rendered_lines.push(Line::from(spans));
-                        }
-                    }
-                    self.rendered_lines.push(Line::default());
-                }
-                Turn::Interrupted => {
-                    // Sit right under the message that was stopped
-                    if self.rendered_lines.last().is_some_and(|l| l.width() == 0) {
-                        self.rendered_lines.pop();
-                    }
-                    self.rendered_lines.push(Line::from(Span::styled(
-                        "  ⎿ Interrupted",
-                        Style::default()
-                            .fg(self.palette.fg_dim)
-                            .add_modifier(Modifier::ITALIC | Modifier::DIM),
-                    )));
-                    self.rendered_lines.push(Line::default());
-                }
-                Turn::Notice(text) => {
-                    for line in text.lines() {
-                        for part in wrap_line(line, width.saturating_sub(4)) {
-                            self.rendered_lines.push(Line::from(Span::styled(
-                                format!("  {part}"),
-                                Style::default().fg(self.palette.warning),
-                            )));
-                        }
-                    }
-                    self.rendered_lines.push(Line::default());
-                }
-                Turn::Shell {
-                    id,
-                    command,
-                    cwd,
-                    moved_to,
-                    output,
-                    ok,
-                } => {
-                    let accent = Style::default().fg(self.palette.accent_primary);
-                    self.rendered_lines.push(Line::from(vec![
-                        Span::styled("┃ ", accent),
-                        Span::styled("YOU", accent.add_modifier(Modifier::BOLD)),
-                        Span::styled(
-                            format!("  {}", display_path(cwd, width.saturating_sub(8))),
-                            Style::default().fg(self.palette.fg_muted),
-                        ),
-                    ]));
-                    for (i, line) in command.lines().enumerate() {
-                        for (j, part) in wrap_line(line, width.saturating_sub(5))
-                            .into_iter()
-                            .enumerate()
-                        {
-                            let mark = if i + j == 0 { "! " } else { "  " };
-                            self.rendered_lines.push(Line::from(vec![
-                                Span::styled("┃ ", accent),
-                                Span::styled(
-                                    mark,
-                                    accent.fg(self.palette.warning).add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(part, Style::default().fg(self.palette.warning)),
-                            ]));
-                        }
-                    }
-                    let live = match self.shells.iter().find(|t| t.id == *id) {
-                        Some(task) if output.is_none() => {
-                            let text = task.output.text();
-                            let skip = text.lines().count().saturating_sub(8);
-                            let mut live: Vec<&str> = text.lines().skip(skip).collect();
-                            let time = super::tools::tasks::duration(task.started.elapsed());
-                            let state = format!("running for {time} · /tasks can stop it");
-                            live.push(&state);
-                            live.join("\n")
-                        }
-                        _ => String::new(),
-                    };
-                    let arrived = moved_to
-                        .as_ref()
-                        .map(|m| format!("→ {}", display_path(m, width.saturating_sub(6))));
-                    let text = match output.as_deref() {
-                        None => live.as_str(),
-                        Some("") if arrived.is_some() => arrived.as_deref().unwrap_or(""),
-                        Some("") if *ok => "(no output)",
-                        Some("") => "(failed without output)",
-                        Some(t) => t,
-                    };
-                    let color = if *ok {
-                        self.palette.fg_muted
-                    } else {
-                        self.palette.error
-                    };
-                    let total = text.lines().count();
-                    for line in text.lines().skip(total.saturating_sub(40)) {
-                        for part in wrap_line(line, width.saturating_sub(4)) {
-                            self.rendered_lines.push(Line::from(Span::styled(
-                                format!("  {part}"),
-                                Style::default().fg(color),
-                            )));
-                        }
-                    }
-                    self.rendered_lines.push(Line::default());
-                }
-                Turn::Assistant {
-                    thinking,
-                    thinking_expanded,
-                    thinking_duration_ms,
-                    text,
-                    streaming,
-                    ..
-                } => {
-                    if !thinking.trim().is_empty() {
-                        let secs = *thinking_duration_ms as f32 / 1000.0;
-                        let preview: String = thinking
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(inner_w.saturating_sub(32))
-                            .collect();
-                        let toggle_hint = if *thinking_expanded {
-                            "[t] collapse"
-                        } else {
-                            "[t] expand"
-                        };
-                        self.rendered_lines.push(Line::from(vec![
-                            Span::styled(
-                                "◈ Thinking ".to_string(),
-                                Style::default()
-                                    .fg(self.palette.accent_secondary)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!("({secs:.1}s) "),
-                                Style::default().fg(self.palette.fg_muted),
-                            ),
-                            Span::styled(
-                                format!("{preview} "),
-                                Style::default().fg(self.palette.thinking_fg),
-                            ),
-                            Span::styled(
-                                toggle_hint.to_string(),
-                                Style::default().fg(self.palette.fg_dim),
-                            ),
-                        ]));
-                        if *thinking_expanded {
-                            for tline in thinking.lines() {
-                                for chunk in wrap_plain(tline, inner_w.saturating_sub(4)) {
-                                    self.rendered_lines.push(Line::from(vec![
-                                        Span::styled(
-                                            "  ┊ ".to_string(),
-                                            Style::default().fg(self.palette.thinking_border),
-                                        ),
-                                        Span::styled(
-                                            chunk,
-                                            Style::default().fg(self.palette.thinking_fg),
-                                        ),
-                                    ]));
-                                }
-                            }
-                        }
-                        self.rendered_lines.push(Line::default());
-                    }
-
-                    if !text.trim().is_empty() || *streaming {
-                        let role_badge = if *streaming {
-                            "◆ AGY · streaming…"
-                        } else {
-                            "◆ AGY"
-                        };
-                        self.rendered_lines.push(Line::from(Span::styled(
-                            role_badge.to_string(),
-                            Style::default()
-                                .fg(self.palette.accent_secondary)
-                                .add_modifier(Modifier::BOLD),
-                        )));
-                        let md = render_markdown(
-                            text,
-                            inner_w,
-                            &self.palette,
-                            self.config.ui.show_line_numbers,
-                            &self.config.ui.syntax_theme,
-                            next_code_idx,
-                        );
-                        let base_offset = self.rendered_lines.len();
-                        for mut cb in md.code_blocks {
-                            cb.line_offset += base_offset;
-                            next_code_idx = cb.index + 1;
-                            self.code_blocks.push(cb);
-                        }
-                        self.rendered_lines.extend(md.lines);
-                        self.rendered_lines.push(Line::default());
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn highlight_user_line_spans(
-    line: &str,
-    valid_cmds: &[String],
-    fg_normal: ratatui::style::Color,
-    fg_valid: ratatui::style::Color,
-) -> Vec<ratatui::text::Span<'static>> {
-    use ratatui::style::{Modifier, Style};
-    use ratatui::text::Span;
-
-    let mut spans = Vec::new();
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let mut i = 0usize;
-    let mut plain_start = 0usize;
-
-    while i < chars.len() {
-        let (byte_pos, ch) = chars[i];
-        let at_word_start = i == 0 || chars[i - 1].1.is_whitespace();
-        if ch == '/' && at_word_start {
-            let mut j = i + 1;
-            while j < chars.len()
-                && (chars[j].1.is_ascii_alphanumeric() || matches!(chars[j].1, '-' | '_'))
-            {
-                j += 1;
-            }
-            let followed_by_slash = j < chars.len() && chars[j].1 == '/';
-            if j > i + 1 && !followed_by_slash {
-                let end_byte = if j < chars.len() {
-                    chars[j].0
-                } else {
-                    line.len()
-                };
-                let cmd_name = &line[byte_pos + 1..end_byte];
-                if valid_cmds.iter().any(|c| c.eq_ignore_ascii_case(cmd_name)) {
-                    if plain_start < byte_pos {
-                        spans.push(Span::styled(
-                            line[plain_start..byte_pos].to_string(),
-                            Style::default().fg(fg_normal),
-                        ));
-                    }
-                    spans.push(Span::styled(
-                        line[byte_pos..end_byte].to_string(),
-                        Style::default().fg(fg_valid).add_modifier(Modifier::BOLD),
-                    ));
-                    plain_start = end_byte;
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if plain_start < line.len() {
-        spans.push(Span::styled(
-            line[plain_start..].to_string(),
-            Style::default().fg(fg_normal),
-        ));
-    }
-    if spans.is_empty() {
-        spans.push(Span::styled(String::new(), Style::default().fg(fg_normal)));
-    }
-    spans
-}
-
-fn is_code_or_table_line(trimmed: &str) -> bool {
-    if trimmed.starts_with('│')
-        || trimmed.starts_with('┌')
-        || trimmed.starts_with('├')
-        || trimmed.starts_with('└')
-        || trimmed.starts_with("──")
-    {
-        return true;
-    }
-    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    digits > 0 && trimmed[digits..].starts_with(" │")
-}
-
-fn starts_new_block(trimmed: &str) -> bool {
-    const PREFIXES: [&str; 17] = [
-        "• ", "- ", "* ", "[✓]", "[ ]", "▌ ", "▸ ", "· ", "◆ ", "◈ ", "┃ ", "▎ ", "┊ ", "✓ ", "✗ ",
-        "⋯ ", "$ ",
-    ];
-    if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
-        return true;
-    }
-    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    digits > 0 && trimmed[digits..].starts_with(". ")
-}
-
-fn collapse_prose_spaces(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn extract_command_line(tc: &ToolCallData) -> Option<String> {
@@ -2901,27 +2527,4 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
     } else {
         s.chars().skip(count - max_chars).collect()
     }
-}
-
-fn wrap_plain(s: &str, max_w: usize) -> Vec<String> {
-    if s.is_empty() {
-        return vec![String::new()];
-    }
-    let w = max_w.max(12);
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_len = 0usize;
-    for word in s.split_inclusive(char::is_whitespace) {
-        let wl = unicode_width::UnicodeWidthStr::width(word);
-        if cur_len > 0 && cur_len + wl > w {
-            out.push(std::mem::take(&mut cur));
-            cur_len = 0;
-        }
-        cur.push_str(word);
-        cur_len += wl;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }

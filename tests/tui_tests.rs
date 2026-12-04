@@ -653,9 +653,9 @@ async fn mouse_drag_highlights_and_auto_copies_without_sidebar_leak() {
     let mut target_y = None;
     let mut start_x = None;
     for y in app.main_pane_rect.y..app.main_pane_rect.y + app.main_pane_rect.height {
-        let row_str: String = app.screen_cells[y as usize][app.main_pane_rect.x as usize
-            ..(app.main_pane_rect.x + app.main_pane_rect.width) as usize]
-            .concat();
+        let row_str: String = (app.main_pane_rect.left()..app.main_pane_rect.right())
+            .map(|x| app.screen[(x, y)].symbol())
+            .collect();
         if let Some(pos) = row_str.find("UNIQUE_COPY_TARGET_LINE") {
             target_y = Some(y);
             start_x = Some(app.main_pane_rect.x + pos as u16);
@@ -1138,7 +1138,7 @@ async fn selection_hugs_text_without_trailing_white_and_copies_connected_line() 
     let mut y1 = None;
     let mut y2 = None;
     for y in app.main_pane_rect.y..app.main_pane_rect.y + app.main_pane_rect.height {
-        let row: String = app.screen_cells[y as usize].concat();
+        let row: String = (0..72).map(|x| app.screen[(x, y)].symbol()).collect();
         if row.contains("Alpha inline_code") {
             y1 = Some(y);
         }
@@ -1384,7 +1384,7 @@ async fn pasted_image_renders_in_main_chat_and_zoom_modal_deletes_without_gettin
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let conv_text = buffer_to_string(&term);
     assert!(conv_text.contains("Img #8"));
-    assert_eq!(app.conv_image_slots.len(), 1);
+    assert_eq!(app.transcript.images().count(), 1);
     assert!(
         app.kitty_placements.iter().any(|p| p.id == 20_008),
         "expected main chat Kitty placement 20_008, got {:?}",
@@ -2834,4 +2834,72 @@ async fn menus_do_what_was_typed() {
     app.composer.clear();
     type_keys(&mut app, &backend, "mail bob@stdio").await;
     assert!(!app.composer.file_popup.active);
+}
+
+fn draw_small_sizes(app: &mut AppState, what: &str) {
+    let mut bad = Vec::new();
+    let mut sizes = vec![(1, 1), (200, 1), (1, 60), (23, 8), (24, 7)];
+    for w in [24, 25, 30, 47, 60, 96, 140] {
+        sizes.extend((8..=20).map(|h| (w, h)));
+    }
+    for (w, h) in sizes {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let draw = std::panic::AssertUnwindSafe(|| {
+            term.draw(|f| ui::draw(f, app)).map(|_| ()).unwrap();
+        });
+        if std::panic::catch_unwind(draw).is_err() {
+            bad.push((w, h));
+        }
+    }
+    assert!(bad.is_empty(), "{what} crashed at {bad:?}");
+}
+
+#[tokio::test]
+async fn no_window_size_crashes() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    draw_small_sizes(&mut app, "chat");
+    // Only commands that stay inside xagy
+    let commands = [
+        "/help",
+        "/model",
+        "/mode",
+        "/theme",
+        "/usage",
+        "/settings",
+        "/resume",
+        "/context",
+        "/keybindings",
+        "/statusline",
+        "/diff",
+    ];
+    for command in commands {
+        type_keys(&mut app, &backend, command).await;
+        press(&mut app, &backend, KeyCode::Enter).await;
+        draw_small_sizes(&mut app, command);
+        press(&mut app, &backend, KeyCode::Esc).await;
+        press(&mut app, &backend, KeyCode::Esc).await;
+        app.modal = ActiveModal::None;
+        app.diff_inspector_open = false;
+        app.focus = Focus::Composer;
+        app.composer.clear();
+    }
+    type_keys(&mut app, &backend, "/").await;
+    draw_small_sizes(&mut app, "command menu");
+    app.composer.clear();
+    type_keys(&mut app, &backend, "@").await;
+    draw_small_sizes(&mut app, "file menu");
+    app.composer.clear();
+    type_keys(&mut app, &backend, "!ls").await;
+    let image = decode_image_attachment(1, sample_png_bytes(), None).unwrap();
+    app.composer.images.push(image);
+    draw_small_sizes(&mut app, "command and image");
+    app.modal = ActiveModal::ImagePreview;
+    draw_small_sizes(&mut app, "image");
+    app.modal = ActiveModal::None;
+    app.composer.clear();
+    app.handle_backend_event(run_request("rm -rf build"));
+    draw_small_sizes(&mut app, "permission");
+    app.modal = ActiveModal::None;
+    app.turns.clear();
+    draw_small_sizes(&mut app, "empty chat");
 }
