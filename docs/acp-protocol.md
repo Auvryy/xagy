@@ -259,7 +259,7 @@ Observed in the `initialize` result of agy 1.5.23:
 
 Some features bypass the protocol (`src/app/agy_data.rs`, `src/app/models.rs`):
 
-- `/usage` runs `agy usage --json`. This also runs at startup, and after a turn if the data is more than 20 seconds old.
+- `/usage` calls `RetrieveUserQuotaSummary` on agy's local server. If that fails, it runs `agy usage --json`, which takes seconds. Both also happen at startup, and after a turn if the data is more than 5 seconds old.
 - `/mcp`, `/plugins`, `/agents` and `/changelog` run the `agy` command with that name.
 - `/agy` and commands that only agy's own screen has run `agy --conversation <id>` in the terminal.
 - Deleting in the session list runs `agy conversations clean`. If one ID is unknown, agy deletes none, so xagy leaves that one out and tries again. A running `agy acp` keeps listing deleted sessions it had open, so xagy hides them.

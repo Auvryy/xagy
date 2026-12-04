@@ -257,7 +257,7 @@ The test needs the agent to support listing, creating and closing sessions.
 
 Some features are specific to agy:
 
-- `/usage`, `/mcp` and `/plugins` always run `agy` from your `PATH`. xagy also runs `agy usage --json` at startup and after prompts. Without `agy`, these features show an error. Chat still works.
+- `/mcp` and `/plugins` always run `agy` from your `PATH`, and so does `/usage` with another agent. xagy also runs `agy usage --json` at startup and after prompts. Without `agy`, these features show an error. Chat still works.
 - The agy rows in Settings edit agy's settings file, not your agent's.
 - `/rename`, `/rewind`, `/artifact`, `/projects` and voice input need agy's local server.
 - Choosing a model also writes its name to agy's settings file.

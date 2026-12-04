@@ -1456,7 +1456,7 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             buf,
             popup.x + 2,
             y,
-            &format!("{sp} Fetching account quota from `agy usage --json`..."),
+            &format!("{sp} Fetching account quota..."),
             Style::default().fg(p.warning).bg(scrim),
             mw,
         );

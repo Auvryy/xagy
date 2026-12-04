@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+
+use crate::acp::agy_api::AgyApi;
 
 pub fn short_bucket_name(name: &str) -> String {
     match name.trim() {
@@ -117,73 +120,48 @@ impl UsageData {
 
 pub fn parse_agy_usage_json(raw: &str) -> Option<UsageData> {
     let val: Value = serde_json::from_str(raw).ok()?;
-    let data = val.pointer("/command/data")?;
-    let description = data
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    parse_usage(val.pointer("/command/data")?)
+}
 
-    let groups_arr = data.get("groups")?.as_array()?;
-    let mut groups = Vec::new();
-    for g in groups_arr {
-        let name = g
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("Models")
-            .to_string();
-        let g_desc = g
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let mut buckets = Vec::new();
-        if let Some(arr) = g.get("buckets").and_then(Value::as_array) {
-            for b in arr {
-                buckets.push(QuotaBucket {
-                    id: b
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    name: b
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Limit Remaining")
-                        .to_string(),
-                    description: b
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    window: b
-                        .get("window")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    remaining_fraction: b
-                        .get("remaining_fraction")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0),
-                    reset_time: b
-                        .get("reset_time")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                });
-            }
+/// From `agy usage --json` or agy's local server, which use different names.
+fn parse_usage(data: &Value) -> Option<UsageData> {
+    let text = |v: &Value, names: &[&str]| {
+        let found = names.iter().find_map(|n| v[*n].as_str());
+        found.unwrap_or_default().to_string()
+    };
+    let or = |text: String, other: &str| {
+        if text.is_empty() {
+            other.to_string()
+        } else {
+            text
         }
-        groups.push(QuotaGroup {
-            name,
-            description: g_desc,
-            buckets,
-        });
-    }
-
+    };
+    let bucket = |b: &Value| QuotaBucket {
+        id: text(b, &["id", "bucketId"]),
+        name: or(text(b, &["name", "displayName"]), "Limit Remaining"),
+        description: text(b, &["description"]),
+        window: text(b, &["window"]),
+        // The server leaves out a zero
+        remaining_fraction: ["remaining_fraction", "remainingFraction"]
+            .iter()
+            .find_map(|n| b[*n].as_f64())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0),
+        reset_time: text(b, &["reset_time", "resetTime"]),
+    };
+    let group = |g: &Value| QuotaGroup {
+        name: or(text(g, &["name", "displayName"]), "Models"),
+        description: text(g, &["description"]),
+        buckets: g["buckets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(bucket)
+            .collect(),
+    };
     Some(UsageData {
-        description,
-        groups,
+        description: text(data, &["description"]),
+        groups: data["groups"].as_array()?.iter().map(group).collect(),
     })
 }
 
@@ -289,9 +267,17 @@ pub async fn agy_version() -> String {
     }
 }
 
-pub async fn fetch_agy_usage(is_demo: bool) -> Result<UsageData, String> {
-    if is_demo {
-        return Ok(mock_usage_data());
+/// Ask the agy that is already running, which takes a fraction of a second. `agy usage` starts
+/// another agy and takes seconds, so it is only for an agy without this call.
+pub async fn fetch_agy_usage(server: Option<Arc<AgyApi>>) -> Result<UsageData, String> {
+    if let Some(server) = server {
+        let request = serde_json::json!({ "forceRefresh": true });
+        if let Ok(answer) = server.call("RetrieveUserQuotaSummary", &request).await
+            && let Some(data) = parse_usage(&answer["response"])
+            && !data.groups.is_empty()
+        {
+            return Ok(data);
+        }
     }
     let out = agy_output(&["usage", "--json"], None, 30).await?;
     if !out.status.success() {
@@ -558,6 +544,32 @@ mod tests {
         assert!(!dir.join("brain").join(&gone).exists());
         assert!(dir.join("brain").join(&kept).exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_the_quota_of_the_local_server() {
+        let answer = serde_json::json!({ "description": "Quota", "groups": [{
+            "displayName": "Gemini Models", "description": "Models", "buckets": [
+                { "bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining",
+                  "window": "weekly", "remainingFraction": 0.25, "resetTime": "2026-12-08T06:51:30Z" },
+                { "bucketId": "gemini-5h", "window": "5h" },
+            ]
+        }]});
+        let data = parse_usage(&answer).unwrap();
+        assert_eq!(data.groups[0].name, "Gemini Models");
+        let [week, hours] = &data.groups[0].buckets[..] else {
+            panic!("two limits");
+        };
+        assert_eq!(
+            (week.id.as_str(), week.remaining_fraction),
+            ("gemini-weekly", 0.25)
+        );
+        assert_eq!(week.reset_time, "2026-12-08T06:51:30Z");
+        assert_eq!(
+            (hours.name.as_str(), hours.remaining_fraction),
+            ("Limit Remaining", 0.0)
+        );
+        assert!(parse_usage(&serde_json::json!({})).is_none());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
@@ -7,13 +8,14 @@ use ratatui::layout::Rect;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::acp::agy_api::AgyApi;
 use crate::acp::backend::BackendEvent;
 use crate::acp::protocol::{
     AvailableCommand, ConfigOption, ModeInfo, ModelInfo, PermissionRequest, QuestionRequest,
     SessionStateInit, SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
     is_sign_in_error,
 };
-use crate::app::agy_data::{UsageData, fetch_agy_usage};
+use crate::app::agy_data::{UsageData, fetch_agy_usage, mock_usage_data};
 use crate::app::agy_settings::{AgySettings, schema_cache_path};
 use crate::app::commands::COMMANDS;
 use crate::app::delete_sessions::DeleteRequest;
@@ -835,6 +837,8 @@ pub struct AppState {
     pub preview_cache: Option<(usize, Rect, PreviewImage)>,
     pub usage_data: Option<UsageData>,
     pub usage_loading: bool,
+    /// Of the agy that is running. It knows the quota.
+    pub agy_server: Option<Arc<AgyApi>>,
     pub usage_error: Option<String>,
     pub agy_settings: AgySettings,
     pub settings_schema_path: Option<std::path::PathBuf>,
@@ -1027,6 +1031,7 @@ impl AppState {
             preview_cache: None,
             usage_data: None,
             usage_loading: false,
+            agy_server: None,
             usage_error: None,
             agy_settings: AgySettings::load(
                 agy_settings_path().as_deref(),
@@ -1108,6 +1113,26 @@ impl AppState {
                 if let Some(change) = work.await {
                     let _ = tx.send(UiAsyncEvent::Update(Update(Box::new(change))));
                 }
+            });
+        }
+    }
+
+    /// Get the quota in the background, unless it is newer than this.
+    pub fn refresh_usage(&mut self, seconds: u64) {
+        let recent = |t: Instant| t.elapsed() < Duration::from_secs(seconds);
+        if self.usage_loading || self.usage_fetched_at.is_some_and(recent) {
+            return;
+        }
+        if self.is_demo {
+            self.usage_data = Some(mock_usage_data());
+            self.usage_fetched_at = Some(Instant::now());
+        } else if let Some(tx) = self.ui_tx.clone() {
+            self.usage_loading = true;
+            self.usage_error = None;
+            let server = self.agy_server.clone();
+            tokio::spawn(async move {
+                let res = fetch_agy_usage(server).await;
+                let _ = tx.send(UiAsyncEvent::UsageLoaded(res));
             });
         }
     }
@@ -2089,18 +2114,7 @@ impl AppState {
                         }
                     }
                 }
-                if !self.usage_loading
-                    && self
-                        .usage_fetched_at
-                        .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(20))
-                    && let Some(tx) = self.ui_tx.clone()
-                {
-                    let is_demo = self.is_demo;
-                    tokio::spawn(async move {
-                        let res = fetch_agy_usage(is_demo).await;
-                        let _ = tx.send(UiAsyncEvent::UsageLoaded(res));
-                    });
-                }
+                self.refresh_usage(5);
                 self.render_dirty = true;
             }
             BackendEvent::StderrLine(line) => {

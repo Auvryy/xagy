@@ -3,7 +3,6 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::acp::AcpBackend;
-use crate::app::agy_data::{fetch_agy_usage, mock_usage_data};
 use crate::app::commands::{self, split_command};
 use crate::app::editing;
 use crate::app::models::{
@@ -15,7 +14,7 @@ use crate::app::send::{Open, Prompt, open_or_ask, send_or_hold};
 use crate::app::session_list::{load_favorites, unix_seconds};
 use crate::app::state::{
     ActiveModal, AppState, Focus, Job, PopupState, SidebarTab, TextSelection, ThemeCategory,
-    ThemePickerPane, UiAsyncEvent,
+    ThemePickerPane,
 };
 use crate::app::tools::{keybindings, rename, settings, voice};
 use crate::app::vim::{self, VimAction, VimMode};
@@ -248,7 +247,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         ActiveModal::UsageModal => {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
-                KeyCode::Char('r') => trigger_usage_fetch(app),
+                KeyCode::Char('r') => app.refresh_usage(0),
                 _ => {}
             }
             return;
@@ -1791,35 +1790,9 @@ pub async fn restore_last_model(app: &mut AppState, backend: &Arc<dyn AcpBackend
     }
 }
 
-pub fn prefetch_usage(app: &mut AppState) {
-    if !app.usage_loading {
-        trigger_usage_fetch(app);
-    }
-}
-
 pub(super) fn open_usage_modal(app: &mut AppState) {
     app.modal = ActiveModal::UsageModal;
-    let is_stale = app.usage_data.is_none()
-        || app
-            .usage_fetched_at
-            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
-    if is_stale && !app.usage_loading {
-        trigger_usage_fetch(app);
-    }
-}
-
-fn trigger_usage_fetch(app: &mut AppState) {
-    if app.is_demo {
-        app.usage_data = Some(mock_usage_data());
-        app.usage_fetched_at = Some(std::time::Instant::now());
-    } else if let Some(tx) = app.ui_tx.clone() {
-        app.usage_loading = true;
-        app.usage_error = None;
-        tokio::spawn(async move {
-            let res = fetch_agy_usage(false).await;
-            let _ = tx.send(UiAsyncEvent::UsageLoaded(res));
-        });
-    }
+    app.refresh_usage(5);
 }
 
 fn jump_prompt(app: &mut AppState, forward: bool) {

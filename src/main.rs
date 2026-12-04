@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use xagy::acp::protocol::{InitializeResult, SessionStateInit, SessionSummary, is_sign_in_error};
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
 use xagy::app::actions::{
-    handle_key_event, handle_mouse_input, handle_paste_event, prefetch_usage, restore_last_model,
+    handle_key_event, handle_mouse_input, handle_paste_event, restore_last_model,
 };
 use xagy::app::agy_data::{agy_program, delete_in_background, remember_agy, resolve_command};
 use xagy::app::agy_settings::AgySettings;
@@ -285,6 +285,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
 
     let mut app = AppState::new(config.clone(), cwd_str.clone());
     app.sidebar_open &= !cli.no_sidebar;
+    app.agy_server = backend.local_server();
     app.extra_dirs = extra_dirs;
     app.start_mode = cli.mode;
     app.config_before_flags = Some((file_config, config));
@@ -365,7 +366,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     }
 
     if !cli.snapshot {
-        prefetch_usage(&mut app);
+        app.refresh_usage(0);
     }
 
     if cli.snapshot {
@@ -555,6 +556,7 @@ async fn reconnect(
         None => (conn.backend.new_session(&app.cwd).await?, None),
     };
     *backend = conn.backend;
+    app.agy_server = backend.local_server();
     *backend_rx = conn.events;
     app.agent_lost = None;
     app.last_error = None;
@@ -678,7 +680,7 @@ async fn run_job(
             setup::login(&cfg).await?;
             reconnect(app, backend, backend_rx, None).await?;
             app.set_toast("Signed in");
-            prefetch_usage(app);
+            app.refresh_usage(0);
         }
         Job::Logout => {
             backend.logout().await?;
