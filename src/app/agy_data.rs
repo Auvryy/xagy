@@ -394,7 +394,33 @@ pub fn delete_in_background(ids: &[String]) {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         if let Ok(mut child) = command.spawn() {
-            std::thread::spawn(move || child.wait());
+            let id = id.clone();
+            std::thread::spawn(move || {
+                if child.wait().is_ok_and(|status| status.success()) {
+                    remove_rest(&[id]);
+                }
+            });
+        }
+    }
+}
+
+/// agy keeps the transcript and other files of a deleted conversation.
+fn remove_rest(ids: &[String]) {
+    if let Some(home) = dirs::home_dir() {
+        remove_rest_in(&home.join(".gemini/antigravity-cli"), ids);
+    }
+}
+
+fn remove_rest_in(agy_dir: &Path, ids: &[String]) {
+    let chats = agy_dir.join("conversations");
+    if checked_ids(ids).is_err() || !chats.is_dir() {
+        return;
+    }
+    for id in ids {
+        let gone = !chats.join(format!("{id}.db")).exists();
+        // Only the full IDs agy uses
+        if gone && id.len() == 36 {
+            let _ = std::fs::remove_dir_all(agy_dir.join("brain").join(id));
         }
     }
 }
@@ -404,6 +430,12 @@ pub async fn delete_conversations(ids: &[String], is_demo: bool) -> Result<(), S
     if is_demo {
         return Ok(());
     }
+    delete_chats(ids).await?;
+    remove_rest(ids);
+    Ok(())
+}
+
+async fn delete_chats(ids: &[String]) -> Result<(), String> {
     let mut ids = ids.to_vec();
     loop {
         let Err(e) = clean_conversations("--yes", &ids).await else {
@@ -511,6 +543,22 @@ pub fn strip_ansi(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_rest_of_deleted_chats_is_removed() {
+        let dir = std::env::temp_dir().join(format!("xagy-rest-{}", std::process::id()));
+        let (gone, kept) = ("a".repeat(36), "b".repeat(36));
+        std::fs::create_dir_all(dir.join("conversations")).unwrap();
+        std::fs::write(dir.join(format!("conversations/{kept}.db")), "").unwrap();
+        for id in [&gone, &kept] {
+            std::fs::create_dir_all(dir.join("brain").join(id).join("logs")).unwrap();
+        }
+        remove_rest_in(&dir, &["..".to_string()]);
+        remove_rest_in(&dir, &[gone.clone(), kept.clone()]);
+        assert!(!dir.join("brain").join(&gone).exists());
+        assert!(dir.join("brain").join(&kept).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_real_agy_usage_json_payload() {

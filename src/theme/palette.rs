@@ -6,7 +6,7 @@ use ratatui::style::Color;
 use serde_json::Value;
 
 use crate::config::{ThemeConfig, ThemeMode, ThemePreset, WatcherSource};
-use crate::theme::contrast::{ensure_contrast, lerp_rgb, parse_hex_rgb, rgb};
+use crate::theme::contrast::{ensure_contrast, parse_hex_rgb, rgb};
 
 pub type RgbTuple = (u8, u8, u8);
 
@@ -18,10 +18,8 @@ pub struct ThemePalette {
 
     // Surfaces (Color::Reset in glass mode so Kitty transparency shines through)
     pub bg_base: Color,
-    pub bg_panel: Color,
     pub bg_elevated: Color,
     pub bg_code: Color,
-    pub bg_user_card: Color,
     pub bg_base_rgb: RgbTuple,
     pub bg_panel_rgb: RgbTuple,
 
@@ -46,8 +44,6 @@ pub struct ThemePalette {
     pub success: Color,
     pub warning: Color,
     pub error: Color,
-    pub info: Color,
-    pub error_rgb: RgbTuple,
 
     // Diffs
     pub diff_add_fg: Color,
@@ -163,10 +159,8 @@ impl ThemePalette {
             is_ansi: false,
             glass,
             bg_base: bg_surface,
-            bg_panel: bg_surface,
             bg_elevated,
             bg_code,
-            bg_user_card: bg_surface,
             bg_base_rgb: solid_bg_rgb,
             bg_panel_rgb,
             border: hairline,
@@ -183,8 +177,6 @@ impl ThemePalette {
             success: rgb((124, 240, 184)),
             warning: rgb((248, 218, 136)),
             error: rgb(error_rgb),
-            info: rgb(accent_secondary_rgb),
-            error_rgb,
             diff_add_fg: rgb((124, 240, 184)),
             diff_add_bg: if glass {
                 Color::Reset
@@ -210,18 +202,17 @@ impl ThemePalette {
             is_ansi: true,
             glass: true,
             bg_base: Color::Reset,
-            bg_panel: Color::Reset,
             bg_elevated: Color::Reset,
             bg_code: Color::Reset,
-            bg_user_card: Color::Reset,
             bg_base_rgb: (10, 12, 16),
             bg_panel_rgb: (14, 17, 23),
             border: Color::DarkGray,
             border_focus: Color::Cyan,
             divider: Color::DarkGray,
             fg_primary: Color::Reset,
-            fg_secondary: Color::White,
-            fg_muted: Color::Gray,
+            // White and Gray cannot be read on a light background
+            fg_secondary: Color::Reset,
+            fg_muted: Color::DarkGray,
             fg_dim: Color::DarkGray,
             accent_primary: Color::Cyan,
             accent_secondary: Color::Blue,
@@ -230,24 +221,18 @@ impl ThemePalette {
             success: Color::Green,
             warning: Color::Yellow,
             error: Color::Red,
-            info: Color::Cyan,
-            error_rgb: (250, 126, 126),
             diff_add_fg: Color::Green,
             diff_add_bg: Color::Reset,
             diff_del_fg: Color::Red,
             diff_del_bg: Color::Reset,
             diff_hunk_fg: Color::Cyan,
-            thinking_fg: Color::Gray,
+            thinking_fg: Color::DarkGray,
             thinking_border: Color::DarkGray,
         }
     }
 
     /// Tier 3: Pulls 1-2 contrast-clamped accents from caelestia / matugen / pywal while keeping
     /// luminous typography, code blocks, diffs, and glass transparency readable.
-    pub fn from_watcher_file(glass: bool, source: WatcherSource, path: &Path) -> Self {
-        Self::from_watcher_file_with_preset(ThemePreset::OceanBlue, glass, source, path)
-    }
-
     pub fn from_watcher_file_with_preset(
         preset: ThemePreset,
         glass: bool,
@@ -271,20 +256,8 @@ impl ThemePalette {
         base.accent_primary = rgb(clamped_primary);
         base.accent_secondary = rgb(clamped_secondary);
         base.border_focus = rgb(clamped_primary);
-        base.info = rgb(clamped_secondary);
         base.diff_hunk_fg = rgb(clamped_secondary);
         base
-    }
-
-    /// Smooth gradient for the Braille Harmonic Pulse Ribbon (`t` in 0.0..=1.0):
-    /// soft mist-blue -> luminous mint-cyan -> crisp pearl-white.
-    pub fn wave_gradient(&self, t: f32) -> RgbTuple {
-        let t = t.clamp(0.0, 1.0);
-        if t < 0.55 {
-            lerp_rgb(self.accent_secondary_rgb, self.accent_primary_rgb, t / 0.55)
-        } else {
-            lerp_rgb(self.accent_primary_rgb, (244, 250, 255), (t - 0.55) / 0.45)
-        }
     }
 }
 
@@ -425,10 +398,8 @@ mod tests {
         let p = ThemePalette::dark(true);
         assert!(p.glass);
         assert_eq!(p.bg_base, Color::Reset);
-        assert_eq!(p.bg_panel, Color::Reset);
         assert_eq!(p.bg_elevated, Color::Reset);
         assert_eq!(p.bg_code, Color::Reset);
-        assert_eq!(p.bg_user_card, Color::Reset);
 
         let solid = ThemePalette::dark(false);
         assert!(!solid.glass);

@@ -512,7 +512,13 @@ pub fn render_composer(
             72,
             app.filtered_slash_commands()
                 .iter()
-                .map(|cmd| format!(" /{:<12} {}", cmd.name, cmd.description))
+                .map(|cmd| {
+                    format!(
+                        " /{:<12} {}",
+                        cmd.name,
+                        with_current_keys(&app.config.keys, &cmd.description)
+                    )
+                })
                 .collect(),
         )
     } else {

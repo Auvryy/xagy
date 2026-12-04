@@ -60,6 +60,7 @@ const RESERVED: &[&str] = &[
     "ctrl+k",
     "ctrl+m",
     "ctrl+n",
+    "ctrl+r",
     "ctrl+u",
     "ctrl+w",
     "ctrl+z",
@@ -69,6 +70,7 @@ const RESERVED: &[&str] = &[
     "alt+b",
     "alt+d",
     "alt+f",
+    "alt+r",
 ];
 
 /// One spelling for each key, whatever the terminal sends.
@@ -265,14 +267,15 @@ pub fn check(keys: &Keys, id: &str, key: KeyEvent) -> Result<String, String> {
 
 /// A help text with the user's keys instead of the built-in ones.
 pub fn with_current_keys(keys: &Keys, text: &str) -> String {
-    let word = |part: &str| {
+    let word = |word: &str| {
+        let part = word.trim_matches(['(', ')']);
         let changed = ACTIONS
             .iter()
             .find(|a| display(a.default) == part && custom(keys, a).is_some());
         match changed.map(|a| current(keys, a)) {
-            Some(name) if name.is_empty() => "no key".to_string(),
-            Some(name) => display(&name),
-            None => part.to_string(),
+            Some(name) if name.is_empty() => word.replace(part, "no key"),
+            Some(name) => word.replace(part, &display(&name)),
+            None => word.to_string(),
         }
     };
     text.split(' ').map(word).collect::<Vec<_>>().join(" ")

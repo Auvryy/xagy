@@ -321,7 +321,6 @@ pub enum Turn {
         thinking_started_at: Option<Instant>,
         thinking_duration_ms: u64,
         text: String,
-        tool_call_ids: Vec<String>,
         streaming: bool,
     },
     /// The user stopped agy here.
@@ -681,6 +680,13 @@ pub struct Toast {
     pub expires_at: Instant,
 }
 
+/// An attached image, ready to be drawn.
+#[derive(Clone)]
+pub enum PreviewImage {
+    Png(String),
+    Pixels(Vec<Vec<(u8, u8, u8)>>),
+}
+
 pub struct AppState {
     pub config: Config,
     pub palette: ThemePalette,
@@ -824,6 +830,8 @@ pub struct AppState {
     pub image_remove_rects: Vec<(usize, Rect)>,
     pub image_preview_rects: Vec<(usize, Rect)>,
     pub image_preview_idx: usize,
+    /// The enlarged image, with its number and size in cells.
+    pub preview_cache: Option<(usize, Rect, PreviewImage)>,
     pub usage_data: Option<UsageData>,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
@@ -1010,6 +1018,7 @@ impl AppState {
             image_remove_rects: Vec::new(),
             image_preview_rects: Vec::new(),
             image_preview_idx: 0,
+            preview_cache: None,
             usage_data: None,
             usage_loading: false,
             usage_error: None,
@@ -1070,9 +1079,12 @@ impl AppState {
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
+        let message = msg.into();
+        // Enough time to read it
+        let seconds = (message.chars().count() as u64 / 15).clamp(3, 8);
         self.toast = Some(Toast {
-            message: msg.into(),
-            expires_at: Instant::now() + std::time::Duration::from_secs(3),
+            message,
+            expires_at: Instant::now() + std::time::Duration::from_secs(seconds),
         });
     }
 
@@ -1126,6 +1138,7 @@ impl AppState {
         if self.shells.iter().any(|t| t.id == done_id && t.stopped) {
             text = format!("{text}\n(stopped)").trim_start().to_string();
         }
+        let mut shown = false;
         for turn in self.turns.iter_mut().rev() {
             if let Turn::Shell {
                 id,
@@ -1147,10 +1160,20 @@ impl AppState {
                     self.shell_cwd.clone_from(&now);
                     *moved_to = Some(now);
                 }
-                *output = Some(text);
+                *output = Some(std::mem::take(&mut text));
                 *ok = done.ok;
+                shown = true;
                 break;
             }
+        }
+        if !shown && let Some(task) = self.shells.iter().find(|t| t.id == done_id) {
+            // Started in a conversation that is no longer on screen
+            let how = if done.ok { "Done" } else { "Failed" };
+            let note = format!(
+                "{how}: {} · /tasks shows the output",
+                fit(&task.command, 30)
+            );
+            self.set_toast(note);
         }
         super::tools::tasks::finished(self, done_id, done.ok);
         self.render_dirty = true;
@@ -1697,6 +1720,7 @@ impl AppState {
         self.conv_follow_tail = true;
         if clear_turns {
             self.turns.clear();
+            self.shell_context.clear();
             self.tool_calls.clear();
             self.tool_index.clear();
             self.changed_files.clear();
@@ -1844,7 +1868,6 @@ impl AppState {
             thinking_started_at: None,
             thinking_duration_ms: 0,
             text: String::new(),
-            tool_call_ids: Vec::new(),
             // Replayed history is not live work
             streaming: self.streaming,
         });
@@ -2282,12 +2305,8 @@ impl AppState {
                 started_at: Instant::now(),
                 duration_ms,
             });
-            self.tool_index.insert(id.clone(), rec_idx);
-
-            let turn_idx = self.ensure_assistant_turn();
-            if let Turn::Assistant { tool_call_ids, .. } = &mut self.turns[turn_idx] {
-                tool_call_ids.push(id);
-            }
+            self.tool_index.insert(id, rec_idx);
+            self.ensure_assistant_turn();
         }
         self.render_dirty = true;
     }

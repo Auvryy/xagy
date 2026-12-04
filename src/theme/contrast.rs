@@ -17,7 +17,7 @@ pub fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
 
 pub fn parse_hex_rgb(input: &str) -> Option<(u8, u8, u8)> {
     let hex = input.trim().trim_start_matches('#');
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -82,6 +82,14 @@ pub fn ensure_contrast(fg: (u8, u8, u8), bg: (u8, u8, u8), min_ratio: f32) -> (u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_that_is_no_color_is_refused() {
+        assert_eq!(parse_hex_rgb(" #0aFf10 "), Some((10, 255, 16)));
+        for bad in ["", "#12", "#aébcd", "+1+2+3", "zzzzzz"] {
+            assert_eq!(parse_hex_rgb(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn parse_hex_works_with_and_without_hash() {

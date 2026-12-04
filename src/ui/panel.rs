@@ -1,9 +1,11 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Clear;
 
 use crate::app::AppState;
+use crate::app::keymap::with_current_keys;
 use crate::app::panel::Tone;
 use crate::app::state::{fit, wrap_line};
 use crate::theme::ThemePalette;
@@ -101,6 +103,16 @@ pub fn render_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 crate::app::panel::key(crossterm::event::KeyCode::Esc),
             ),
         ]
+    } else if panel.filter.is_some() {
+        // Letters are typed into the filter
+        let is_letter = |key: &KeyEvent| {
+            matches!(key.code, KeyCode::Char(_))
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        };
+        let buttons = panel.buttons.iter();
+        buttons.filter(|(_, k)| !is_letter(k)).cloned().collect()
     } else {
         panel.buttons.clone()
     };
@@ -122,7 +134,8 @@ pub fn render_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
     if panel.rows.iter().any(|r| !r.help.is_empty()) && list.height > 4 {
         list.height -= 2;
         if let Some(row) = panel.current() {
-            let help = fit(&row.help, inner as usize);
+            let help = with_current_keys(&app.config.keys, &row.help);
+            let help = fit(&help, inner as usize);
             put_str(buf, x, bottom - 1, &help, base.fg(p.fg_muted), inner);
         }
     }

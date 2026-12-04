@@ -3,7 +3,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
+use crate::app::state::fit;
 use crate::app::{AppState, status};
 use crate::ui::conversation::{pulse_level, pulse_style};
 
@@ -44,7 +46,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
     {
         spans.push(Span::styled("  ·  ", Style::default().fg(p.fg_dim).bg(bg)));
         spans.push(Span::styled(
-            toast.message.clone(),
+            fit(&toast.message, (area.width as usize).saturating_sub(15)),
             Style::default()
                 .fg(p.accent_primary)
                 .bg(bg)
@@ -54,8 +56,8 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let right = status::parts(app, &app.config.ui.status_line).join(" · ") + "  ";
 
-    let left_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let right_len = right.chars().count();
+    let left_len: usize = spans.iter().map(Span::width).sum();
+    let right_len = right.width();
     let total_w = area.width as usize;
     if total_w > left_len + right_len + 2 {
         let pad = total_w - left_len - right_len;
@@ -64,7 +66,7 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
     } else if total_w > left_len + 10 {
         spans.push(Span::styled("  ", Style::default().bg(bg)));
         let avail = total_w - left_len - 2;
-        let trimmed: String = right.chars().take(avail).collect();
+        let trimmed = fit(&right, avail);
         spans.push(Span::styled(
             trimmed,
             Style::default().fg(p.fg_muted).bg(bg),

@@ -8,11 +8,12 @@ use ratatui::widgets::Clear;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
+use crate::app::commands;
 use crate::app::keymap::with_current_keys;
 use crate::app::models::{ModelChoice, ModelPickerFocus, effort_description};
 use crate::app::session_list::time_ago;
 use crate::app::state::{
-    KittyImagePlacement, ThemeCategory, ThemePickerPane, display_path, fit, wrap_line,
+    KittyImagePlacement, PreviewImage, ThemeCategory, ThemePickerPane, display_path, fit, wrap_line,
 };
 use crate::app::{ActiveModal, AppState};
 use crate::config::ThemePreset;
@@ -269,7 +270,7 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
             buf,
             popup.x + 2,
             popup.y + 3,
-            "No matching conversations. Press Ctrl+N to start a new session.",
+            "Nothing found · Ctrl+N starts a new conversation",
             base.fg(p.fg_muted),
             mw.saturating_sub(2),
         );
@@ -330,7 +331,8 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
         } else {
             p.fg_secondary
         };
-        put_str(buf, list.x + 6, y, &row.title, style(title_fg), title_w);
+        let title = fit(&row.title, title_w as usize);
+        put_str(buf, list.x + 6, y, &title, style(title_fg), title_w);
         let right = list.x + 6 + title_w + 1;
         if dir_w > 0 {
             put_str(buf, right, y, &row.dir, style(p.fg_dim), dir_w - 1);
@@ -1043,129 +1045,124 @@ fn render_mode_picker(frame: &mut Frame, area: Rect, app: &AppState) {
     }
 }
 
+const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Prompt",
+        &[
+            ("Enter", "Send. While agy works, the message waits its turn"),
+            ("Shift+Enter", "New line (also Alt+Enter, Ctrl+J)"),
+            ("/", "Commands"),
+            ("@", "Name a file"),
+            (
+                "!command",
+                "Run a command here and share its output with agy",
+            ),
+            ("↑ ↓", "Earlier prompts"),
+            ("Ctrl+V", "Attach an image from the clipboard"),
+            ("Alt+P / Alt+X", "Enlarge / remove the image"),
+            ("Ctrl+Shift+V", "Paste text"),
+            ("Alt+V", "Talk instead of typing"),
+            ("Alt+E", "Write the prompt in your editor"),
+            ("Ctrl+Z", "Undo (Ctrl+Shift+Z: redo)"),
+            ("Ctrl+W", "Delete the word before the cursor"),
+            ("Ctrl+U / Ctrl+K", "Delete to the start / end of the line"),
+            ("Ctrl+A / Ctrl+E", "Start / end of the line"),
+        ],
+    ),
+    (
+        "agy",
+        &[
+            ("Esc", "Interrupt agy (twice in vim mode)"),
+            ("Ctrl+C", "Interrupt agy. When idle: twice to quit"),
+            ("Shift+Tab", "Next agent mode"),
+            ("Alt+M", "Model"),
+            ("Ctrl+P", "Past conversations"),
+            ("Alt+U", "Token usage and quota"),
+            ("Alt+S", "Settings"),
+            ("Alt+T", "Theme"),
+        ],
+    ),
+    (
+        "Reading",
+        &[
+            ("PgUp / PgDn", "Scroll"),
+            ("Esc", "Back to the bottom if scrolled up, then to the chat"),
+            ("i", "From the chat back to the prompt"),
+            ("Alt+[ / Alt+]", "Previous / next prompt"),
+            ("Ctrl+Y", "Copy the latest code block"),
+            ("Mouse", "Drag to copy text"),
+            ("Tab", "Show or hide the side panels"),
+            ("Alt+1 / Alt+2", "Show or hide Thinking / Live Activity"),
+            ("Ctrl+T", "Expand the latest thinking"),
+            ("d", "Changed files, from the chat"),
+            ("Ctrl+G", "Transparent or solid background"),
+        ],
+    ),
+];
+
+const VIM_HELP: &[(&str, &str)] = &[
+    ("Esc", "INSERT → NORMAL → chat"),
+    ("i a I A o O", "Insert"),
+    ("h j k l w b e 0 ^ $", "Move (also gg G f t ; , % { })"),
+    ("d c y + motion", "Delete / change / yank (dd ciw da\" y$)"),
+    ("x s r ~ J D C S", "Quick edits"),
+    ("p P / u Ctrl+R / .", "Put / undo, redo / repeat"),
+    ("v V", "Select characters / lines"),
+    ("/ or : (empty)", "Commands"),
+    ("j k at the edge", "Next / previous prompt"),
+    ("Ctrl+D / Ctrl+U", "Scroll half a page"),
+    ("gg G in the chat", "Top / bottom"),
+    ("Ctrl+N / Ctrl+P", "Move in the / and @ menus"),
+];
+
 fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let p = &app.palette.clone();
     let popup = centered_rect(68, 66, area);
     frame.render_widget(Clear, popup);
     let buf = frame.buffer_mut();
+    draw_cinema_modal_box(popup, buf, " Keys and commands · Esc close ", p);
 
-    draw_cinema_modal_box(popup, buf, " XAGY // KEYBINDINGS & COMMANDS ", p);
-
-    let scrim = p.bg_elevated;
-    let mw = popup.width.saturating_sub(4);
-    let mut rows = vec![
-        ("Enter / S-Enter", "Send prompt / insert newline"),
-        ("Ctrl+V", "Paste image from clipboard (inline preview)"),
-        (
-            "Ctrl+Shift+V",
-            "Paste clipboard text into composer / filter",
-        ),
-        (
-            "Alt+P / Alt+X",
-            "Zoom attached image preview / remove image",
-        ),
-        (
-            "Ctrl+Backspace",
-            "Delete word (Ctrl+W, Alt+Backspace; Ctrl+Del next)",
-        ),
-        (
-            "Ctrl+← / Ctrl+→",
-            "Move by word (Ctrl+A / Ctrl+E: line start / end)",
-        ),
-        ("Ctrl+U / Ctrl+K", "Delete to the start / end of the line"),
-        ("Ctrl+Z", "Undo typing (Ctrl+Shift+Z redo)"),
-        ("↑ / ↓", "Previous / next sent prompt"),
-        ("PgUp / PgDn", "Scroll the chat while typing"),
-        ("@file / /cmd", "Fuzzy file picker / slash-command menu"),
-        ("Tab", "Show / hide the side panels"),
-        ("Alt+1 / Alt+2", "Show / hide Thinking / Live Activity"),
-        (
-            "t / Ctrl+T",
-            "Jump to Thinking tab / toggle inline thinking",
-        ),
-        ("Enter / d", "Inspect file diff (s = unified / split)"),
-        ("Ctrl+Y", "Copy latest code block (or mouse-drag to copy)"),
-        ("Alt+T / /theme", "Theme presets & Matugen/Caelestia sync"),
-        ("Alt+U / /usage", "View session tokens & agy account quota"),
-        ("Alt+S / /settings", "Edit all agy and xagy settings"),
-        (
-            "/mcp / /plugins",
-            "MCP servers & plugins (/mcp enable <name>)",
-        ),
-        (
-            "!command",
-            "Run a shell command and share the output with agy",
-        ),
-        (
-            "/btw <question>",
-            "Ask on the side, without changing the chat",
-        ),
-        ("/fork", "Continue in a copy of this conversation"),
-        ("/add-dir <folder>", "Add a folder to the workspace"),
-        ("Alt+E", "Write the prompt in your editor"),
-        ("/agy", "Open this conversation in agy itself"),
-        ("/login / /doctor", "Sign in / check for problems"),
-        (
-            "Ctrl+P / /resume",
-            "Past conversations (Ctrl+Space favorite)",
-        ),
-        (
-            "Ctrl+D in /resume",
-            "Delete conversations (Tab selects several)",
-        ),
-        ("!cd <folder>", "Change the folder shown above the prompt"),
-        ("Esc (scrolled up)", "Jump to the bottom of the chat"),
-        (
-            "Alt+M / /model",
-            "Select model, Effort slider & Orchestrator",
-        ),
-        (
-            "Shift+Tab / /mode",
-            "Cycle agent mode (Default/Accept/Plan)",
-        ),
-        ("g / Ctrl+G", "Toggle Glass Transparency vs Solid Slate"),
-        (
-            "Esc (agy working)",
-            "Interrupt agy (press twice in vim mode)",
-        ),
-        ("Ctrl+C", "Interrupt agy (or quit when idle)"),
-        ("/codesearch", "Find text in the workspace"),
-        ("/keybindings", "Change these shortcuts"),
-        (
-            "/statusline / /title",
-            "Choose what the top line / title shows",
-        ),
-        ("/vim", "Turn vim keybindings on or off"),
-    ];
+    let base = Style::default().bg(p.bg_elevated);
+    let mw = popup.width.saturating_sub(5);
+    let key_w = 21u16.min(mw / 2);
+    let commands: Vec<(String, &str)> = commands::COMMANDS
+        .iter()
+        .map(|c| (format!("/{}", c.name), c.help))
+        .collect();
+    let own = |rows: &[(&str, &'static str)]| -> Vec<(String, &'static str)> {
+        rows.iter().map(|(k, d)| (k.to_string(), *d)).collect()
+    };
+    let mut parts: Vec<(&str, Vec<(String, &str)>)> =
+        HELP.iter().map(|(t, rows)| (*t, own(rows))).collect();
     if app.config.ui.vim_mode {
-        rows.extend([
-            ("", ""),
-            ("VIM", "Esc: INSERT → NORMAL → chat"),
-            ("i a I A o O", "Insert"),
-            ("h j k l w b e 0 ^ $", "Move (also gg G f t ; , % { })"),
-            ("d c y + motion", "Delete / change / yank (dd ciw da\" y$)"),
-            ("x s r ~ J D C S", "Quick edits"),
-            ("p P / u Ctrl+R / .", "Put / undo, redo / repeat"),
-            ("v V", "Select characters / lines"),
-            ("/ or : (empty)", "Open the command menu"),
-            ("j / k at the edge", "Next / previous prompt from history"),
-            ("Ctrl+D / Ctrl+U", "Scroll chat half a page"),
-            ("gg / G in chat", "Jump to top / bottom"),
-            ("Ctrl+N / Ctrl+P", "Move in the / and @ menus"),
-        ]);
+        parts.push(("Vim", own(VIM_HELP)));
     }
-    let view = popup.height.saturating_sub(3) as usize;
-    app.help_scroll = app.help_scroll.min(rows.len().saturating_sub(view));
+    parts.push(("Commands", commands));
 
-    for (i, (k, desc)) in rows.iter().skip(app.help_scroll).take(view).enumerate() {
-        put_str(
-            buf,
-            popup.x + 2,
-            popup.y + 2 + i as u16,
-            &format!("{:<19} {desc}", with_current_keys(&app.config.keys, k)),
-            Style::default().fg(p.fg_primary).bg(scrim),
-            mw,
-        );
+    let mut lines: Vec<(String, String, Style)> = Vec::new();
+    for (title, rows) in parts {
+        if !lines.is_empty() {
+            lines.push((String::new(), String::new(), base));
+        }
+        let style = base.fg(p.accent_primary).add_modifier(Modifier::BOLD);
+        lines.push((title.to_string(), String::new(), style));
+        for (key, text) in rows {
+            let mut key = with_current_keys(&app.config.keys, &key);
+            let text = with_current_keys(&app.config.keys, text);
+            for part in wrap_line(&text, mw.saturating_sub(key_w) as usize) {
+                lines.push((std::mem::take(&mut key), part, base.fg(p.fg_primary)));
+            }
+        }
+    }
+
+    let view = popup.height.saturating_sub(3) as usize;
+    app.help_scroll = app.help_scroll.min(lines.len().saturating_sub(view));
+    let shown = lines.iter().skip(app.help_scroll).take(view);
+    for (i, (key, text, style)) in shown.enumerate() {
+        let (x, y) = (popup.x + 2, popup.y + 2 + i as u16);
+        let w = if text.is_empty() { mw } else { key_w - 1 };
+        put_str(buf, x, y, &fit(key, w as usize), *style, w);
+        put_str(buf, x + key_w, y, text, *style, mw - key_w);
     }
     let sb_area = Rect {
         x: popup.x + popup.width.saturating_sub(2),
@@ -1173,7 +1170,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         width: 1,
         height: view as u16,
     };
-    render_sleek_scrollbar(frame, sb_area, rows.len(), view, app.help_scroll, p);
+    render_sleek_scrollbar(frame, sb_area, lines.len(), view, app.help_scroll, p);
 }
 
 fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
@@ -1212,7 +1209,6 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
     }
 
     let idx = app.image_preview_idx.min(total - 1);
-    let img = app.composer.images[idx].clone();
     let inner_w = popup.width.saturating_sub(4);
     let inner_h = popup.height.saturating_sub(4);
     let inner_rect = Rect {
@@ -1222,17 +1218,31 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
         height: inner_h,
     };
 
-    if app.kitty_graphics {
+    // Scaling a large image takes long, so only once
+    let img = &app.composer.images[idx];
+    if !matches!(&app.preview_cache, Some((id, rect, _)) if (*id, *rect) == (img.id, inner_rect)) {
+        let drawn = if app.kitty_graphics {
+            PreviewImage::Png(
+                encode_resized_png_base64(&img.raw_bytes, 1280, 800)
+                    .unwrap_or_else(|| img.data_base64.clone()),
+            )
+        } else {
+            let pixels = render_image_halfblocks(&img.raw_bytes, inner_w, inner_h);
+            PreviewImage::Pixels(pixels.unwrap_or_default())
+        };
+        app.preview_cache = Some((img.id, inner_rect, drawn));
+    }
+    let drawn = app.preview_cache.as_ref().map(|(_, _, drawn)| drawn);
+    if let Some(PreviewImage::Png(png)) = drawn {
         let fit = fit_kitty_cells(img.width, img.height, inner_rect);
-        let png_b64 = encode_resized_png_base64(&img.raw_bytes, 1280, 800)
-            .unwrap_or_else(|| img.data_base64.clone());
+        let png_b64 = png.clone();
         let id = 10_000 + img.id as u32;
         app.kitty_placements.push(KittyImagePlacement {
             id,
             rect: fit,
             png_base64: png_b64,
         });
-    } else if let Some(pixels) = render_image_halfblocks(&img.raw_bytes, inner_w, inner_h) {
+    } else if let Some(PreviewImage::Pixels(pixels)) = drawn {
         let pw = pixels.first().map_or(0, |r| r.len()) as u16;
         let ph = (pixels.len() / 2) as u16;
         let img_area = Rect {
@@ -1241,7 +1251,7 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
             width: pw,
             height: ph,
         };
-        render_halfblock_pixels(buf, img_area, &pixels);
+        render_halfblock_pixels(buf, img_area, pixels);
     }
 
     let footer_y = popup.y + popup.height.saturating_sub(2);
@@ -1370,12 +1380,16 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         buf,
         popup.x + 2,
         y,
-        &format!(
-            "Context Window  [{bar}] {:>3.0}% ({}/{})",
-            ctx_frac * 100.0,
-            app.context_used,
-            app.context_size
-        ),
+        &if app.context_size == 0 {
+            "Context Window  known after the first answer".to_string()
+        } else {
+            format!(
+                "Context Window  [{bar}] {:>3.0}% ({}/{})",
+                ctx_frac * 100.0,
+                app.context_used,
+                app.context_size
+            )
+        },
         Style::default().fg(p.fg_secondary).bg(scrim),
         mw,
     );
@@ -1596,8 +1610,10 @@ fn render_confirm_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     );
 }
 
-fn render_question_modal(frame: &mut Frame, area: Rect, app: &AppState) {
-    let Some(q) = &app.question else { return };
+fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    let Some(q) = app.question.as_mut() else {
+        return;
+    };
     let p = &app.palette;
     let base = Style::default().bg(p.bg_elevated);
     let strong = base.fg(p.accent_primary).add_modifier(Modifier::BOLD);
@@ -1621,10 +1637,10 @@ fn render_question_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             frame,
             area,
             p,
-            " agy asks ",
+            (" agy asks ", "Enter OK · Esc cancel"),
             &lines,
             0,
-            "Enter OK · Esc cancel",
+            &mut q.scroll_up,
         );
         return;
     };
@@ -1706,17 +1722,18 @@ fn render_question_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         (_, true) => "↑↓ move · Space select · Enter answer · Esc skip",
         _ => "↑↓ move · Enter answer · Esc skip",
     };
-    draw_question_box(frame, area, p, &title, &lines, cursor_line, hint);
+    let up = &mut q.scroll_up;
+    draw_question_box(frame, area, p, (&title, hint), &lines, cursor_line, up);
 }
 
 fn draw_question_box(
     frame: &mut Frame,
     area: Rect,
     p: &ThemePalette,
-    title: &str,
+    (title, hint): (&str, &str),
     lines: &[(String, Style)],
     cursor_line: usize,
-    hint: &str,
+    scroll_up: &mut usize,
 ) {
     let popup = dialog_rect(area, 76, lines.len() + 2);
     frame.render_widget(Clear, popup);
@@ -1727,6 +1744,13 @@ fn draw_question_box(
     let scroll = (cursor_line + 2)
         .saturating_sub(view)
         .min(lines.len().saturating_sub(view));
+    *scroll_up = (*scroll_up).min(scroll);
+    let scroll = scroll - *scroll_up;
+    let hint = if lines.len() > view {
+        format!("{hint} · PgUp/PgDn scroll")
+    } else {
+        hint.to_string()
+    };
     for (i, (line, style)) in lines.iter().skip(scroll).take(view).enumerate() {
         put_str(
             buf,
@@ -1741,7 +1765,7 @@ fn draw_question_box(
         buf,
         popup.x + 2,
         popup.y + popup.height.saturating_sub(2),
-        hint,
+        &hint,
         Style::default().fg(p.fg_muted).bg(p.bg_elevated),
         inner,
     );
@@ -2002,8 +2026,10 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
             );
         }
     } else {
-        for (i, &cat) in ThemeCategory::ALL.iter().enumerate() {
-            draw_left_cat(buf, &mut left_rects, i, cat, content_top + i as u16);
+        let hidden = (app.theme_picker_category + 1).saturating_sub(avail_h as usize);
+        for (i, &cat) in ThemeCategory::ALL.iter().enumerate().skip(hidden) {
+            let y = content_top + (i - hidden) as u16;
+            draw_left_cat(buf, &mut left_rects, i, cat, y);
         }
     }
     app.theme_left_rects = left_rects;
@@ -2060,8 +2086,10 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     right_w,
                 );
             }
-            for (i, &preset) in ThemePreset::ALL.iter().enumerate() {
-                let y = item_start_y + i as u16;
+            let room = div_y.saturating_sub(item_start_y) as usize;
+            let hidden = (app.theme_picker_item + 1).saturating_sub(room);
+            for (i, &preset) in ThemePreset::ALL.iter().enumerate().skip(hidden) {
+                let y = item_start_y + (i - hidden) as u16;
                 if y >= div_y {
                     break;
                 }

@@ -638,7 +638,6 @@ async fn mouse_drag_highlights_and_auto_copies_without_sidebar_leak() {
         thinking_expanded: false,
         thinking_started_at: None,
         thinking_duration_ms: 0,
-        tool_call_ids: Vec::new(),
         streaming: false,
     });
     app.render_dirty = true;
@@ -1116,7 +1115,6 @@ async fn selection_hugs_text_without_trailing_white_and_copies_connected_line() 
         thinking_expanded: false,
         thinking_started_at: None,
         thinking_duration_ms: 0,
-        tool_call_ids: Vec::new(),
         streaming: false,
     });
     app.render_dirty = true;
@@ -1847,11 +1845,11 @@ async fn mouse_wheel_scrolls_command_and_file_popups_and_click_accepts() {
 
     // Help and settings scroll too, without moving the chat behind them
     let mut small = Terminal::new(TestBackend::new(100, 20)).unwrap();
-    for _ in 0..50 {
+    for _ in 0..300 {
         handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 5, 5));
     }
     small.draw(|f| ui::draw(f, &mut app)).unwrap();
-    assert!(buffer_to_string(&small).contains("Turn vim keybindings on or off"));
+    assert!(buffer_to_string(&small).contains("Talk instead of typing (Alt+V)"));
     app.modal = ActiveModal::None;
     type_keys(&mut app, &backend, "/settings").await;
     press(&mut app, &backend, KeyCode::Enter).await;

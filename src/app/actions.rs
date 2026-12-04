@@ -233,6 +233,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 KeyCode::Up | KeyCode::Char('k') => {
                     app.help_scroll = app.help_scroll.saturating_sub(1);
                 }
+                KeyCode::PageDown | KeyCode::Char(' ') => app.help_scroll += 12,
+                KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(12),
+                KeyCode::Home | KeyCode::Char('g') => app.help_scroll = 0,
+                KeyCode::End | KeyCode::Char('G') => app.help_scroll = usize::MAX / 2,
                 _ => {}
             }
             return;
@@ -1719,6 +1723,7 @@ fn paste_image_from_clipboard(app: &mut AppState) {
                 "Attached Img #{} ({}×{}) · Alt+P zoom · Alt+X remove",
                 img.id, img.width, img.height
             );
+            let msg = keymap::with_current_keys(&app.config.keys, &msg);
             app.composer.images.push(img);
             app.set_toast(msg);
         }

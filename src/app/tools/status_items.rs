@@ -1,6 +1,6 @@
 //! `/statusline` and `/title`: choose and order what is shown.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::panel::{Panel, Row, Tone, letter};
 use crate::app::state::AppState;
@@ -47,7 +47,6 @@ pub fn open(app: &mut AppState, tool: Tool) {
 }
 
 pub fn handle_key(app: &mut AppState, tool: Tool, key: KeyEvent, id: &str) -> bool {
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let on = chosen(app, tool);
     let at = on.iter().position(|o| o == id);
     match (key.code, at) {
@@ -67,7 +66,6 @@ pub fn handle_key(app: &mut AppState, tool: Tool, key: KeyEvent, id: &str) -> bo
         }
         _ => return false,
     }
-    let _ = shift;
     app.save_config();
     open(app, tool);
     true

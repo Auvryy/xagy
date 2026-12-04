@@ -38,16 +38,6 @@ pub struct InitializeResult {
     pub auth_methods: Vec<AuthMethod>,
 }
 
-impl InitializeResult {
-    /// Whether the agent lists a session capability such as `fork`.
-    pub fn can(&self, capability: &str) -> bool {
-        self.agent_capabilities
-            .get("sessionCapabilities")
-            .and_then(|c| c.get(capability))
-            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
-    }
-}
-
 /// A way to sign in, as offered by the agent.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AuthMethod {

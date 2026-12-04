@@ -16,6 +16,8 @@ pub struct QuestionState {
     pub checked: Vec<bool>,
     pub text: String,
     pub problem: Option<String>,
+    /// Lines above the usual view, to read a long question.
+    pub scroll_up: usize,
     answers: Map<String, Value>,
 }
 
@@ -28,6 +30,7 @@ impl QuestionState {
             checked: Vec::new(),
             text: String::new(),
             problem: None,
+            scroll_up: 0,
             answers: Map::new(),
         };
         s.enter_field();
@@ -146,11 +149,16 @@ impl QuestionState {
     /// Returns the answer once there is one.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<QuestionAnswer> {
         self.problem = None;
+        if !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.scroll_up = 0;
+        }
         let rows = self.rows();
         let multiple = self.field().is_some_and(|f| f.multiple);
         match key.code {
             KeyCode::Esc => return Some(QuestionAnswer::Cancel),
             KeyCode::Enter => return self.confirm(),
+            KeyCode::PageUp => self.scroll_up += 5,
+            KeyCode::PageDown => self.scroll_up = self.scroll_up.saturating_sub(5),
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected = (self.selected + 1).min(rows.saturating_sub(1)),
             _ if self.typing() => {

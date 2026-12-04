@@ -91,6 +91,9 @@ pub struct VimState {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     insert_start: Option<Snapshot>,
+    /// `3i`: type the text this many times more on Esc, and the keys of that text.
+    insert_again: usize,
+    inserted: Vec<KeyEvent>,
     /// Where the cursor stood after the last typed letter (groups typing into one undo step).
     typed_at: Option<(usize, usize)>,
     recording: Vec<KeyEvent>,
@@ -111,6 +114,8 @@ impl VimState {
     pub fn on_clear(&mut self) {
         self.reset_pending();
         self.insert_start = None;
+        self.insert_again = 0;
+        self.inserted.clear();
         self.undo.clear();
         self.redo.clear();
         self.typed_at = None;
@@ -238,10 +243,20 @@ pub fn before_insert_key(c: &mut ComposerState, key: KeyEvent) {
     if c.vim.recording_ok {
         c.vim.recording.push(key);
     }
+    if c.vim.insert_again > 0 {
+        c.vim.inserted.push(key);
+    }
 }
 
 /// Esc in insert mode.
 pub fn leave_insert(c: &mut ComposerState) {
+    let again = std::mem::take(&mut c.vim.insert_again);
+    let keys = std::mem::take(&mut c.vim.inserted);
+    for _ in 0..again {
+        for &key in &keys {
+            replay_insert_key(c, key);
+        }
+    }
     if let Some(start) = c.vim.insert_start.take()
         && start.lines != c.lines
     {
@@ -271,6 +286,8 @@ pub fn prepare_paste(c: &mut ComposerState) {
         c.vim.insert_start = Some(Snapshot::of(c));
     }
     c.vim.drop_recording();
+    c.vim.insert_again = 0;
+    c.vim.inserted.clear();
 }
 
 /// Replace the whole prompt (history recall) as one undoable step.
@@ -1066,6 +1083,7 @@ fn normal_key(c: &mut ComposerState, ch: char) -> VimAction {
             };
             buf.store(c);
             c.vim.mode = VimMode::Insert;
+            c.vim.insert_again = n - 1;
         }
         'o' => {
             buf.t.insert(le, '\n');
@@ -1258,6 +1276,9 @@ fn replay(c: &mut ComposerState, times: usize) {
             } else if key.code == KeyCode::Esc {
                 leave_insert(c);
             } else {
+                if c.vim.insert_again > 0 {
+                    c.vim.inserted.push(key);
+                }
                 replay_insert_key(c, key);
             }
         }
@@ -1418,6 +1439,16 @@ mod tests {
         check("ab", "xp", "ba", (0, 1));
         check("a\nb", "ddp", "b\na", (1, 0));
         check("foo", "p", "foo", (0, 0));
+    }
+
+    #[test]
+    fn a_count_repeats_typed_text() {
+        assert_eq!(run("ab", "3ix\x1b").lines, ["xxxab"]);
+        assert_eq!(run("ab", "2Ayz\x1b").lines, ["abyzyz"]);
+        // One step back, and `.` does the same again
+        assert_eq!(run("ab", "3ix\x1bu").lines, ["ab"]);
+        assert_eq!(run("ab", "2ix\x1b0.").lines, ["xxxxab"]);
+        assert_eq!(run("ab", "3ix\x1biy\x1b").lines, ["xxyxab"]);
     }
 
     #[test]

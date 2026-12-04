@@ -408,19 +408,23 @@ fn show_diff(app: &mut AppState) {
 }
 
 fn show_context(app: &mut AppState) {
-    let size = app.context_size.max(1);
-    let percent = app.context_used as f64 / size as f64 * 100.0;
+    let size = app.context_size;
+    let percent = app.context_used as f64 / size.max(1) as f64 * 100.0;
     let filled = ((percent / 100.0 * 40.0).round() as usize).min(40);
-    let mut lines = vec![
-        format!(
-            "{}{}  {percent:.0}%",
-            "█".repeat(filled),
-            "░".repeat(40 - filled)
-        ),
-        String::new(),
-        format!("{} of {size} tokens used", app.context_used),
-        format!("{} output tokens in this run", app.total_output_tokens),
-    ];
+    let mut lines = if size == 0 {
+        vec!["agy tells the size after the first answer.".to_string()]
+    } else {
+        vec![
+            format!(
+                "{}{}  {percent:.0}%",
+                "█".repeat(filled),
+                "░".repeat(40 - filled)
+            ),
+            String::new(),
+            format!("{} of {size} tokens used", app.context_used),
+            format!("{} output tokens in this run", app.total_output_tokens),
+        ]
+    };
     if percent >= 60.0 {
         lines.extend([String::new(), "Use /compact to free up space.".to_string()]);
     }
