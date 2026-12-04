@@ -424,10 +424,9 @@ fn render_activity_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         .filter(|_| app.focus == Focus::Sidebar && app.sidebar_tab == SidebarTab::Tools)
         .or_else(|| app.tool_calls.last())
     {
-        let hdr_right = if app.streaming && app.visualizer.tok_per_sec > 0.5 {
-            format!(" · {:.1} t/s", app.visualizer.tok_per_sec)
-        } else {
-            String::new()
+        let hdr_right = match app.speed.per_second() {
+            Some(speed) if app.streaming => format!(" · ~{speed:.0} t/s"),
+            _ => String::new(),
         };
         lines.push(Line::from(Span::styled(
             format!("▸ Live Activity{hdr_right}"),
@@ -446,7 +445,7 @@ fn render_activity_panel(frame: &mut Frame, area: Rect, app: &AppState) {
                 .add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::from(Span::styled(
-            "Idle — running shell commands & tools appear here",
+            "No commands or tools yet",
             Style::default().fg(p.fg_muted).bg(bg),
         )));
     }

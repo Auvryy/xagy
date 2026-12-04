@@ -43,7 +43,10 @@ pub struct DiffDocument {
 impl DiffDocument {
     pub fn from_texts(path: impl Into<String>, old_text: &str, new_text: &str) -> Self {
         let path = path.into();
-        let diff = TextDiff::from_lines(old_text, new_text);
+        let diff = TextDiff::configure()
+            // A rougher result is better than a frozen screen
+            .timeout(std::time::Duration::from_millis(200))
+            .diff_lines(old_text, new_text);
 
         let mut additions = 0usize;
         let mut deletions = 0usize;

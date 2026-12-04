@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -5,6 +6,7 @@ use anyhow::{Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use crate::app::agy_settings::write_file;
 use crate::app::keymap::Keys;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
@@ -22,14 +24,6 @@ impl ThemeMode {
             Self::Dark => "dark",
             Self::Ansi => "ansi",
             Self::Watcher => "watcher",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Dark => Self::Ansi,
-            Self::Ansi => Self::Watcher,
-            Self::Watcher => Self::Dark,
         }
     }
 }
@@ -197,33 +191,6 @@ fn detect_matugen_path() -> Option<PathBuf> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum VisualizerMode {
-    Off,
-    #[default]
-    Mini,
-    Full,
-}
-
-impl VisualizerMode {
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Mini => Self::Full,
-            Self::Full => Self::Off,
-            Self::Off => Self::Mini,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Mini => "mini",
-            Self::Full => "full",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
-#[serde(rename_all = "lowercase")]
 pub enum DiffStyle {
     #[default]
     Unified,
@@ -315,7 +282,6 @@ impl ThemeConfig {
 pub struct UiConfig {
     pub sidebar_open: bool,
     pub sidebar_width_percent: u16,
-    pub visualizer: VisualizerMode,
     pub expand_thinking_by_default: bool,
     pub diff_style: DiffStyle,
     pub show_line_numbers: bool,
@@ -332,7 +298,6 @@ impl Default for UiConfig {
         Self {
             sidebar_open: true,
             sidebar_width_percent: 32,
-            visualizer: VisualizerMode::Mini,
             expand_thinking_by_default: false,
             diff_style: DiffStyle::Unified,
             show_line_numbers: true,
@@ -388,8 +353,53 @@ impl Config {
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let body = toml::to_string_pretty(self).context("failed to serialize config TOML")?;
-        fs::write(path, body)
+        write_file(path, &body)
             .with_context(|| format!("failed to write config to {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Write what is different from `before`. Comments, and changes made by another window, stay.
+    pub fn save_changes(&self, before: &Self, path: &Path) -> Result<()> {
+        let old = toml_edit::ser::to_document(before)?;
+        let new = toml_edit::ser::to_document(self)?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut file: toml_edit::DocumentMut = raw
+            .parse()
+            .with_context(|| format!("{} has a mistake", path.display()))?;
+        let mut changed = false;
+        for section in ["backend", "theme", "ui", "keys"] {
+            let part = |doc: &toml_edit::DocumentMut| {
+                let table = doc.get(section).and_then(|i| i.as_table_like());
+                let pairs = table.into_iter().flat_map(|t| t.iter());
+                pairs
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let (old, new) = (part(&old), part(&new));
+            let same = |key: &String| {
+                old.get(key).map(|v| v.to_string()) == new.get(key).map(|v| v.to_string())
+            };
+            let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+            for key in keys.into_iter().filter(|k| !same(k)) {
+                let table = file
+                    .entry(section)
+                    .or_insert_with(toml_edit::table)
+                    .as_table_like_mut()
+                    .with_context(|| format!("[{section}] in {} is no table", path.display()))?;
+                match new.get(key) {
+                    Some(value) => table.insert(key, value.clone()),
+                    None => table.remove(key),
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            write_file(path, &file.to_string())?;
+        }
         Ok(())
     }
 
@@ -441,7 +451,6 @@ mod tests {
         assert_eq!(parsed.theme.mode, ThemeMode::Dark);
         assert_eq!(parsed.theme.preset, ThemePreset::OceanBlue);
         assert!(parsed.ui.sidebar_open);
-        assert_eq!(parsed.ui.visualizer, VisualizerMode::Mini);
         assert_eq!(parsed.ui.diff_style, DiffStyle::Unified);
         assert!(!parsed.ui.vim_mode);
     }
@@ -451,5 +460,43 @@ mod tests {
         let cfg = Config::load_from(Path::new("/nonexistent/xagy/config.toml")).unwrap();
         assert_eq!(cfg.backend.command, "agy");
         assert!(cfg.ui.sidebar_open);
+    }
+
+    #[test]
+    fn saving_keeps_comments_and_what_others_changed() {
+        let dir = std::env::temp_dir().join(format!("xagy-config-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let before = Config::default();
+        let mut mine = before.clone();
+        mine.ui.vim_mode = true;
+        mine.keys.insert("model".into(), "ctrl+o".into());
+        mine.save_changes(&before, &path).unwrap();
+        let first = Config::load_from(&path).unwrap();
+        assert!(first.ui.vim_mode && first.keys["model"].as_str() == Some("ctrl+o"));
+        // Only what was changed is in the file
+        assert!(!fs::read_to_string(&path).unwrap().contains("glass"));
+
+        // Another window, or the user, changes the file
+        fs::write(
+            &path,
+            "# mine\n[ui]\nvim_mode = true # yes\nshow_line_numbers = false\n",
+        )
+        .unwrap();
+        let before = mine.clone();
+        mine.theme.glass = false;
+        mine.keys.clear();
+        mine.save_changes(&before, &path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("# mine") && text.contains("# yes"),
+            "{text}"
+        );
+        let now = Config::load_from(&path).unwrap();
+        assert!(!now.theme.glass && !now.ui.show_line_numbers && now.keys.is_empty());
+
+        fs::write(&path, "[ui\nbroken").unwrap();
+        assert!(before.save_changes(&mine, &path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[ui\nbroken");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

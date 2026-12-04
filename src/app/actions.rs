@@ -4,7 +4,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 
 use crate::acp::AcpBackend;
 use crate::app::agy_data::{fetch_agy_usage, mock_usage_data};
-use crate::app::agy_settings::{self, write_settings};
 use crate::app::commands::{self, split_command};
 use crate::app::editing;
 use crate::app::models::{
@@ -18,7 +17,7 @@ use crate::app::state::{
     ActiveModal, AppState, Focus, Job, PopupState, SidebarTab, TextSelection, ThemeCategory,
     ThemePickerPane, UiAsyncEvent,
 };
-use crate::app::tools::{keybindings, rename, voice};
+use crate::app::tools::{keybindings, rename, settings, voice};
 use crate::app::vim::{self, VimAction, VimMode};
 use crate::app::{delete_sessions, keymap, panel, requests};
 use crate::ui::clipboard::{copy_to_clipboard, read_clipboard_image, read_clipboard_text};
@@ -29,39 +28,6 @@ const ENTER: KeyEvent = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
 
 /// Columns at the start of a row in the session list where a click sets the star.
 pub const SESSION_STAR_COLS: u16 = 4;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingRow {
-    Model,
-    /// Index into `AgySettings::specs`.
-    Agy(usize),
-    Theme,
-    Glass,
-    DiffStyle,
-    LineNumbers,
-    Vim,
-}
-
-/// The rows of `/settings`: what matters in xagy first, then what only changes agy's own screen.
-pub fn setting_rows(app: &AppState) -> Vec<SettingRow> {
-    let specs = &app.agy_settings.specs;
-    let agy = |screen_only: bool| {
-        (0..specs.len())
-            .filter(move |&i| specs[i].agy_screen_only() == screen_only)
-            .map(SettingRow::Agy)
-    };
-    let mut rows = vec![SettingRow::Model];
-    rows.extend(agy(false));
-    rows.extend([
-        SettingRow::Theme,
-        SettingRow::Glass,
-        SettingRow::DiffStyle,
-        SettingRow::LineNumbers,
-        SettingRow::Vim,
-    ]);
-    rows.extend(agy(true));
-    rows
-}
 
 /// Mouse entry point for the event loop: clicking a popup row also accepts it.
 pub async fn handle_mouse_input(
@@ -207,7 +173,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 return;
             }
             KeyCode::Char('s') => {
-                open_settings_modal(app);
+                settings::open(app);
                 return;
             }
             KeyCode::Char('t') => {
@@ -281,10 +247,6 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 KeyCode::Char('r') => trigger_usage_fetch(app),
                 _ => {}
             }
-            return;
-        }
-        ActiveModal::SettingsModal => {
-            handle_settings_modal_key(app, key);
             return;
         }
         ActiveModal::InfoModal => {
@@ -880,6 +842,7 @@ async fn handle_composer_key(
                     ..Default::default()
                 };
                 app.composer.cmd_popup.active = false;
+                app.refresh_files();
             } else if ch == '/' && app.composer.row == 0 && app.composer.col == 1 {
                 open_command_popup(app);
             } else {
@@ -1029,7 +992,10 @@ pub(super) async fn open_session_switcher(
             app.session_view = false;
             app.session_marks.clear();
             if let Some(path) = &app.favorites_path {
-                app.favorites = load_favorites(path).unwrap_or_default();
+                match load_favorites(path) {
+                    Ok(list) => (app.favorites, app.favorites_error) = (list, None),
+                    Err(e) => app.favorites_error = Some(format!("{}: {e}", path.display())),
+                }
             }
             app.session_selected = 0;
             app.session_scroll = 0;
@@ -1235,95 +1201,12 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
             }
             KeyCode::Left | KeyCode::Right => {
                 let forward = key.code == KeyCode::Right;
-                let non_orch: Vec<_> = app
-                    .model_families
-                    .iter()
-                    .filter(|f| !f.is_orchestrator)
-                    .collect();
-                if non_orch.is_empty() {
-                    return;
-                }
+                let (cfg, all) = (&mut app.orch_config, &app.model_families);
                 match app.model_picker_focus {
-                    ModelPickerFocus::PlannerModel => {
-                        let cur = non_orch
-                            .iter()
-                            .position(|f| f.name == app.orch_config.planner_family)
-                            .unwrap_or(0);
-                        let next = if forward {
-                            (cur + 1) % non_orch.len()
-                        } else {
-                            (cur + non_orch.len() - 1) % non_orch.len()
-                        };
-                        let fam = non_orch[next];
-                        app.orch_config.planner_family = fam.name.clone();
-                        if !fam.variants.iter().any(|v| {
-                            v.label
-                                .eq_ignore_ascii_case(&app.orch_config.planner_effort)
-                        }) && let Some(first) = fam.variants.first()
-                        {
-                            app.orch_config.planner_effort = first.label.clone();
-                        }
-                    }
-                    ModelPickerFocus::ExecutorModel => {
-                        let cur = non_orch
-                            .iter()
-                            .position(|f| f.name == app.orch_config.executor_family)
-                            .unwrap_or(0);
-                        let next = if forward {
-                            (cur + 1) % non_orch.len()
-                        } else {
-                            (cur + non_orch.len() - 1) % non_orch.len()
-                        };
-                        let fam = non_orch[next];
-                        app.orch_config.executor_family = fam.name.clone();
-                        if !fam.variants.iter().any(|v| {
-                            v.label
-                                .eq_ignore_ascii_case(&app.orch_config.executor_effort)
-                        }) && let Some(first) = fam.variants.first()
-                        {
-                            app.orch_config.executor_effort = first.label.clone();
-                        }
-                    }
-                    ModelPickerFocus::PlannerEffort => {
-                        let labels: Vec<String> = non_orch
-                            .iter()
-                            .find(|f| f.name == app.orch_config.planner_family)
-                            .map(|f| f.variants.iter().map(|v| v.label.clone()).collect())
-                            .filter(|v: &Vec<String>| !v.is_empty())
-                            .unwrap_or_else(|| {
-                                vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into()]
-                            });
-                        let cur = labels
-                            .iter()
-                            .position(|l| l.eq_ignore_ascii_case(&app.orch_config.planner_effort))
-                            .unwrap_or(0);
-                        let next = if forward {
-                            (cur + 1).min(labels.len() - 1)
-                        } else {
-                            cur.saturating_sub(1)
-                        };
-                        app.orch_config.planner_effort = labels[next].clone();
-                    }
-                    ModelPickerFocus::ExecutorEffort => {
-                        let labels: Vec<String> = non_orch
-                            .iter()
-                            .find(|f| f.name == app.orch_config.executor_family)
-                            .map(|f| f.variants.iter().map(|v| v.label.clone()).collect())
-                            .filter(|v: &Vec<String>| !v.is_empty())
-                            .unwrap_or_else(|| {
-                                vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into()]
-                            });
-                        let cur = labels
-                            .iter()
-                            .position(|l| l.eq_ignore_ascii_case(&app.orch_config.executor_effort))
-                            .unwrap_or(0);
-                        let next = if forward {
-                            (cur + 1).min(labels.len() - 1)
-                        } else {
-                            cur.saturating_sub(1)
-                        };
-                        app.orch_config.executor_effort = labels[next].clone();
-                    }
+                    ModelPickerFocus::PlannerModel => cfg.planner.step_family(all, forward),
+                    ModelPickerFocus::PlannerEffort => cfg.planner.step_effort(all, forward),
+                    ModelPickerFocus::ExecutorModel => cfg.executor.step_family(all, forward),
+                    ModelPickerFocus::ExecutorEffort => cfg.executor.step_effort(all, forward),
                     ModelPickerFocus::List => {}
                 }
                 return;
@@ -1404,71 +1287,51 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
             if let Some((fi, _)) = filtered.get(app.model_picker_family).copied()
                 && let Some(fam) = app.model_families.get(fi).cloned()
             {
-                if fam.is_orchestrator {
-                    let target_id =
-                        resolve_orchestrator_model_id(&fam, &app.orch_config.planner_family);
-                    let target_name = fam
-                        .variants
-                        .iter()
-                        .find(|v| v.model_id == target_id)
-                        .map_or_else(|| "Orchestrator".to_string(), |v| v.full_name.clone());
-                    if let Some(ref path) = app.orch_settings_path {
-                        let _ = save_agy_orchestrator_settings_to(path, &app.orch_config);
-                    }
-                    if let Some(sid) = app.session_id.clone() {
-                        match backend.set_model(&sid, &target_id).await {
-                            Ok(()) => {
-                                app.current_model_id = Some(target_id.clone());
-                                save_last_model_to(
-                                    app.last_model_path.as_deref(),
-                                    app.orch_settings_path.as_deref(),
-                                    &target_id,
-                                    &target_name,
-                                );
-                                app.set_toast(format!(
-                                    "Orchestrator: {} / {}",
-                                    app.orch_config.planner_family, app.orch_config.executor_family
-                                ));
-                            }
-                            Err(e) => app.set_toast(format!("Model switch failed: {e}")),
-                        }
-                    } else {
-                        app.current_model_id = Some(target_id.clone());
-                        app.start_model = None;
-                        app.model_back = None;
-                        save_last_model_to(
-                            app.last_model_path.as_deref(),
-                            app.orch_settings_path.as_deref(),
-                            &target_id,
-                            &target_name,
-                        );
-                    }
-                } else {
-                    let var_idx = app.model_picker_variants.get(fi).copied().unwrap_or(0);
-                    if let Some(variant) = fam.variants.get(var_idx).cloned()
-                        && let Some(sid) = app.session_id.clone()
+                let (id, name) = if fam.is_orchestrator {
+                    let id = resolve_orchestrator_model_id(&fam, &app.orch_config.planner.family);
+                    let variant = fam.variants.iter().find(|v| v.model_id == id);
+                    let name = variant.map_or_else(|| fam.name.clone(), |v| v.full_name.clone());
+                    if let Some(path) = &app.orch_settings_path
+                        && let Err(e) = save_agy_orchestrator_settings_to(path, &app.orch_config)
                     {
-                        match backend.set_model(&sid, &variant.model_id).await {
-                            Ok(()) => {
-                                app.current_model_id = Some(variant.model_id.clone());
-                                app.start_model = None;
-                                app.model_back = None;
-                                save_last_model_to(
-                                    app.last_model_path.as_deref(),
-                                    app.orch_settings_path.as_deref(),
-                                    &variant.model_id,
-                                    &variant.full_name,
-                                );
-                                app.set_toast(format!("Model: {}", variant.full_name));
-                            }
-                            Err(e) => app.set_toast(format!("Model switch failed: {e}")),
-                        }
+                        app.set_toast(format!("Not saved: {e}"));
+                        return;
                     }
-                }
+                    (id, name)
+                } else {
+                    let at = app.model_picker_variants.get(fi).copied().unwrap_or(0);
+                    let Some(variant) = fam.variants.get(at) else {
+                        return;
+                    };
+                    (variant.model_id.clone(), variant.full_name.clone())
+                };
+                choose_model(app, backend, id, name).await;
             }
             app.modal = ActiveModal::None;
         }
         _ => {}
+    }
+}
+
+/// Use this model now and the next time.
+async fn choose_model(app: &mut AppState, backend: &Arc<dyn AcpBackend>, id: String, name: String) {
+    match app.session_id.clone() {
+        Some(sid) => {
+            if let Err(e) = backend.set_model(&sid, &id).await {
+                app.set_toast(format!("Model not changed: {e}"));
+                return;
+            }
+            app.start_model = None;
+        }
+        // Set when a conversation opens
+        None => app.start_model = Some(id.clone()),
+    }
+    app.model_back = None;
+    app.current_model_id = Some(id.clone());
+    app.set_toast(format!("Model: {name}"));
+    let (last, settings) = (&app.last_model_path, &app.orch_settings_path);
+    if let Err(e) = save_last_model_to(last.as_deref(), settings.as_deref(), &id, &name) {
+        app.set_toast(format!("Model: {name} · not saved for next time: {e}"));
     }
 }
 
@@ -1560,11 +1423,6 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                     popup.selected = scroll_by(popup.selected, step, total - 1);
                     return;
                 }
-            }
-            ActiveModal::SettingsModal => {
-                let last = setting_rows(app).len() - 1;
-                app.settings_selected = scroll_by(app.settings_selected, step, last);
-                return;
             }
             ActiveModal::PermissionPrompt => {
                 app.request_scroll = app.request_scroll.saturating_add_signed(step * 3);
@@ -1817,6 +1675,7 @@ pub fn handle_paste_event(app: &mut AppState, text: &str) {
             app.session_query.push_str(&clean);
             app.session_selected = 0;
         }
+        ActiveModal::Panel => panel::paste(app, text),
         ActiveModal::ModelPicker => {
             let clean: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
             app.model_picker_query.push_str(&clean);
@@ -1944,110 +1803,17 @@ pub(super) fn open_usage_modal(app: &mut AppState) {
 }
 
 fn trigger_usage_fetch(app: &mut AppState) {
-    if let Some(tx) = app.ui_tx.clone() {
-        app.usage_loading = true;
-        app.usage_error = None;
-        let is_demo = app.is_demo;
-        tokio::spawn(async move {
-            let res = fetch_agy_usage(is_demo).await;
-            let _ = tx.send(UiAsyncEvent::UsageLoaded(res));
-        });
-    } else if app.is_demo || app.usage_data.is_none() {
-        app.usage_loading = false;
-        app.usage_error = None;
+    if app.is_demo {
         app.usage_data = Some(mock_usage_data());
         app.usage_fetched_at = Some(std::time::Instant::now());
+    } else if let Some(tx) = app.ui_tx.clone() {
+        app.usage_loading = true;
+        app.usage_error = None;
+        tokio::spawn(async move {
+            let res = fetch_agy_usage(false).await;
+            let _ = tx.send(UiAsyncEvent::UsageLoaded(res));
+        });
     }
-}
-
-pub(super) fn open_settings_modal(app: &mut AppState) {
-    app.reload_agy_settings();
-    app.modal = ActiveModal::SettingsModal;
-}
-
-fn handle_settings_modal_key(app: &mut AppState, key: KeyEvent) {
-    match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.settings_selected = app.settings_selected.saturating_sub(1);
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            app.settings_selected = (app.settings_selected + 1).min(setting_rows(app).len() - 1);
-        }
-        KeyCode::Char('e') => {
-            if let Some(path) = app.orch_settings_path.clone() {
-                app.job = Some(Job::Edit(path, None));
-            }
-        }
-        KeyCode::Char('r') => refresh_settings_list(app),
-        KeyCode::Left | KeyCode::Char('h') => apply_setting_step(app, false),
-        KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ' | 'l') => apply_setting_step(app, true),
-        _ => {}
-    }
-}
-
-/// Download the list of settings Google publishes for agy.
-fn refresh_settings_list(app: &mut AppState) {
-    let (Some(tx), Some(path)) = (app.ui_tx.clone(), app.settings_schema_path.clone()) else {
-        return;
-    };
-    app.set_toast("Asking Google for the current list…");
-    tokio::spawn(async move {
-        let res = async {
-            let out = tokio::process::Command::new("curl")
-                .args(["-fsSL", "--max-time", "20", agy_settings::SCHEMA_URL])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .await
-                .map_err(|_| "curl is not installed".to_string())?;
-            let raw = String::from_utf8_lossy(&out.stdout);
-            if !out.status.success() || agy_settings::parse_schema(&raw).is_none() {
-                return Err("no usable answer from antigravity.google".to_string());
-            }
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&path, raw.as_bytes()).map_err(|e| e.to_string())
-        }
-        .await;
-        let _ = tx.send(UiAsyncEvent::SettingsListRefreshed(res));
-    });
-}
-
-fn apply_setting_step(app: &mut AppState, forward: bool) {
-    let rows = setting_rows(app);
-    match rows[app.settings_selected.min(rows.len() - 1)] {
-        SettingRow::Model => app.open_model_picker(""),
-        SettingRow::Agy(i) => step_agy_setting(app, i, forward),
-        SettingRow::Glass => app.toggle_glass(),
-        SettingRow::Theme => app.open_theme_picker(),
-        SettingRow::DiffStyle => {
-            app.diff_style = app.diff_style.toggle();
-            app.config.ui.diff_style = app.diff_style;
-            app.save_config();
-        }
-        SettingRow::LineNumbers => {
-            app.config.ui.show_line_numbers = !app.config.ui.show_line_numbers;
-            app.save_config();
-            app.render_dirty = true;
-        }
-        SettingRow::Vim => app.toggle_vim_mode(),
-    }
-}
-
-fn step_agy_setting(app: &mut AppState, index: usize, forward: bool) {
-    let spec = app.agy_settings.specs[index].clone();
-    let Some(value) = app.agy_settings.stepped(&spec, forward) else {
-        app.set_toast("Press e to edit this one in settings.json");
-        return;
-    };
-    if let Some(path) = &app.orch_settings_path
-        && let Err(e) = write_settings(path, &[(&spec.key, value.clone())])
-    {
-        app.set_toast(format!("Not saved: {e}"));
-        return;
-    }
-    app.agy_settings.values.insert(spec.key, value);
 }
 
 fn jump_prompt(app: &mut AppState, forward: bool) {

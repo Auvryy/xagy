@@ -336,7 +336,11 @@ impl AcpBackend for StdioAcpBackend {
     }
 
     async fn list_sessions(&self, cwd: &str) -> Result<Vec<SessionSummary>> {
-        let res = self.request("session/list", json!({ "cwd": cwd })).await?;
+        let which = match cwd {
+            "" => json!({}), // all
+            cwd => json!({ "cwd": cwd }),
+        };
+        let res = self.request("session/list", which).await?;
         let parsed: SessionListResult = serde_json::from_value(res)?;
         Ok(parsed.sessions)
     }

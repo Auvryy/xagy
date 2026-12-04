@@ -1,6 +1,20 @@
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
+
+/// The full path, as other programs expect it. Windows adds a `\\\\?\\` prefix to it.
+pub fn full_path(path: &Path) -> io::Result<PathBuf> {
+    let full = path.canonicalize()?;
+    let text = full.to_string_lossy();
+    Ok(if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{share}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        full
+    })
+}
 
 /// Walk workspace respecting `.gitignore` and return relative file paths (capped for responsiveness).
 pub fn index_workspace_files(root: &Path, max_files: usize) -> Vec<String> {

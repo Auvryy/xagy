@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 pub const SCHEMA_URL: &str = "https://antigravity.google/schemas/v1/settings.json";
 const BUNDLED: &str = include_str!("../../assets/agy-settings.json");
 
-/// Settings that only change agy's own screen. They are listed after the ones that matter here.
+/// Settings that only change agy's own screen. xagy does not show them.
 const AGY_SCREEN_ONLY: &[&str] = &[
     "altScreenMode",
     "clearScrollbackOnResize",
@@ -41,8 +41,9 @@ const HANDLED_ELSEWHERE: &[&str] = &["$schema", "model"];
 pub enum SettingKind {
     Toggle,
     Choice(Vec<String>),
-    /// Free text or a number, with values to step through.
+    /// Free text, with values to step through.
     Text(Vec<String>),
+    Number,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +58,11 @@ pub struct SettingSpec {
 impl SettingSpec {
     pub fn agy_screen_only(&self) -> bool {
         AGY_SCREEN_ONLY.contains(&self.key.as_str())
+    }
+
+    /// Any text is allowed.
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, SettingKind::Text(_))
     }
 }
 
@@ -101,7 +107,7 @@ pub fn parse_schema(raw: &str) -> Option<Vec<SettingSpec>> {
             Some("boolean") => SettingKind::Toggle,
             Some("string") if !choices.is_empty() => SettingKind::Choice(choices),
             Some("string") => SettingKind::Text(strings(spec.get("examples"))),
-            Some("integer" | "number") => SettingKind::Text(Vec::new()),
+            Some("integer" | "number") => SettingKind::Number,
             // Lists and objects need a real editor
             _ => continue,
         };
@@ -160,7 +166,6 @@ pub fn load_specs(downloaded: Option<&Path>) -> Vec<SettingSpec> {
             }
         }
     }
-    specs.sort_by_key(SettingSpec::agy_screen_only);
     specs
 }
 
@@ -210,11 +215,12 @@ impl AgySettings {
         }
     }
 
-    /// The value one step to the right or left. None if it has to be typed in an editor.
+    /// The value one step to the right or left. None if it has to be typed.
     pub fn stepped(&self, spec: &SettingSpec, forward: bool) -> Option<Value> {
         let options = match &spec.kind {
             SettingKind::Toggle => return Some(json!(!self.is_on(&spec.key))),
             SettingKind::Choice(v) | SettingKind::Text(v) => v,
+            SettingKind::Number => return None,
         };
         if options.is_empty() {
             return None;
@@ -261,14 +267,18 @@ pub fn write_settings(path: &Path, changes: &[(&str, Value)]) -> io::Result<()> 
 pub fn update_json(path: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> io::Result<()> {
     let mut root = read_settings(path)?;
     change(&mut root);
+    let text = serde_json::to_string_pretty(&root).map_err(io::Error::other)?;
+    write_file(path, &(text + "\n"))
+}
+
+/// Replace a file in one step, so a crash cannot leave half of it. Links stay links.
+pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text = serde_json::to_string_pretty(&root).map_err(io::Error::other)?;
-    // Write next to the real file, so a crash cannot leave half a file and links stay links
     let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let tmp = target.with_extension(format!("json.xagy-{}", std::process::id()));
-    std::fs::write(&tmp, text + "\n")?;
+    let tmp = target.with_extension(format!("xagy-{}", std::process::id()));
+    std::fs::write(&tmp, text)?;
     if let Ok(meta) = std::fs::metadata(&target) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }

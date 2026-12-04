@@ -78,6 +78,11 @@ impl AppState {
         if ids.is_empty() {
             return;
         }
+        if let Some(e) = &self.favorites_error {
+            let text = format!("Nothing deleted: the favorites cannot be read · {e}");
+            self.set_toast(text);
+            return;
+        }
         if ids.iter().any(|id| self.favorites.contains(id)) {
             self.set_toast("Favorites are protected · remove the star first");
             return;

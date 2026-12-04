@@ -6,4 +6,3 @@ pub mod markdown;
 pub mod setup;
 pub mod theme;
 pub mod ui;
-pub mod visualizer;

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::acp::protocol::ModelInfo;
-use crate::app::agy_settings::write_settings;
+use crate::app::agy_settings::{read_settings, update_json, write_file, write_settings};
 use crate::app::files::fuzzy_score;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -14,22 +14,64 @@ pub enum ModelPickerFocus {
     ExecutorEffort,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The models the orchestrator works with. Empty: agy decides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrchestratorConfig {
-    pub planner_family: String,
-    pub planner_effort: String,
-    pub executor_family: String,
-    pub executor_effort: String,
+    pub planner: ModelChoice,
+    pub executor: ModelChoice,
 }
 
-impl Default for OrchestratorConfig {
-    fn default() -> Self {
-        Self {
-            planner_family: "Gemini 4 Neon".to_string(),
-            planner_effort: "High".to_string(),
-            executor_family: "Gemini 4 Hydrogen".to_string(),
-            executor_effort: "Medium".to_string(),
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub family: String,
+    pub effort: String,
+}
+
+impl ModelChoice {
+    fn parse(name: &str) -> Self {
+        let (family, effort) = parse_family_and_variant(name);
+        Self { family, effort }
+    }
+
+    /// Choose the next or previous model.
+    pub fn step_family(&mut self, families: &[ModelFamily], forward: bool) {
+        let all: Vec<&ModelFamily> = families.iter().filter(|f| !f.is_orchestrator).collect();
+        if all.is_empty() {
+            return;
         }
+        let next = match (all.iter().position(|f| f.name == self.family), forward) {
+            (Some(i), true) => (i + 1) % all.len(),
+            (Some(i), false) => (i + all.len() - 1) % all.len(),
+            (None, true) => 0,
+            (None, false) => all.len() - 1,
+        };
+        self.family.clone_from(&all[next].name);
+        let efforts = self.efforts(families);
+        if !efforts.iter().any(|e| e.eq_ignore_ascii_case(&self.effort)) {
+            self.effort = efforts.first().cloned().unwrap_or_default();
+        }
+    }
+
+    pub fn step_effort(&mut self, families: &[ModelFamily], forward: bool) {
+        let efforts = self.efforts(families);
+        let at = efforts
+            .iter()
+            .position(|e| e.eq_ignore_ascii_case(&self.effort));
+        let next = match at {
+            Some(i) if forward => (i + 1).min(efforts.len().saturating_sub(1)),
+            Some(i) => i.saturating_sub(1),
+            None => 0,
+        };
+        if let Some(effort) = efforts.get(next) {
+            self.effort.clone_from(effort);
+        }
+    }
+
+    /// What the chosen model can be set to.
+    pub fn efforts(&self, families: &[ModelFamily]) -> Vec<String> {
+        let family = families.iter().find(|f| f.name == self.family);
+        let variants = family.into_iter().flat_map(|f| &f.variants);
+        variants.map(|v| v.label.clone()).collect()
     }
 }
 
@@ -41,27 +83,24 @@ pub fn xagy_last_model_path() -> Option<PathBuf> {
     dirs::config_dir().map(|c| c.join("xagy/last_model.json"))
 }
 
+/// Start with this model next time.
 pub fn save_last_model_to(
     last_model_path: Option<&std::path::Path>,
     settings_path: Option<&std::path::Path>,
     model_id: &str,
     model_name: &str,
-) {
+) -> std::io::Result<()> {
     if let Some(p) = last_model_path {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let payload = serde_json::json!({
+        let text = serde_json::to_string_pretty(&serde_json::json!({
             "model_id": model_id,
             "model_name": model_name,
-        });
-        if let Ok(text) = serde_json::to_string_pretty(&payload) {
-            let _ = std::fs::write(p, text);
-        }
+        }))?;
+        write_file(p, &text)?;
     }
     if let Some(sp) = settings_path {
-        let _ = write_settings(sp, &[("model", serde_json::json!(model_name))]);
+        write_settings(sp, &[("model", serde_json::json!(model_name))])?;
     }
+    Ok(())
 }
 
 pub fn load_last_model_from(
@@ -101,44 +140,47 @@ pub fn load_last_model_from(
 }
 
 pub fn load_agy_orchestrator_settings(path: Option<&std::path::Path>) -> OrchestratorConfig {
-    let Some(path) = path else {
-        return OrchestratorConfig::default();
+    let root = path.and_then(|p| read_settings(p).ok()).unwrap_or_default();
+    let role = |name: &str| {
+        let chosen = root.get("orchestrator").and_then(|o| o.get(name));
+        let chosen = chosen.and_then(|v| v.as_str());
+        chosen.map(ModelChoice::parse).unwrap_or_default()
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return OrchestratorConfig::default();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return OrchestratorConfig::default();
-    };
-    let mut cfg = OrchestratorConfig::default();
-    if let Some(orch) = val.get("orchestrator").and_then(|v| v.as_object()) {
-        if let Some(planner) = orch.get("planner").and_then(|v| v.as_str()) {
-            let (fam, eff) = parse_family_and_variant(planner);
-            cfg.planner_family = fam;
-            cfg.planner_effort = eff;
-        }
-        if let Some(executor) = orch.get("executor").and_then(|v| v.as_str()) {
-            let (fam, eff) = parse_family_and_variant(executor);
-            cfg.executor_family = fam;
-            cfg.executor_effort = eff;
-        }
+    OrchestratorConfig {
+        planner: role("planner"),
+        executor: role("executor"),
     }
-    cfg
 }
 
+/// Write the models that were chosen. Everything else in the file stays.
 pub fn save_agy_orchestrator_settings_to(
     path: &std::path::Path,
     cfg: &OrchestratorConfig,
 ) -> std::io::Result<()> {
-    let planner = format!("{} ({})", cfg.planner_family, cfg.planner_effort);
-    let executor = format!("{} ({})", cfg.executor_family, cfg.executor_effort);
-    let value = serde_json::json!({ "planner": planner, "executor": executor });
-    write_settings(path, &[("orchestrator", value)])
+    update_json(path, |root| {
+        for (role, choice) in [("planner", &cfg.planner), ("executor", &cfg.executor)] {
+            if choice.family.is_empty() {
+                continue;
+            }
+            let entry = root
+                .entry("orchestrator")
+                .or_insert_with(|| serde_json::json!({}));
+            if !entry.is_object() {
+                *entry = serde_json::json!({});
+            }
+            entry[role] = match choice.effort.as_str() {
+                "" => choice.family.clone().into(),
+                effort => format!("{} ({effort})", choice.family).into(),
+            };
+        }
+    })
 }
 
 pub fn resolve_orchestrator_model_id(orch_family: &ModelFamily, planner_family: &str) -> String {
     let lower = planner_family.to_ascii_lowercase();
-    let target = if lower.contains("neon") {
+    let target = if lower.is_empty() {
+        ""
+    } else if lower.contains("neon") {
         "neon"
     } else if lower.contains("argon") {
         "argon"
@@ -154,7 +196,7 @@ pub fn resolve_orchestrator_model_id(orch_family: &ModelFamily, planner_family: 
         })
         .or_else(|| orch_family.variants.first())
         .map(|v| v.model_id.clone())
-        .unwrap_or_else(|| "gemini-pro-orchestrator".to_string())
+        .unwrap_or_default()
 }
 
 pub fn effort_description(label: &str) -> &'static str {
@@ -165,7 +207,7 @@ pub fn effort_description(label: &str) -> &'static str {
         "xhigh" | "extra" | "extra high" => {
             "Maximum reasoning depth for hard architecture & debugging"
         }
-        _ => "Standard model configuration",
+        _ => "",
     }
 }
 
@@ -407,15 +449,13 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(
             &path,
-            r#"{"theme":"aura","orchestrator":{"planner":"Old","executor":"Old"},"keep":42}"#,
+            r#"{"theme":"aura","orchestrator":{"planner":"Old","executor":"Gemini 4 Hydrogen (Medium)","x":1},"keep":42}"#,
         )
         .unwrap();
 
         let cfg = OrchestratorConfig {
-            planner_family: "Gemini 4 Neon".to_string(),
-            planner_effort: "High".to_string(),
-            executor_family: "Gemini 4 Hydrogen".to_string(),
-            executor_effort: "Medium".to_string(),
+            planner: ModelChoice::parse("Gemini 4 Neon (High)"),
+            executor: ModelChoice::default(),
         };
         save_agy_orchestrator_settings_to(&path, &cfg).unwrap();
 
@@ -428,6 +468,7 @@ mod tests {
             val["orchestrator"]["executor"],
             "Gemini 4 Hydrogen (Medium)"
         );
+        assert_eq!(val["orchestrator"]["x"], 1);
 
         let orch = ModelFamily {
             name: "Orchestrator".to_string(),
@@ -485,7 +526,8 @@ mod tests {
             Some(&set_path),
             "claude-opus-5-5-medium",
             "Claude Opus 5.5 (Medium)",
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             load_last_model_from(Some(&lm_path), Some(&set_path), &models).as_deref(),

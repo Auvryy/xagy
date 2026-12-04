@@ -31,17 +31,15 @@ pub fn item(app: &AppState, id: &str) -> String {
     match id {
         "model" => app.current_model_label(),
         "mode" => app.current_mode_label(),
-        "context" => {
-            let percent = if app.context_size > 0 {
-                (app.context_used as f64 / app.context_size as f64 * 100.0).min(100.0)
-            } else {
-                0.0
-            };
-            format!("{percent:.0}% ctx")
+        // agy tells the size with its first answer
+        "context" if app.context_size > 0 => {
+            let part = app.context_used as f64 / app.context_size as f64;
+            format!("{:.0}% ctx", (part * 100.0).min(100.0))
         }
-        "speed" if app.visualizer.tok_per_sec > 0.5 => {
-            format!("{:.1} t/s", app.visualizer.tok_per_sec)
-        }
+        "speed" => match app.speed.per_second() {
+            Some(speed) if app.streaming => format!("~{speed:.0} t/s"),
+            _ => String::new(),
+        },
         "folder" => display_path(&app.cwd, 30),
         "branch" => app.git_branch.clone().unwrap_or_default(),
         "conversation" => app.session_title.clone(),

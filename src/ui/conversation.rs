@@ -11,7 +11,7 @@ use crate::theme::contrast::lerp_rgb;
 use crate::ui::clipboard::fit_kitty_cells;
 use crate::ui::composer::render_halfblock_pixels;
 use crate::ui::layout::render_sleek_scrollbar;
-use crate::visualizer::render_welcome_canvas;
+use crate::ui::welcome::render_welcome;
 
 /// Colour of something breathing between a faint (`level` 0) and the full accent (`level` 1).
 pub fn pulse_style(p: &ThemePalette, level: f32) -> Style {
@@ -89,7 +89,7 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
     if app.turns.is_empty() {
         app.conv_max_scroll = 0;
         app.conv_scroll = 0;
-        render_welcome_canvas(area, frame.buffer_mut(), &app.visualizer, &app.palette);
+        render_welcome(area, frame.buffer_mut(), &app.config.keys, &app.palette);
         return;
     }
 

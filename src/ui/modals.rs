@@ -7,13 +7,12 @@ use ratatui::widgets::Clear;
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::actions::{SettingRow, setting_rows};
 use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
 use crate::app::keymap::with_current_keys;
-use crate::app::models::{ModelPickerFocus, effort_description};
+use crate::app::models::{ModelChoice, ModelPickerFocus, effort_description};
 use crate::app::session_list::time_ago;
 use crate::app::state::{
-    KittyImagePlacement, ThemeCategory, ThemePickerPane, display_path, wrap_line,
+    KittyImagePlacement, ThemeCategory, ThemePickerPane, display_path, fit, wrap_line,
 };
 use crate::app::{ActiveModal, AppState};
 use crate::config::ThemePreset;
@@ -40,7 +39,6 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ActiveModal::Help => render_help_modal(frame, area, app),
         ActiveModal::ImagePreview => render_image_preview_modal(frame, area, app),
         ActiveModal::UsageModal => render_usage_modal(frame, area, app),
-        ActiveModal::SettingsModal => render_settings_modal(frame, area, app),
         ActiveModal::InfoModal => render_info_modal(frame, area, app),
         ActiveModal::Question => render_question_modal(frame, area, app),
         ActiveModal::Confirm => render_confirm_modal(frame, area, app),
@@ -672,8 +670,7 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 let render_role_row = |buf: &mut Buffer,
                                        row_y: u16,
                                        role_label: &str,
-                                       fam_name: &str,
-                                       effort_name: &str,
+                                       choice: &ModelChoice,
                                        model_focused: bool,
                                        effort_focused: bool| {
                     let row_focused = model_focused || effort_focused;
@@ -707,7 +704,10 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     );
 
                     let model_x = popup.x + 12;
-                    let short_fam: String = fam_name.chars().take(17).collect();
+                    let (fam_name, effort_name) = (&choice.family, &choice.effort);
+                    let is_set = !fam_name.is_empty();
+                    let shown = if is_set { fam_name } else { "agy decides" };
+                    let short_fam = fit(shown, 17);
                     if model_focused {
                         put_str(
                             buf,
@@ -747,9 +747,12 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                         );
                     }
 
+                    if !is_set {
+                        return;
+                    }
                     let idx_1 = non_orch
                         .iter()
-                        .position(|f| f.name == fam_name)
+                        .position(|f| f.name == *fam_name)
                         .map_or(1, |i| i + 1);
                     let count_x = popup.x + 35;
                     if count_x + 6 <= right_limit {
@@ -786,14 +789,7 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                         );
                     }
 
-                    let efforts: Vec<String> = non_orch
-                        .iter()
-                        .find(|f| f.name == fam_name)
-                        .map(|f| f.variants.iter().map(|v| v.label.clone()).collect())
-                        .filter(|v: &Vec<String>| !v.is_empty())
-                        .unwrap_or_else(|| {
-                            vec!["Low".into(), "Medium".into(), "High".into(), "XHigh".into()]
-                        });
+                    let efforts = choice.efforts(&app.model_families);
                     let cur_eff = efforts
                         .iter()
                         .position(|l| l.eq_ignore_ascii_case(effort_name))
@@ -854,8 +850,7 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     buf,
                     panel_y,
                     "Planner",
-                    &app.orch_config.planner_family,
-                    &app.orch_config.planner_effort,
+                    &app.orch_config.planner,
                     app.model_picker_focus == ModelPickerFocus::PlannerModel,
                     app.model_picker_focus == ModelPickerFocus::PlannerEffort,
                 );
@@ -863,8 +858,7 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     buf,
                     panel_y + 1,
                     "Executor",
-                    &app.orch_config.executor_family,
-                    &app.orch_config.executor_effort,
+                    &app.orch_config.executor,
                     app.model_picker_focus == ModelPickerFocus::ExecutorModel,
                     app.model_picker_focus == ModelPickerFocus::ExecutorEffort,
                 );
@@ -898,7 +892,7 @@ fn render_model_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
                 let n = fam.variants.len();
                 if n <= 1 {
-                    let lbl = fam.variants.first().map_or("Default", |v| v.label.as_str());
+                    let lbl = fam.variants.first().map_or("", |v| v.label.as_str());
                     put_str(
                         buf,
                         popup.x + 13,
@@ -1517,145 +1511,6 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             y += 1;
         }
     }
-}
-
-fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
-    let p = &app.palette;
-    let box_w = area.width.saturating_sub(4).clamp(54, 74);
-    let box_h = 26u16.min(area.height.saturating_sub(2));
-    let popup = Rect {
-        x: area.x + area.width.saturating_sub(box_w) / 2,
-        y: area.y + area.height.saturating_sub(box_h) / 2,
-        width: box_w,
-        height: box_h,
-    };
-    frame.render_widget(Clear, popup);
-    let buf = frame.buffer_mut();
-
-    draw_cinema_modal_box(
-        popup,
-        buf,
-        " Settings · ↑↓ select · ←→ change · Esc close ",
-        p,
-    );
-    let scrim = p.bg_elevated;
-    let mw = popup.width.saturating_sub(4);
-
-    let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
-    let rows = setting_rows(app);
-    let ui = &app.config.ui;
-    let items: Vec<(String, String)> = rows
-        .iter()
-        .map(|row| match row {
-            SettingRow::Model => ("Model (Alt+M)".to_string(), app.current_model_label()),
-            SettingRow::Agy(i) => {
-                let spec = &app.agy_settings.specs[*i];
-                (spec.label.clone(), app.agy_settings.display(spec))
-            }
-            SettingRow::Theme => (
-                "xagy theme (Alt+T)".to_string(),
-                app.config.theme.display_label(),
-            ),
-            SettingRow::Glass => (
-                "xagy transparent background".to_string(),
-                on_off(app.config.theme.glass),
-            ),
-            SettingRow::DiffStyle => (
-                "xagy diff style".to_string(),
-                ui.diff_style.label().to_string(),
-            ),
-            SettingRow::LineNumbers => (
-                "xagy code line numbers".to_string(),
-                on_off(ui.show_line_numbers),
-            ),
-            SettingRow::Vim => ("xagy vim mode".to_string(), on_off(ui.vim_mode)),
-        })
-        .collect();
-    let help = match rows[app.settings_selected.min(rows.len() - 1)] {
-        SettingRow::Agy(i) => {
-            let spec = &app.agy_settings.specs[i];
-            let note = if spec.agy_screen_only() && !spec.help.contains("agy") {
-                " (agy's own screen)"
-            } else {
-                ""
-            };
-            format!("{}{note}", spec.help)
-        }
-        _ => String::new(),
-    };
-
-    let max_rows = popup.height.saturating_sub(6).max(1) as usize;
-    let sel = app.settings_selected.min(items.len() - 1);
-    let scroll = sel.saturating_sub(max_rows.saturating_sub(1));
-
-    for (vis_i, (abs_i, (label, val))) in items
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(max_rows)
-        .enumerate()
-    {
-        let is_sel = abs_i == sel;
-        let y = popup.y + 2 + vis_i as u16;
-        let arrow = if is_sel { "▸" } else { " " };
-        let st_lbl = if is_sel {
-            Style::default()
-                .fg(p.accent_primary)
-                .bg(scrim)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(p.fg_primary).bg(scrim)
-        };
-        let st_val = if is_sel {
-            Style::default()
-                .fg(p.accent_primary)
-                .bg(scrim)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(p.fg_secondary).bg(scrim)
-        };
-        put_str(
-            buf,
-            popup.x + 2,
-            y,
-            &format!("{arrow} {label:<28}"),
-            st_lbl,
-            31,
-        );
-        let val_str = if is_sel {
-            format!("◂ {val} ▸")
-        } else {
-            format!("  {val}")
-        };
-        let vx = popup.x + 34;
-        if vx < popup.x + popup.width.saturating_sub(2) {
-            put_str(
-                buf,
-                vx,
-                y,
-                &val_str,
-                st_val,
-                (popup.x + popup.width.saturating_sub(2)).saturating_sub(vx),
-            );
-        }
-    }
-
-    put_str(
-        buf,
-        popup.x + 2,
-        popup.y + popup.height.saturating_sub(3),
-        &help,
-        Style::default().fg(p.fg_secondary).bg(scrim),
-        mw,
-    );
-    put_str(
-        buf,
-        popup.x + 2,
-        popup.y + popup.height.saturating_sub(2),
-        "Saved immediately · e edit settings.json · r refresh the list",
-        Style::default().fg(p.fg_muted).bg(scrim),
-        mw,
-    );
 }
 
 fn render_info_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {

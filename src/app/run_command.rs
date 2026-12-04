@@ -7,11 +7,11 @@ use std::time::Duration;
 use crate::acp::AcpBackend;
 use crate::acp::protocol::is_sign_in_error;
 use crate::app::actions::{
-    open_diff_inspector, open_help, open_session_switcher, open_settings_modal, open_usage_modal,
-    restore_last_model,
+    open_diff_inspector, open_help, open_session_switcher, open_usage_modal, restore_last_model,
 };
 use crate::app::agy_data::{delete_in_background, run_agy};
 use crate::app::commands::{CommandKind, LocalCommand, closest, split_args};
+use crate::app::files::full_path;
 use crate::app::send::{Open, Prompt, job_or_ask, open_or_ask, send_or_hold, split_model};
 use crate::app::shell::run_shell;
 use crate::app::state::{
@@ -19,7 +19,7 @@ use crate::app::state::{
 };
 use crate::app::tools::{
     Tool, artifacts, code_search, credits, feedback, hooks, keybindings, permissions, projects,
-    remote, rename, rewind, status_items, tasks, voice,
+    remote, rename, rewind, settings, status_items, tasks, voice,
 };
 use crate::ui::clipboard::copy_to_clipboard;
 
@@ -35,7 +35,7 @@ pub async fn execute(
     }
     match command.name {
         "usage" => open_usage_modal(app),
-        "settings" => open_settings_modal(app),
+        "settings" => settings::open(app),
         "resume" => open_session_switcher(app, backend, arg).await,
         "voice" => voice::toggle(app, backend).await,
         "model" => match split_model(app, arg) {
@@ -323,7 +323,7 @@ async fn add_dir(app: &mut AppState, backend: &Arc<dyn AcpBackend>, arg: &str) {
         app.set_toast("Wait until agy is done, then add the folder");
         return;
     }
-    let Ok(dir) = expand_path(&app.shell_cwd, arg).canonicalize() else {
+    let Ok(dir) = full_path(&expand_path(&app.shell_cwd, arg)) else {
         app.set_toast(format!("No such folder: {arg}"));
         return;
     };
@@ -529,7 +529,22 @@ pub async fn finish_btw(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
 /// agy saves a conversation as soon as it is opened. Delete those xagy opened but nobody used,
 /// except the one on screen.
 pub async fn delete_unused_sessions(backend: &dyn AcpBackend, keep: Option<&str>) {
-    let unused = backend.take_unused_sessions(keep).await;
+    let mut unused = backend.take_unused_sessions(keep).await;
+    if unused.is_empty() {
+        return;
+    }
+    // Another window may have used it. Only conversations with messages are listed.
+    let list = backend.list_sessions("");
+    match tokio::time::timeout(Duration::from_secs(5), list).await {
+        Ok(Ok(used)) => unused.retain(|id| used.iter().all(|s| s.session_id != *id)),
+        _ => {
+            // Try again next time
+            for id in &unused {
+                backend.add_unused_session(id).await;
+            }
+            return;
+        }
+    }
     for id in &unused {
         let close = backend.close_session(id);
         let _ = tokio::time::timeout(Duration::from_secs(2), close).await;

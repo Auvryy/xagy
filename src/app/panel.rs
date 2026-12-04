@@ -32,6 +32,8 @@ pub struct Row {
     /// Shown on the right.
     pub detail: String,
     pub tone: Tone,
+    /// Shown below the list while the row is selected.
+    pub help: String,
     /// Headings and notes cannot be selected.
     pub fixed: bool,
 }
@@ -65,6 +67,11 @@ impl Row {
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
+        self
+    }
+
+    pub fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
         self
     }
 
@@ -346,6 +353,25 @@ pub async fn handle_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: 
     }
     if key.code == KeyCode::Esc || (!typing && key.code == KeyCode::Char('q')) {
         app.close_panel();
+    }
+}
+
+/// Pasted text goes where the user types.
+pub fn paste(app: &mut AppState, text: &str) {
+    let Some(panel) = app.panel.as_mut() else {
+        return;
+    };
+    let text = text.trim().replace(['\r', '\n'], " ");
+    if let Some(input) = panel.input.as_mut() {
+        input.text.push_str(&text);
+    } else if let Some(filter) = panel.filter.as_mut() {
+        filter.push_str(&text);
+        panel.selected = 0;
+        panel.scroll = 0;
+        panel.settle();
+        if panel.live_filter {
+            tools::filter_changed(app);
+        }
     }
 }
 

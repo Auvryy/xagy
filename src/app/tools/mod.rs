@@ -22,6 +22,7 @@ pub mod projects;
 pub mod remote;
 pub mod rename;
 pub mod rewind;
+pub mod settings;
 pub mod status_items;
 pub mod tasks;
 pub mod voice;
@@ -45,6 +46,7 @@ pub enum Tool {
     Rename,
     Rewind,
     RewindPreview,
+    Settings,
     StatusLine,
     TaskOutput,
     Tasks,
@@ -102,6 +104,7 @@ pub async fn handle_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: 
         (Tool::Projects, Some(id)) => projects::handle_key(app, backend, key, id).await,
         (Tool::Question, Some(id)) => answer(app, backend, key, id).await,
         (Tool::Remote, Some(id)) => remote::handle_key(app, key, id),
+        (Tool::Settings, _) => settings::handle_key(app, key, id),
         (Tool::Voice, _) => voice::handle_key(app, key),
         (Tool::Tasks | Tool::TaskOutput, _) => tasks::handle_key(app, backend, tool, key, id).await,
         (Tool::Keybindings, Some(id)) => keybindings::handle_key(app, key, id),
@@ -121,6 +124,7 @@ pub async fn submitted(app: &mut AppState, backend: &Arc<dyn AcpBackend>, input:
             permissions::typed(app, backend, &input.purpose, &input.text).await;
         }
         Some(Tool::Projects) => projects::typed(app, backend, &input.purpose, &input.text).await,
+        Some(Tool::Settings) => settings::typed(app, &input.purpose, &input.text),
         Some(Tool::Rename) => rename::save(app, backend, &input.text).await,
         _ => {}
     }

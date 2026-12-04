@@ -8,5 +8,6 @@ pub mod modals;
 pub mod panel;
 pub mod requests;
 pub mod sidebar;
+pub mod welcome;
 
 pub use layout::draw;

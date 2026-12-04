@@ -1,4 +1,4 @@
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -323,6 +323,10 @@ pub fn read_clipboard_text() -> Option<String> {
 /// Copy text to system clipboard using OSC 52 (works over SSH & in Kitty/modern terminals)
 /// plus async fallback to `wl-copy` / `xclip` / `xsel`.
 pub fn copy_to_clipboard(text: &str) {
+    // Tests must not touch the clipboard
+    if !io::stdout().is_terminal() {
+        return;
+    }
     let encoded = STANDARD.encode(text.as_bytes());
     let osc52 = format!("\x1b]52;c;{encoded}\x07");
     let mut stdout = io::stdout();

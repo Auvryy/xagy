@@ -7,7 +7,6 @@ use tokio::sync::mpsc;
 
 use xagy::acp::protocol::{SessionUpdate, ToolCallData, ToolContentBlock};
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
-use xagy::app::actions::{SettingRow, setting_rows};
 use xagy::app::actions::{
     handle_key_event, handle_mouse_event, handle_mouse_input, handle_paste_event,
 };
@@ -265,11 +264,9 @@ async fn renders_all_viewport_sizes_and_key_interactions() {
 
     // Theme cycling across all 3 tiers
     assert_eq!(app.config.theme.mode, ThemeMode::Dark);
-    app.cycle_theme_mode();
-    assert_eq!(app.config.theme.mode, ThemeMode::Ansi);
-    term.draw(|f| ui::draw(f, &mut app)).unwrap();
-    app.cycle_theme_mode();
-    assert_eq!(app.config.theme.mode, ThemeMode::Watcher);
+    app.config.theme.mode = ThemeMode::Ansi;
+    app.reload_theme();
+    assert!(app.palette.is_ansi);
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
 }
 
@@ -786,14 +783,14 @@ async fn native_agy_model_picker_effort_slider_and_orchestrator_planner_executor
     )
     .await;
     assert_eq!(app.model_picker_focus, ModelPickerFocus::PlannerModel);
-    let initial_planner = app.orch_config.planner_family.clone();
+    let initial_planner = app.orch_config.planner.family.clone();
     handle_key_event(
         &mut app,
         &backend,
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
     )
     .await;
-    assert_ne!(app.orch_config.planner_family, initial_planner);
+    assert_ne!(app.orch_config.planner.family, initial_planner);
 
     handle_key_event(
         &mut app,
@@ -829,7 +826,8 @@ async fn native_agy_model_picker_effort_slider_and_orchestrator_planner_executor
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(saved["userPref"], "keep-me");
     assert!(saved["orchestrator"]["planner"].as_str().is_some());
-    assert!(saved["orchestrator"]["executor"].as_str().is_some());
+    // The executor was not changed, so agy keeps deciding
+    assert!(saved["orchestrator"]["executor"].is_null());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1049,29 +1047,21 @@ async fn usage_and_settings_modals_render_and_persist_agy_settings() {
         KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
     )
     .await;
-    assert_eq!(app.modal, ActiveModal::SettingsModal);
-    handle_key_event(
-        &mut app,
-        &backend,
-        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-    )
-    .await;
-    handle_key_event(
-        &mut app,
-        &backend,
-        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-    )
-    .await;
-    handle_key_event(
-        &mut app,
-        &backend,
-        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-    )
-    .await;
+    assert_eq!(app.modal, ActiveModal::Panel);
+    let select = |app: &mut AppState, id: &str| {
+        let panel = app.panel.as_mut().unwrap();
+        panel.select_id(id);
+        assert_eq!(panel.current().unwrap().id, id);
+    };
+    select(&mut app, "agy:toolPermission");
+    press(&mut app, &backend, KeyCode::Right).await;
     assert_eq!(
         app.agy_settings.text("toolPermission"),
         "proceed-in-sandbox"
     );
+    // Settings of agy's own screen would do nothing here
+    let rows = &app.panel.as_ref().unwrap().rows;
+    assert!(rows.iter().all(|r| r.id != "agy:altScreenMode"));
 
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -1737,11 +1727,9 @@ async fn vim_mode_is_off_by_default_and_toggles_persistently() {
     assert!(Config::load_from(&path).unwrap().ui.vim_mode);
 
     // Off again from the settings modal
-    app.modal = ActiveModal::SettingsModal;
-    app.settings_selected = setting_rows(&app)
-        .iter()
-        .position(|r| *r == SettingRow::Vim)
-        .unwrap();
+    type_keys(&mut app, &backend, "/settings").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    app.panel.as_mut().unwrap().select_id("vim");
     press(&mut app, &backend, KeyCode::Enter).await;
     assert!(!app.config.ui.vim_mode);
     assert!(!Config::load_from(&path).unwrap().ui.vim_mode);
@@ -1864,9 +1852,11 @@ async fn mouse_wheel_scrolls_command_and_file_popups_and_click_accepts() {
     }
     small.draw(|f| ui::draw(f, &mut app)).unwrap();
     assert!(buffer_to_string(&small).contains("Turn vim keybindings on or off"));
-    app.modal = ActiveModal::SettingsModal;
+    app.modal = ActiveModal::None;
+    type_keys(&mut app, &backend, "/settings").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
     handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 5, 5));
-    assert_eq!(app.settings_selected, 1);
+    assert_eq!(app.panel.as_ref().unwrap().selected, 2);
     app.modal = ActiveModal::None;
 
     app.workspace_files = (0..30).map(|i| format!("src/file_{i:02}.rs")).collect();

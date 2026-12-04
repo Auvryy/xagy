@@ -14,6 +14,7 @@ pub mod run_command;
 pub mod send;
 pub mod session_list;
 pub mod shell;
+pub mod speed;
 pub mod state;
 pub mod status;
 pub mod tools;

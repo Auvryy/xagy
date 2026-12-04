@@ -5,7 +5,7 @@ use ratatui::widgets::Clear;
 
 use crate::app::AppState;
 use crate::app::panel::Tone;
-use crate::app::state::wrap_line;
+use crate::app::state::{fit, wrap_line};
 use crate::theme::ThemePalette;
 use crate::ui::layout::render_sleek_scrollbar;
 use crate::ui::modals::{draw_cinema_modal_box, draw_key_buttons, put_str, text_width};
@@ -112,17 +112,24 @@ pub fn render_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
     };
     draw_key_buttons(buf, row, buttons, &p, &mut app.key_buttons);
 
-    let list = Rect {
+    panel.settle();
+    let mut list = Rect {
         x: popup.x + 1,
         y,
         width: popup.width.saturating_sub(3),
         height: bottom.saturating_sub(y),
     };
+    if panel.rows.iter().any(|r| !r.help.is_empty()) && list.height > 4 {
+        list.height -= 2;
+        if let Some(row) = panel.current() {
+            let help = fit(&row.help, inner as usize);
+            put_str(buf, x, bottom - 1, &help, base.fg(p.fg_muted), inner);
+        }
+    }
     let view = list.height as usize;
     if view == 0 {
         return;
     }
-    panel.settle();
     let visible = panel.visible();
     if visible.is_empty() {
         let text = if panel.rows.is_empty() || panel.live_filter {

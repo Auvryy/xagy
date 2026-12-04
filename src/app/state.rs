@@ -29,18 +29,16 @@ use crate::app::requests::Guard;
 use crate::app::send::{Open, Prompt};
 use crate::app::session_list::{favorites_path, toggle_favorite};
 use crate::app::shell::{ShellResult, ShellTask};
+use crate::app::speed::Speed;
 use crate::app::tools::ToolState;
 use crate::app::transcript::Transcript;
 use crate::app::vim::VimState;
-use crate::config::{
-    Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, VisualizerMode, WatcherSource,
-};
+use crate::config::{Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, WatcherSource};
 use crate::diff::DiffDocument;
 use crate::markdown::Join;
 use crate::theme::ThemePalette;
 use crate::ui::clipboard::ImageAttachment;
 use crate::ui::diff_inspector::DiffRows;
-use crate::visualizer::{StreamKind, VisualizerEngine};
 
 const BTW_TITLE: &str = "Side question";
 
@@ -208,7 +206,6 @@ pub enum ActiveModal {
     Help,
     ImagePreview,
     UsageModal,
-    SettingsModal,
     InfoModal,
     Question,
     Confirm,
@@ -247,16 +244,6 @@ impl ThemeCategory {
             Self::Caelestia => "Caelestia",
             Self::Pywal => "Pywal",
             Self::Ansi => "Terminal ANSI",
-        }
-    }
-
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            Self::Builtin => "Built-in palettes",
-            Self::Matugen => "Wallpaper sync",
-            Self::Caelestia => "Shell scheme sync",
-            Self::Pywal => "Wal cache sync",
-            Self::Ansi => "16-color native",
         }
     }
 
@@ -731,7 +718,6 @@ pub struct AppState {
     // Navigation & layout
     pub focus: Focus,
     pub sidebar_open: bool,
-    pub visualizer_mode: VisualizerMode,
     pub conv_scroll: usize,
     pub conv_max_scroll: usize,
     pub conv_follow_tail: bool,
@@ -770,6 +756,8 @@ pub struct AppState {
     pub git_branch: Option<String>,
     branch_checked: Option<Instant>,
     pub favorites: Vec<String>,
+    /// Favorites are protected from deleting, so without the list nothing is deleted.
+    pub favorites_error: Option<String>,
     pub favorites_path: Option<std::path::PathBuf>,
     pub session_modal_rect: Option<Rect>,
     pub session_rows_rect: Option<Rect>,
@@ -788,6 +776,7 @@ pub struct AppState {
     pub picker_selected: usize,
     pub pending_permission: Option<PermissionRequest>,
     pub workspace_files: Vec<String>,
+    files_read_at: Option<Instant>,
     pub streaming: bool,
     /// Prompts sent but not answered yet (a second one can be sent while agy works).
     pub prompts_in_flight: usize,
@@ -801,7 +790,7 @@ pub struct AppState {
     pub spinner_tick: usize,
 
     // Visualizer
-    pub visualizer: VisualizerEngine,
+    pub speed: Speed,
 
     // Mouse text selection & pane bounds
     pub selection: Option<TextSelection>,
@@ -877,7 +866,6 @@ pub struct AppState {
     pub focused: Option<bool>,
     /// Desktop notification to send.
     pub notify: Option<String>,
-    pub settings_selected: usize,
     pub help_scroll: usize,
     /// Rows of the open `/command` or `@file` popup, for mouse clicks.
     pub popup_rows_rect: Option<Rect>,
@@ -898,6 +886,8 @@ pub struct AppState {
     pub config_save_path: Option<std::path::PathBuf>,
     /// Config as read from the file, and after command line flags were applied.
     pub config_before_flags: Option<(Config, Config)>,
+    /// What the file had when it was last read or written.
+    pub saved_config: Option<Config>,
     pub theme_watcher_dirty: bool,
     pub theme_picker_pane: ThemePickerPane,
     pub theme_picker_category: usize,
@@ -912,7 +902,6 @@ impl AppState {
     pub fn new(config: Config, cwd: String) -> Self {
         let palette = ThemePalette::from_config(&config.theme);
         let sidebar_open = config.ui.sidebar_open;
-        let visualizer_mode = config.ui.visualizer;
         let diff_style = config.ui.diff_style;
 
         Self {
@@ -942,7 +931,6 @@ impl AppState {
             render_dirty: true,
             focus: Focus::Composer,
             sidebar_open,
-            visualizer_mode,
             conv_scroll: 0,
             conv_max_scroll: 0,
             conv_follow_tail: true,
@@ -972,6 +960,7 @@ impl AppState {
             git_branch: None,
             branch_checked: None,
             favorites: Vec::new(),
+            favorites_error: None,
             favorites_path: favorites_path(),
             session_modal_rect: None,
             session_rows_rect: None,
@@ -989,6 +978,7 @@ impl AppState {
             picker_selected: 0,
             pending_permission: None,
             workspace_files: Vec::new(),
+            files_read_at: None,
             streaming: false,
             prompts_in_flight: 0,
             working_since: None,
@@ -997,7 +987,7 @@ impl AppState {
             last_error: None,
             toast: None,
             spinner_tick: 0,
-            visualizer: VisualizerEngine::new(),
+            speed: Speed::default(),
             selection: None,
             screen: Buffer::default(),
             copy_rows: HashMap::new(),
@@ -1051,7 +1041,6 @@ impl AppState {
             agent_lost: None,
             focused: None,
             notify: None,
-            settings_selected: 0,
             help_scroll: 0,
             popup_rows_rect: None,
             clicked_key: None,
@@ -1068,6 +1057,7 @@ impl AppState {
             preview_close_rect: None,
             config_save_path: Some(Config::config_path()),
             config_before_flags: None,
+            saved_config: None,
             theme_watcher_dirty: false,
             theme_picker_pane: ThemePickerPane::Left,
             theme_picker_category: 0,
@@ -1202,13 +1192,22 @@ impl AppState {
     }
 
     /// Find the files for the `@` menu in the background.
-    pub fn index_files(&self) {
+    pub fn index_files(&mut self) {
+        self.files_read_at = Some(Instant::now());
         if let Some(tx) = self.ui_tx.clone() {
             let cwd = self.cwd.clone();
             tokio::task::spawn_blocking(move || {
                 let files = index_workspace_files(std::path::Path::new(&cwd), 8000);
                 let _ = tx.send(UiAsyncEvent::FilesIndexed { cwd, files });
             });
+        }
+    }
+
+    /// The `@` menu opens: look for new files, but not for each `@`.
+    pub fn refresh_files(&mut self) {
+        let old = |t: Instant| t.elapsed() > std::time::Duration::from_secs(5);
+        if self.files_read_at.is_none_or(old) {
+            self.index_files();
         }
     }
 
@@ -1410,13 +1409,13 @@ impl AppState {
                 *thinking_expanded = expand;
             }
         }
-        self.save_config();
         self.render_dirty = true;
         self.set_toast(if expand {
             "Thinking is shown in the chat"
         } else {
             "Thinking is collapsed"
         });
+        self.save_config();
     }
 
     pub fn reload_theme(&mut self) {
@@ -1454,7 +1453,14 @@ impl AppState {
             _ => 0,
         };
         let from = if y == sy { sx } else { 0 }.max(pane.x).max(gutter);
-        let to = if y == ey { ex } else { u16::MAX }.min(pane.right() - 1);
+        // Scroll bars are no text
+        let bar = match Some(pane) {
+            p if p == Some(self.main_pane_rect) => 2,
+            p if p == self.sidebar_rect => 1,
+            _ => 0,
+        };
+        let to = if y == ey { ex } else { u16::MAX };
+        let to = to.min(pane.right().saturating_sub(bar + 1));
         let mut filled = (from..=to).filter(|&x| !self.screen[(x, y)].symbol().trim().is_empty());
         let first = filled.next()?;
         let first = if gutter > 0 { from } else { first };
@@ -1491,9 +1497,19 @@ impl AppState {
         text.trim_matches('\n').to_string()
     }
 
-    pub fn save_config(&self) {
-        if let Some(ref p) = self.config_save_path {
-            let _ = self.config_to_save().save_to(p);
+    /// Save what changed. Say so after other messages, since a failure is shown as one.
+    pub fn save_config(&mut self) {
+        let Some(path) = &self.config_save_path else {
+            return;
+        };
+        let new = self.config_to_save();
+        let before = self.saved_config.get_or_insert_with(|| {
+            let start = self.config_before_flags.as_ref();
+            start.map_or_else(Config::default, |(file, _)| file.clone())
+        });
+        match new.save_changes(before, path) {
+            Ok(()) => self.saved_config = Some(new),
+            Err(e) => self.set_toast(format!("Not saved: {e:#}")),
         }
     }
 
@@ -1504,7 +1520,6 @@ impl AppState {
         if let Some((file, launched)) = &self.config_before_flags {
             out.backend = file.backend.clone();
             out.ui.sidebar_open = file.ui.sidebar_open;
-            out.ui.visualizer = file.ui.visualizer;
             if out.theme == launched.theme {
                 out.theme = file.theme.clone();
             }
@@ -1512,22 +1527,19 @@ impl AppState {
         out
     }
 
-    pub fn cycle_theme_mode(&mut self) {
-        self.config.theme.mode = self.config.theme.mode.next();
-        self.reload_theme();
-        self.set_toast(format!("Theme: {}", self.config.theme.mode.label()));
-    }
-
     pub fn toggle_glass(&mut self) {
+        if self.config.theme.mode == ThemeMode::Ansi {
+            self.set_toast("This theme always uses the terminal's background");
+            return;
+        }
         self.config.theme.glass = !self.config.theme.glass;
         self.reload_theme();
-        self.save_config();
-        let label = if self.palette.glass {
-            "Glass transparency ON"
+        self.set_toast(if self.palette.glass {
+            "Transparent background"
         } else {
-            "Solid deep-space void"
-        };
-        self.set_toast(label);
+            "Solid background"
+        });
+        self.save_config();
     }
 
     pub fn open_theme_picker(&mut self) {
@@ -1589,9 +1601,9 @@ impl AppState {
         self.preview_theme_picker_selection();
         self.theme_picker_backup = None;
         self.theme_watcher_dirty = true;
-        self.save_config();
         self.modal = ActiveModal::None;
         self.set_toast(format!("Theme: {}", self.config.theme.display_label()));
+        self.save_config();
     }
 
     pub fn cancel_theme_picker(&mut self) {
@@ -1695,7 +1707,7 @@ impl AppState {
             self.total_input_tokens = 0;
             self.total_output_tokens = 0;
             self.diff_selected_file = 0;
-            self.visualizer.reset();
+            self.speed.reset();
         }
         if let Some(m) = init.models {
             self.current_model_id = m.current_model_id;
@@ -1811,10 +1823,8 @@ impl AppState {
             UiAsyncEvent::SettingsListRefreshed(res) => match res {
                 Ok(()) => {
                     self.reload_agy_settings();
-                    self.set_toast(format!(
-                        "{} agy settings, up to date",
-                        self.agy_settings.specs.len()
-                    ));
+                    crate::app::tools::settings::refresh(self);
+                    self.set_toast("The list is up to date");
                 }
                 Err(e) => self.set_toast(format!("Could not refresh: {e}")),
             },
@@ -2080,7 +2090,10 @@ impl AppState {
     fn apply_session_update(&mut self, update: SessionUpdate) {
         match update {
             SessionUpdate::UserMessageChunk { content } => {
-                if let Some(Turn::User { text, .. }) = self.turns.last_mut() {
+                // Each text is a message of its own
+                if let Some(Turn::User { text, .. }) = self.turns.last_mut()
+                    && text.is_empty()
+                {
                     text.push_str(&content.text);
                 } else {
                     self.push_user_turn(content.text);
@@ -2088,8 +2101,7 @@ impl AppState {
                 self.render_dirty = true;
             }
             SessionUpdate::AgentThoughtChunk { content } => {
-                self.visualizer
-                    .push_chunk(&content.text, StreamKind::Thinking);
+                self.speed.add(&content.text);
                 let idx = self.ensure_assistant_turn();
                 if let Turn::Assistant {
                     thinking,
@@ -2109,12 +2121,7 @@ impl AppState {
                 self.render_dirty = true;
             }
             SessionUpdate::AgentMessageChunk { content } => {
-                let kind = if content.text.contains("```") || content.text.contains("fn ") {
-                    StreamKind::Code
-                } else {
-                    StreamKind::Prose
-                };
-                self.visualizer.push_chunk(&content.text, kind);
+                self.speed.add(&content.text);
                 let idx = self.ensure_assistant_turn();
                 if let Turn::Assistant {
                     text,
@@ -2195,7 +2202,6 @@ impl AppState {
             Some("pending") => ToolStatus::Pending,
             _ => ToolStatus::InProgress,
         };
-        let is_err = status == ToolStatus::Failed;
 
         let mut diffs = Vec::new();
         for block in &tc.content {
@@ -2218,14 +2224,6 @@ impl AppState {
         let cmd_extracted = extract_command_line(&tc);
         let out_snippet = extract_output_snippet(&tc);
         let locations: Vec<String> = tc.locations.iter().map(|l| l.path.clone()).collect();
-        let target_hint = cmd_extracted
-            .clone()
-            .or_else(|| locations.first().cloned())
-            .or_else(|| tc.title.clone())
-            .or_else(|| tc.name.clone());
-        self.visualizer
-            .push_tool_event(target_hint.as_deref(), is_err);
-
         if let Some(&idx) = self.tool_index.get(&tc.tool_call_id) {
             let rec = &mut self.tool_calls[idx];
             if let Some(name) = tc.name {
@@ -2414,12 +2412,12 @@ impl AppState {
     pub fn toggle_vim_mode(&mut self) {
         self.config.ui.vim_mode = !self.config.ui.vim_mode;
         self.composer.vim = VimState::default();
-        self.save_config();
         self.set_toast(if self.config.ui.vim_mode {
             "Vim mode on · Esc for NORMAL"
         } else {
             "Vim mode off"
         });
+        self.save_config();
     }
 
     pub fn filtered_sessions(&self) -> Vec<&SessionSummary> {

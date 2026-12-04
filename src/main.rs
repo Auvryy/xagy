@@ -22,7 +22,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
-use xagy::acp::protocol::{InitializeResult, SessionStateInit, is_sign_in_error};
+use xagy::acp::protocol::{InitializeResult, SessionStateInit, SessionSummary, is_sign_in_error};
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
 use xagy::app::actions::{
     handle_key_event, handle_mouse_input, handle_paste_event, prefetch_usage, restore_last_model,
@@ -31,16 +31,18 @@ use xagy::app::agy_data::{agy_program, delete_in_background, remember_agy, resol
 use xagy::app::agy_settings::AgySettings;
 use xagy::app::commands::split_args;
 use xagy::app::editing;
+use xagy::app::files::full_path;
 use xagy::app::requests;
 use xagy::app::run_command::{
     apply_start_mode, delete_unused_sessions, finish_btw, follow_cd, set_effort,
 };
 use xagy::app::send::{leave_session, open_now, send_queued};
+use xagy::app::session_list::unix_seconds;
 use xagy::app::state::{AppState, Job, Turn, UiAsyncEvent};
 use xagy::app::status::window_title;
 use xagy::app::tools::{artifacts, hooks, tasks};
 use xagy::app::vim::{self, VimMode};
-use xagy::config::{Config, ThemeMode, VisualizerMode};
+use xagy::config::{Config, ThemeMode};
 use xagy::setup;
 use xagy::theme::AccentWatcher;
 use xagy::ui;
@@ -105,10 +107,6 @@ struct Cli {
     /// Override theme tier (dark, ansi, watcher)
     #[arg(long, value_enum)]
     theme: Option<ThemeMode>,
-
-    /// Accepted for old scripts; has no effect
-    #[arg(long, value_enum, hide = true)]
-    visualizer: Option<VisualizerMode>,
 
     /// Start with the right sidebar closed
     #[arg(long)]
@@ -199,9 +197,6 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     if let Some(mode) = cli.theme {
         config.theme.mode = mode;
     }
-    if let Some(viz) = cli.visualizer {
-        config.ui.visualizer = viz;
-    }
     if cli.no_sidebar {
         config.ui.sidebar_open = false;
     }
@@ -247,13 +242,17 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         None => {}
     }
 
+    let chosen_dir = cli.cwd.is_some();
+    let find_dir = |dir: &std::path::Path| {
+        full_path(dir).with_context(|| format!("No such folder: {}", dir.display()))
+    };
     let cwd = match cli.cwd {
-        Some(dir) => full_path(&dir)?,
+        Some(dir) => find_dir(&dir)?,
         None => std::env::current_dir()?,
     };
     let mut extra_dirs = Vec::new();
     for dir in &cli.add_dir {
-        extra_dirs.push(full_path(dir)?.to_string_lossy().into_owned());
+        extra_dirs.push(find_dir(dir)?.to_string_lossy().into_owned());
     }
     let cwd_str = cwd.to_string_lossy().to_string();
 
@@ -321,11 +320,12 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         let first = open_first_session(
             backend.as_ref(),
             &cwd_str,
+            chosen_dir,
             cli.session.clone(),
             cli.continue_last,
         )
         .await;
-        let (sess, is_new) = match first {
+        let first = match first {
             Err(e) if is_sign_in_error(&format!("{e:#}")) && io::stdin().is_terminal() => {
                 println!("Welcome to xagy. agy is not signed in yet.");
                 setup::login(&app.config.backend).await?;
@@ -335,15 +335,27 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
                 if let Some(info) = conn.init.agent_info {
                     app.agent_name = info.name;
                 }
-                open_first_session(backend.as_ref(), &cwd_str, cli.session, cli.continue_last)
-                    .await?
+                open_first_session(
+                    backend.as_ref(),
+                    &cwd_str,
+                    chosen_dir,
+                    cli.session,
+                    cli.continue_last,
+                )
+                .await?
             }
             Err(e) if is_sign_in_error(&format!("{e:#}")) => {
                 anyhow::bail!("agy is not signed in. Run: xagy login")
             }
             other => other?,
         };
-        app.apply_session_init(sess, is_new);
+        let is_new = first.is_new;
+        app.apply_session_init(first.init, is_new);
+        if let Some(past) = first.past {
+            app.session_title = past.display_title().to_string();
+            app.set_workspace(past.cwd);
+            app.shell_previous_cwd = None;
+        }
         if is_new {
             restore_last_model(&mut app, &backend).await;
         }
@@ -359,9 +371,6 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     }
 
     if cli.snapshot {
-        for _ in 0..45 {
-            app.visualizer.tick(1.0 / 30.0);
-        }
         let test_backend = ratatui::backend::TestBackend::new(cli.width, cli.height);
         let mut term = Terminal::new(test_backend)?;
         term.draw(|f| ui::draw(f, &mut app))?;
@@ -417,17 +426,6 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     Ok(OK)
 }
 
-fn full_path(dir: &std::path::Path) -> Result<PathBuf> {
-    let path = dir
-        .canonicalize()
-        .with_context(|| format!("No such folder: {}", dir.display()))?;
-    // Windows adds a `\\\\?\\` prefix that other programs do not expect
-    let text = path.to_string_lossy();
-    Ok(text
-        .strip_prefix(r"\\?\")
-        .map_or_else(|| path.clone(), PathBuf::from))
-}
-
 /// Model, thinking level and mode given on the command line. Not saved.
 async fn apply_start_options(
     app: &mut AppState,
@@ -461,27 +459,54 @@ async fn apply_start_options(
     Ok(())
 }
 
-/// Open the conversation the user asked for.
+/// The first conversation on screen.
+struct First {
+    init: SessionStateInit,
+    /// The past conversation it continues.
+    past: Option<SessionSummary>,
+    is_new: bool,
+}
+
+/// Open the conversation the user asked for, in its own folder if no other is given.
 async fn open_first_session(
     backend: &dyn AcpBackend,
     cwd: &str,
+    chosen_dir: bool,
     session: Option<String>,
     continue_last: bool,
-) -> Result<(SessionStateInit, bool)> {
-    let mut wanted = session;
-    if continue_last {
-        // Newest first
-        wanted = backend
+) -> Result<First> {
+    let wanted = match (session, continue_last) {
+        (_, true) => backend
             .list_sessions(cwd)
             .await?
             .into_iter()
             .filter(|s| s.cwd == cwd)
-            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
-            .map(|s| s.session_id);
+            .max_by_key(|s| s.updated_at.as_deref().and_then(unix_seconds))
+            .map(|s| (s.session_id.clone(), Some(s))),
+        (Some(id), _) => {
+            let list = backend.list_sessions("").await.unwrap_or_default();
+            let past = list.into_iter().find(|s| s.session_id == id);
+            Some((id, past))
+        }
+        (None, _) => None,
+    };
+    let Some((id, mut past)) = wanted else {
+        return Ok(First {
+            init: backend.new_session(cwd).await?,
+            past: None,
+            is_new: true,
+        });
+    };
+    if let Some(past) = past.as_mut()
+        && (chosen_dir || !std::path::Path::new(&past.cwd).is_dir())
+    {
+        past.cwd = cwd.to_string();
     }
-    Ok(match wanted {
-        Some(id) => (backend.load_session(&id, cwd).await?, false),
-        None => (backend.new_session(cwd).await?, true),
+    let dir = past.as_ref().map_or(cwd, |p| p.cwd.as_str());
+    Ok(First {
+        init: backend.load_session(&id, dir).await?,
+        past,
+        is_new: false,
     })
 }
 
@@ -721,7 +746,6 @@ async fn run_event_loop(
     let mut _accent_watcher =
         AccentWatcher::start(&app.config.theme.resolved_watcher_path(), theme_tx.clone());
     let mut reader = EventStream::new();
-    let mut last_tick = Instant::now();
     let mut dirty = true;
     let mut last_kitty_keys: Vec<(u32, ratatui::layout::Rect)> = Vec::new();
     let mut kitty_resized = false;
@@ -901,11 +925,8 @@ async fn run_event_loop(
             }
             _ = &mut tick_sleep => {
                 let now = Instant::now();
-                let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
-                last_tick = now;
                 if app.is_animating() {
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
-                    app.visualizer.tick(dt);
                     dirty = true;
                 }
                 if app.toast.take_if(|t| t.expires_at <= now).is_some() {

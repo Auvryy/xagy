@@ -2,9 +2,10 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use crate::app::keymap::{Keys, with_current_keys};
 use crate::theme::ThemePalette;
 use crate::theme::contrast::lerp_rgb;
-use crate::visualizer::engine::VisualizerEngine;
+use crate::ui::modals::{put_str, text_width};
 
 // Block letters, two shaded pixels per cell. The A keeps its flat top and crossbar on purpose:
 // it must not resemble the arch of Google's Antigravity logo.
@@ -131,12 +132,7 @@ fn put_pixels(
 }
 
 /// Opening screen: logo, tagline and a few shortcuts, centred over transparent glass.
-pub fn render_welcome_canvas(
-    area: Rect,
-    buf: &mut Buffer,
-    _engine: &VisualizerEngine,
-    palette: &ThemePalette,
-) {
+pub fn render_welcome(area: Rect, buf: &mut Buffer, keys: &Keys, palette: &ThemePalette) {
     if area.width < 28 || area.height < 10 {
         return;
     }
@@ -163,65 +159,28 @@ pub fn render_welcome_canvas(
         top + LOGO_H + 1
     } else {
         let y = (area.y + area.height / 2).saturating_sub(3).max(area.y + 1);
-        put_str(
-            centered(7),
-            y,
-            "x a g y",
-            palette.fg_primary,
-            bg,
-            true,
-            7,
-            buf,
-        );
+        let style = Style::default().fg(palette.fg_primary).bg(bg);
+        let style = style.add_modifier(Modifier::BOLD);
+        put_str(buf, centered(7), y, "x a g y", style, 7);
         y + 1
     };
 
     let tag_x = centered(TAGLINE.len() as u16);
-    put_str(
-        tag_x,
-        sub_y,
-        TAGLINE,
-        palette.accent_primary,
-        bg,
-        false,
-        28,
-        buf,
-    );
+    let style = Style::default().bg(bg);
+    let tag_style = style.fg(palette.accent_primary);
+    put_str(buf, tag_x, sub_y, TAGLINE, tag_style, 28);
 
     let lines = [
-        "@file  attach context   ·   /model  switch model & effort",
-        "Ctrl+V  attach image    ·   Ctrl+Shift+V  paste text",
-        "/usage  tokens & quota  ·   /settings  agy prefs  ·  Ctrl+P  sessions",
+        "@  add a file   ·   /  commands   ·   !  run a command",
+        "Ctrl+P  past conversations   ·   Alt+M  model",
+        "Ctrl+V  attach an image   ·   /help  all keys",
     ];
-    for (i, line) in lines.iter().enumerate() {
-        let y = (sub_y + 2 + i as u16).min(area.y + area.height.saturating_sub(2));
-        let lw = line
-            .chars()
-            .count()
-            .min(area.width.saturating_sub(4) as usize);
-        let lx = area.x + area.width.saturating_sub(lw as u16) / 2;
-        put_str(lx, y, line, palette.fg_muted, bg, false, lw, buf);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn put_str(
-    x: u16,
-    y: u16,
-    s: &str,
-    fg: Color,
-    bg: Color,
-    is_bold: bool,
-    max_w: usize,
-    buf: &mut Buffer,
-) {
-    for (i, ch) in s.chars().take(max_w).enumerate() {
-        if let Some(c) = buf.cell_mut((x + i as u16, y)) {
-            let mut st = Style::default().fg(fg).bg(bg);
-            if is_bold {
-                st = st.add_modifier(Modifier::BOLD);
-            }
-            c.set_char(ch).set_style(st);
+    for (y, line) in (sub_y + 2..area.bottom().saturating_sub(1)).zip(lines) {
+        let line = with_current_keys(keys, line);
+        let width = text_width(&line);
+        if width <= area.width {
+            let style = style.fg(palette.fg_muted);
+            put_str(buf, centered(width), y, &line, style, width);
         }
     }
 }
