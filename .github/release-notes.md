@@ -1,29 +1,16 @@
-Every agy command listed in the documentation now works inside xagy, so you do not have to open `agy` for them.
+The start screen shows an activity graph, the side panels start closed, and `/usage` is faster.
 
 ## New
 
-- Panels for `/rewind`, `/rename`, `/artifact`, `/tasks`, `/permissions`, `/hooks`, `/projects`, `/codesearch`, `/credits`, `/remote-control` and `/feedback`.
-- Voice input with `Alt+V`. The text goes into the prompt, where you can change it before you send it.
-- `/resume` can delete conversations, one or several. It asks first, and favorites are protected.
-- `/keybindings` changes the shortcuts. `/statusline` and `/title` choose what the top line and the window title show, also from your own command.
-- `/model <model> <prompt>` sends one prompt to another model.
-- "Always allow" in permission requests.
-- `/settings` can be searched, and texts are typed in xagy.
+- The start screen shows on which days you used agy in the last year, and how much. xagy counts the messages in the conversations agy has saved on your computer. Small windows show only the totals.
+- A "Tab" chip at the right edge of an empty chat opens the side panels. You can also click it.
+- "Side panels at the start" in `/settings`.
 
 ## Changed
 
-- When agy is idle, `Ctrl+C` quits the second time you press it.
-- `xagy -r <id>` opens a conversation in its own folder.
-- Saving a setting keeps the comments in your config file.
-- The `--visualizer` option is gone.
-
-## Fixed
-
-- Unused conversations are no longer left behind.
-- Long chats stay fast, long lines and tables are shown completely, and copied text has the original line breaks.
-- Typing can no longer answer a permission request by accident.
-- Messages that wait for agy stay in their conversation.
-- Crashes in very small windows and with invalid theme colors.
+- The side panels start closed. `Tab` shows or hides them. If your config file has `sidebar_open = true`, they still start open.
+- `/usage` asks the agy that is already running. In a test, that took about 0.25 seconds instead of 4.
+- In a window that is too narrow for the side panels, `Tab` says so.
 
 ## Install or update
 
