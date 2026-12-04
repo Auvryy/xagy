@@ -7,6 +7,7 @@ use crate::acp::protocol::{PermissionDecision, PromptImage};
 use crate::app::agy_data::{fetch_agy_usage, mock_usage_data};
 use crate::app::agy_settings::{self, write_settings};
 use crate::app::commands::{self, split_command};
+use crate::app::delete_sessions;
 use crate::app::editing;
 use crate::app::models::{
     ModelPickerFocus, load_last_model_from, resolve_orchestrator_model_id,
@@ -23,6 +24,8 @@ use crate::ui::clipboard::{
     ImageAttachment, copy_to_clipboard, read_clipboard_image, read_clipboard_text,
 };
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
+
+const ENTER: KeyEvent = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
 
 /// Columns at the start of a row in the session list where a click sets the star.
 pub const SESSION_STAR_COLS: u16 = 4;
@@ -67,9 +70,8 @@ pub async fn handle_mouse_input(
     mouse: MouseEvent,
 ) {
     handle_mouse_event(app, mouse);
-    if std::mem::take(&mut app.popup_clicked) {
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        handle_key_event(app, backend, enter).await;
+    if let Some(key) = app.clicked_key.take() {
+        handle_key_event(app, backend, key).await;
     }
 }
 
@@ -311,6 +313,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 }
                 _ => {}
             }
+            return;
+        }
+        ActiveModal::DeleteSessions => {
+            delete_sessions::handle_key(app, backend, key).await;
             return;
         }
         ActiveModal::Confirm => {
@@ -1031,6 +1037,7 @@ pub(super) async fn open_session_switcher(
             app.session_list = list;
             app.session_query = query.trim().to_string();
             app.session_view = false;
+            app.session_marks.clear();
             if let Some(path) = &app.favorites_path {
                 app.favorites = load_favorites(path).unwrap_or_default();
             }
@@ -1051,12 +1058,7 @@ async fn handle_session_switcher_key(
         .filtered_sessions()
         .into_iter()
         .map(|s| {
-            let title = s
-                .title
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .unwrap_or(&s.session_id)
-                .to_string();
+            let title = s.display_title().to_string();
             let cwd = if s.cwd.trim().is_empty() {
                 app.cwd.clone()
             } else {
@@ -1070,6 +1072,33 @@ async fn handle_session_switcher_key(
     if ctrl && matches!(key.code, KeyCode::Char(' ' | '@')) {
         app.toggle_selected_favorite();
         return;
+    }
+    match key.code {
+        KeyCode::Tab | KeyCode::BackTab => {
+            app.toggle_selected_mark();
+            let last = total_rows.saturating_sub(1);
+            let step = if key.code == KeyCode::Tab { 1 } else { -1 };
+            app.session_selected = scroll_by(app.session_selected, step, last);
+            return;
+        }
+        KeyCode::Char('a') if ctrl => {
+            app.toggle_all_marks();
+            return;
+        }
+        KeyCode::Delete => {
+            app.ask_to_delete();
+            return;
+        }
+        // Scrolls in the vim list, where `d` deletes
+        KeyCode::Char('d') if ctrl != app.session_view => {
+            app.ask_to_delete();
+            return;
+        }
+        KeyCode::Esc if !app.session_marks.is_empty() => {
+            app.session_marks.clear();
+            return;
+        }
+        _ => {}
     }
     if app.session_view {
         let had_g = std::mem::take(&mut app.composer.vim.view_g);
@@ -1599,7 +1628,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
                 return;
             }
-            ActiveModal::Confirm => return,
+            ActiveModal::Confirm | ActiveModal::DeleteSessions => return,
             ActiveModal::UsageModal | ActiveModal::ImagePreview => return,
             _ => {}
         }
@@ -1737,6 +1766,14 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
                 return;
             }
+            if matches!(
+                app.modal,
+                ActiveModal::SessionSwitcher | ActiveModal::DeleteSessions
+            ) && let Some(&(_, key)) = app.key_buttons.iter().find(|(r, _)| hit(*r))
+            {
+                app.clicked_key = Some(key);
+                return;
+            }
             if app.modal == ActiveModal::SessionSwitcher {
                 if let Some(rows) = app.session_rows_rect.filter(|r| hit(*r)) {
                     let row = app.session_scroll + (my - rows.y) as usize;
@@ -1745,8 +1782,12 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                         app.session_selected = row;
                         if mx < rows.x + SESSION_STAR_COLS {
                             app.toggle_selected_favorite();
+                        } else if !app.session_marks.is_empty()
+                            || mouse.modifiers.contains(KeyModifiers::CONTROL)
+                        {
+                            app.toggle_selected_mark();
                         } else if again {
-                            app.popup_clicked = true; // opens it, like Enter
+                            app.clicked_key = Some(ENTER);
                         }
                     }
                 } else if !app.session_modal_rect.is_some_and(hit) {
@@ -1768,7 +1809,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 if idx < total {
                     popup.selected = idx;
                     app.focus = Focus::Composer;
-                    app.popup_clicked = true;
+                    app.clicked_key = Some(ENTER);
                 }
                 return;
             }

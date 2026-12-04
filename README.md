@@ -21,7 +21,7 @@
 - **Side panels.** Thinking, tools, changed files and live activity.
 - **Diff view.** File changes, unified or side by side.
 - **Shell commands.** `!command` runs in the folder shown above the prompt. `!cd` changes it.
-- **Past conversations.** `/resume` searches them and keeps your favorites on top.
+- **Past conversations.** `/resume` searches them, keeps your favorites on top and deletes old ones.
 - **Prompt editor.** Multiple lines, undo, history, an `@file` picker, a `/` command menu and image attachments.
 - **Vim mode.** Optional and off by default. Type `/vim` to turn it on.
 - **Mouse support.** Scroll and click menus, or drag to copy text.

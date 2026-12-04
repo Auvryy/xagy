@@ -75,10 +75,13 @@ fn ago(secs: i64) -> String {
 
 /// `5 minutes ago`, `2 days ago`. Empty if the time cannot be read.
 pub fn time_ago(iso: &str) -> String {
-    let now = SystemTime::now()
+    unix_seconds(iso).map_or_else(String::new, |t| ago(unix_now() - t))
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    unix_seconds(iso).map_or_else(String::new, |t| ago(now - t))
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(test)]

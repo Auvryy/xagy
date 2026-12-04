@@ -277,6 +277,79 @@ pub async fn run_agy(args: &[String], is_demo: bool) -> Result<String, String> {
     }))
 }
 
+/// IDs that are safe to give to `agy conversations clean`.
+fn checked_ids(ids: &[String]) -> Result<(), String> {
+    let ok = |id: &String| {
+        !id.is_empty()
+            && !id.starts_with('-')
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    if ids.is_empty() || !ids.iter().all(ok) {
+        return Err("unexpected conversation ID".to_string());
+    }
+    Ok(())
+}
+
+async fn clean_conversations(option: &str, ids: &[String]) -> Result<String, String> {
+    checked_ids(ids)?;
+    let out = tokio::process::Command::new(agy_program())
+        .args(["conversations", "clean", option])
+        .args(ids)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let text = [out.stderr, out.stdout].concat();
+    let text = strip_ansi(String::from_utf8_lossy(&text).trim());
+    Err(match text.lines().next() {
+        Some(line) => line.trim_start_matches("Error: ").to_string(),
+        None => "agy gave no reason".to_string(),
+    })
+}
+
+/// `Matched 2 conversation(s) to delete (1.1 MB on disk):`
+fn parse_size(text: &str) -> Option<String> {
+    let (before, _) = text.split_once(" on disk)")?;
+    Some(before.rsplit_once('(')?.1.to_string())
+}
+
+/// Space these conversations use, such as `1.1 MB`. Changes nothing.
+pub async fn deletion_size(ids: &[String], is_demo: bool) -> Option<String> {
+    if is_demo {
+        return Some("1.1 MB".to_string());
+    }
+    parse_size(&clean_conversations("--dry-run", ids).await.ok()?)
+}
+
+/// Delete conversations for good.
+pub async fn delete_conversations(ids: &[String], is_demo: bool) -> Result<(), String> {
+    if is_demo {
+        return Ok(());
+    }
+    let mut ids = ids.to_vec();
+    loop {
+        let Err(e) = clean_conversations("--yes", &ids).await else {
+            return Ok(());
+        };
+        // agy deletes nothing if one of them is already gone, so go on without that one
+        let before = ids.len();
+        if e.contains("not found") {
+            ids.retain(|id| !e.contains(id.as_str()));
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if ids.len() == before {
+            return Err(e);
+        }
+    }
+}
+
 /// Where Google's installer puts agy, which is not always on the PATH yet.
 fn default_agy_path() -> Option<PathBuf> {
     let path = if cfg!(windows) {
@@ -450,6 +523,22 @@ mod tests {
         assert_eq!(parsed.groups.len(), 1);
         assert_eq!(parsed.groups[0].buckets.len(), 2);
         assert!((parsed.groups[0].buckets[0].remaining_fraction - 0.1515).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reads_the_size_and_refuses_odd_ids() {
+        let line =
+            "Matched 46 main conversation(s) and 24 subagent(s) to delete (377.2 MB on disk):";
+        assert_eq!(parse_size(line).as_deref(), Some("377.2 MB"));
+        assert_eq!(parse_size("Matched everything"), None);
+        let check = |ids: &[&str]| {
+            checked_ids(&ids.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()).is_ok()
+        };
+        assert!(check(&["bacbf691-330c-4ef0-9f26-1a76bd8da16d", "demo_1"]));
+        assert!(!check(&[]));
+        assert!(!check(&["ok", ""]));
+        assert!(!check(&["--older-than"]));
+        assert!(!check(&["a b"]));
     }
 
     #[test]

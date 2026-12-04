@@ -1,3 +1,4 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -23,6 +24,11 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     match app.modal {
         ActiveModal::None => {}
         ActiveModal::SessionSwitcher => render_session_switcher(frame, area, app),
+        ActiveModal::DeleteSessions => {
+            render_session_switcher(frame, area, app);
+            app.key_buttons.clear();
+            render_delete_dialog(frame, area, app);
+        }
         ActiveModal::PermissionPrompt => render_permission_modal(frame, area, app),
         ActiveModal::ModelPicker => render_model_picker(frame, area, app),
         ActiveModal::ModePicker => render_mode_picker(frame, area, app),
@@ -134,6 +140,7 @@ fn put_str(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style, max_w: u16) 
 fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
     struct Row {
         favorite: bool,
+        marked: bool,
         current: bool,
         title: String,
         dir: String,
@@ -149,13 +156,9 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
         .into_iter()
         .map(|s| Row {
             favorite: app.favorites.contains(&s.session_id),
+            marked: app.session_marks.contains(&s.session_id),
             current: app.session_id.as_ref() == Some(&s.session_id),
-            title: s
-                .title
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .unwrap_or(&s.session_id)
-                .to_string(),
+            title: s.display_title().to_string(),
             dir: s
                 .cwd
                 .rsplit(['/', '\\'])
@@ -186,9 +189,13 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
         popup.x + 2,
         popup.y + 1,
         &format!(
-            "Filter: {}{cursor}   ({} conversations)",
+            "Filter: {}{cursor}   ({} conversations{})",
             app.session_query,
-            rows.len()
+            rows.len(),
+            match app.session_marks.len() {
+                0 => String::new(),
+                n => format!(" · {n} selected"),
+            }
         ),
         base.fg(if app.session_view {
             p.fg_muted
@@ -203,19 +210,44 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
         }
     }
 
-    let hint = match (app.config.ui.vim_mode, app.session_view) {
-        (true, true) => "j/k move · Enter open · Ctrl+Space favorite · / filter · Esc close",
-        (true, false) => "type to filter · Enter open · Esc for j/k and favorites",
-        _ => "↑↓ move · Enter open · Ctrl+Space favorite · Ctrl+N new · Esc close",
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let delete = match app.session_marks.len() {
+        0 => "delete".to_string(),
+        n => format!("delete {n}"),
     };
-    put_str(
-        buf,
-        popup.x + 2,
-        popup.y + popup.height.saturating_sub(2),
-        hint,
-        base.fg(p.fg_muted),
-        mw.saturating_sub(2),
-    );
+    let delete = match app.session_view {
+        true => (format!("d {delete}"), key(KeyCode::Char('d'))),
+        false => (format!("Ctrl+D {delete}"), ctrl('d')),
+    };
+    let esc = match (app.session_marks.is_empty(), app.config.ui.vim_mode) {
+        (false, _) => "Esc unselect",
+        (true, true) if !app.session_view => "Esc list keys",
+        _ => "Esc close",
+    };
+    let esc = (esc.to_string(), key(KeyCode::Esc));
+    let mut buttons = if app.session_marks.is_empty() {
+        vec![
+            ("Enter open".to_string(), key(KeyCode::Enter)),
+            ("Ctrl+Space ★".to_string(), ctrl(' ')),
+        ]
+    } else {
+        Vec::new()
+    };
+    buttons.push(delete);
+    buttons.push(("Tab select".to_string(), key(KeyCode::Tab)));
+    if app.session_marks.is_empty() {
+        buttons.extend([esc, ("Ctrl+N new".to_string(), ctrl('n'))]);
+    } else {
+        buttons.extend([("Ctrl+A all".to_string(), ctrl('a')), esc]);
+    }
+    let row = Rect {
+        x: popup.x + 2,
+        y: popup.y + popup.height.saturating_sub(2),
+        width: mw.saturating_sub(2),
+        height: 1,
+    };
+    draw_key_buttons(buf, row, buttons, &p, &mut app.key_buttons);
 
     if rows.is_empty() {
         put_str(
@@ -266,6 +298,9 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
             style(p.fg_primary),
             mw,
         );
+        if row.marked {
+            put_str(buf, list.x, y, "✓", style(p.error), 1);
+        }
         let star = match (row.favorite, sel) {
             (true, _) => "★",
             (false, true) => "☆",
@@ -297,6 +332,155 @@ fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
             height: max_rows as u16,
         };
         render_sleek_scrollbar(frame, sb_area, rows.len(), max_rows, scroll_start, &p);
+    }
+}
+
+/// Hints in a row that also work as buttons. Leaves out what does not fit.
+fn draw_key_buttons(
+    buf: &mut Buffer,
+    row: Rect,
+    buttons: Vec<(String, KeyEvent)>,
+    p: &ThemePalette,
+    rects: &mut Vec<(Rect, KeyEvent)>,
+) {
+    let style = Style::default().fg(p.fg_muted).bg(p.bg_elevated);
+    let mut x = row.x;
+    for (i, (label, key)) in buttons.into_iter().enumerate() {
+        let gap = if i == 0 { 0 } else { 3 };
+        let w = label.chars().count() as u16;
+        if x + gap + w > row.x + row.width {
+            break;
+        }
+        if gap > 0 {
+            put_str(buf, x, row.y, " · ", style, gap);
+        }
+        x += gap;
+        put_str(buf, x, row.y, &label, style, w);
+        let rect = Rect { x, width: w, ..row };
+        rects.push((rect, key));
+        x += w;
+    }
+}
+
+fn render_delete_dialog(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    let Some(r) = app.delete_request.clone() else {
+        return;
+    };
+    let p = app.palette.clone();
+    let base = Style::default().bg(p.bg_elevated);
+    let inner = 70u16.min(area.width.saturating_sub(2)).saturating_sub(4);
+
+    // Title, what is deleted, and what that means
+    let shown = r.rows.len().min(if r.rows.len() > 6 { 5 } else { 6 });
+    let mut notes: Vec<(String, Style)> = Vec::new();
+    let mut note = |text: &str, color: Color| {
+        for part in wrap_line(text, inner as usize) {
+            notes.push((part, base.fg(color)));
+        }
+    };
+    let freed = match &r.size {
+        Some(size) => format!(" Frees {size}."),
+        None => String::new(),
+    };
+    note(
+        &format!("This cannot be undone.{freed} Your project files stay."),
+        p.fg_primary,
+    );
+    if r.has_current {
+        note(
+            "This includes the open conversation. A new one starts.",
+            p.warning,
+        );
+    }
+    if r.used_recently {
+        note(
+            if r.rows.len() == 1 {
+                "Used minutes ago. Close it in other windows first."
+            } else {
+                "Some were used minutes ago. Close them in other windows first."
+            },
+            p.warning,
+        );
+    }
+    let more = r.rows.len() - shown;
+    let height = shown + usize::from(more > 0) + 1 + notes.len() + 2;
+    let popup = dialog_rect(area, 70, height);
+    frame.render_widget(Clear, popup);
+    let buf = frame.buffer_mut();
+    let title = match r.rows.len() {
+        1 => " Delete this conversation? ".to_string(),
+        n => format!(" Delete {n} conversations? "),
+    };
+    draw_cinema_modal_box(popup, buf, &title, &p);
+
+    let x = popup.x + 2;
+    let mut y = popup.y + 2;
+    let last = popup.y + popup.height.saturating_sub(2);
+    for (title, time) in r.rows.iter().take(shown) {
+        if y < last {
+            let time_w = (time.chars().count() as u16).min(inner);
+            let bold = base.fg(p.fg_primary).add_modifier(Modifier::BOLD);
+            put_str(buf, x, y, title, bold, inner.saturating_sub(time_w + 2));
+            put_str(
+                buf,
+                x + inner - time_w,
+                y,
+                time,
+                base.fg(p.fg_muted),
+                time_w,
+            );
+        }
+        y += 1;
+    }
+    if more > 0 {
+        if y < last {
+            let text = format!("and {more} more");
+            put_str(buf, x, y, &text, base.fg(p.fg_muted), inner);
+        }
+        y += 1;
+    }
+    y += 1;
+    for (text, style) in notes {
+        if y < last {
+            put_str(buf, x, y, &text, style, inner);
+        }
+        y += 1;
+    }
+
+    let inv_fg = if p.is_ansi {
+        Color::Black
+    } else {
+        Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
+    };
+    let mut bx = x;
+    for (label, code, active, color) in [
+        (
+            " Cancel (Esc) ",
+            KeyCode::Esc,
+            !r.on_delete,
+            p.accent_primary,
+        ),
+        (" Delete (y) ", KeyCode::Char('y'), r.on_delete, p.error),
+    ] {
+        let style = if active {
+            Style::default()
+                .fg(inv_fg)
+                .bg(color)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            base.fg(color)
+        };
+        let w = label.chars().count() as u16;
+        put_str(buf, bx, last, label, style, w);
+        let rect = Rect {
+            x: bx,
+            y: last,
+            width: w,
+            height: 1,
+        };
+        app.key_buttons
+            .push((rect, KeyEvent::new(code, KeyModifiers::NONE)));
+        bx += w + 2;
     }
 }
 
@@ -983,6 +1167,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         (
             "Ctrl+P / /resume",
             "Past conversations (Ctrl+Space favorite)",
+        ),
+        (
+            "Ctrl+D in /resume",
+            "Delete conversations (Tab selects several)",
         ),
         ("!cd <folder>", "Change the folder shown above the prompt"),
         ("Esc (scrolled up)", "Jump to the bottom of the chat"),

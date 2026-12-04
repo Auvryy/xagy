@@ -73,7 +73,7 @@ Press `e` there to open `settings.json` in your editor. Lists such as permission
 | `-i <prompt>` | Same |
 | `-p <prompt>` (print and exit) | Use `agy -p`. It has no screen. |
 | `agy update` | Same command, or `/update` |
-| `agy mcp`, `agy plugin`, `agy conversations` | Same commands. Both programs see the changes. |
+| `agy mcp`, `agy plugin`, `agy conversations` | Same commands. Both programs see the changes. `/resume` can also delete conversations. |
 
 ## When agy gets new features
 

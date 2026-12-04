@@ -74,6 +74,15 @@ pub struct SessionSummary {
     pub updated_at: Option<String>,
 }
 
+impl SessionSummary {
+    pub fn display_title(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&self.session_id)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionListResult {

@@ -2517,3 +2517,123 @@ async fn shell_commands_have_their_own_color_in_the_prompt() {
         }
     }
 }
+
+#[tokio::test]
+async fn conversations_are_deleted_only_after_a_clear_yes() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    app.ui_tx = Some(ui_tx);
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let count = |app: &AppState| app.filtered_sessions().len();
+
+    command(&mut app, &backend, "/resume").await;
+    press(&mut app, &backend, KeyCode::Down).await;
+    handle_key_event(&mut app, &backend, key('d')).await;
+    assert_eq!(app.modal, ActiveModal::DeleteSessions);
+    app.handle_ui_async_event(ui_rx.recv().await.unwrap());
+    let screen = draw(&mut app);
+    assert!(screen.contains("Delete this conversation?"));
+    assert!(screen.contains("Refactor Theme Contrast Clamping"));
+    assert!(screen.contains("This cannot be undone. Frees 1.1 MB."));
+    assert!(!screen.contains("open conversation"));
+
+    // Enter alone, Esc and other keys do not delete
+    for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('n')] {
+        press(&mut app, &backend, code).await;
+        assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+        assert_eq!(count(&app), 2);
+        handle_key_event(&mut app, &backend, key('d')).await;
+    }
+    press(&mut app, &backend, KeyCode::Char('y')).await;
+    assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+    assert_eq!(count(&app), 1);
+    while !app
+        .toast
+        .as_ref()
+        .is_some_and(|t| format!("{t:?}").contains("Deleted 1"))
+    {
+        app.handle_ui_async_event(ui_rx.recv().await.unwrap());
+    }
+    // agy may go on listing it
+    command(&mut app, &backend, "/resume").await;
+    assert_eq!(count(&app), 1);
+
+    // If agy refuses, it is back
+    app.sessions_deleted(&["demo-session-002".into()], Err("busy".into()));
+    assert_eq!(count(&app), 2);
+}
+
+#[tokio::test]
+async fn several_conversations_are_selected_with_keys_or_the_mouse() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+    app.ui_tx = Some(ui_tx);
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+
+    command(&mut app, &backend, "/resume").await;
+    press(&mut app, &backend, KeyCode::Tab).await;
+    press(&mut app, &backend, KeyCode::Tab).await;
+    assert!(draw(&mut app).contains("2 selected"));
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(app.session_marks.is_empty());
+    assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+
+    // Favorites are protected, alone and with "all"
+    app.session_selected = 0;
+    handle_key_event(&mut app, &backend, key(' ')).await;
+    press(&mut app, &backend, KeyCode::Delete).await;
+    assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+    handle_key_event(&mut app, &backend, key('a')).await;
+    assert_eq!(app.session_marks, ["demo-session-002"]);
+    handle_key_event(&mut app, &backend, key(' ')).await;
+    handle_key_event(&mut app, &backend, key('a')).await;
+    assert_eq!(app.session_marks.len(), 2);
+
+    // The hint row and the dialog can be clicked
+    let find = |app: &mut AppState, text: &str| {
+        let screen = draw(app);
+        let (y, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(text))
+            .unwrap_or_else(|| panic!("no {text} in {screen}"));
+        let x = line[..line.find(text).unwrap()].chars().count();
+        (x as u16 + 1, y as u16)
+    };
+    let (x, y) = find(&mut app, "Ctrl+D delete 2");
+    click(&mut app, &backend, x, y).await;
+    let screen = draw(&mut app);
+    assert!(screen.contains("Delete 2 conversations?"));
+    assert!(screen.contains("A new one starts."));
+    let (x, y) = find(&mut app, "Cancel (Esc)");
+    click(&mut app, &backend, x, y).await;
+    assert_eq!(app.filtered_sessions().len(), 2);
+
+    // Vim: d in the list, while Ctrl+D scrolls
+    app.session_marks.clear();
+    app.config.ui.vim_mode = true;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    handle_key_event(&mut app, &backend, key('d')).await;
+    assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+    press(&mut app, &backend, KeyCode::Char('d')).await;
+    assert_eq!(app.modal, ActiveModal::DeleteSessions);
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // Not while agy works in it
+    app.session_selected = 0;
+    app.begin_prompt();
+    press(&mut app, &backend, KeyCode::Char('d')).await;
+    assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+    app.end_prompt();
+
+    press(&mut app, &backend, KeyCode::Tab).await;
+    press(&mut app, &backend, KeyCode::Tab).await;
+    press(&mut app, &backend, KeyCode::Char('d')).await;
+    let (x, y) = find(&mut app, "Delete (y)");
+    click(&mut app, &backend, x, y).await;
+    assert!(app.filtered_sessions().is_empty() && app.session_marks.is_empty());
+    for (w, h) in [(80, 24), (40, 12)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    }
+}

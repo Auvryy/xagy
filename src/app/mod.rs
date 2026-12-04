@@ -2,6 +2,7 @@ pub mod actions;
 pub mod agy_data;
 pub mod agy_settings;
 pub mod commands;
+pub mod delete_sessions;
 pub mod editing;
 pub mod files;
 pub mod models;

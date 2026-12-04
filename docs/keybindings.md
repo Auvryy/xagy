@@ -209,8 +209,11 @@ Favorites (★) are on top, then the newest conversations.
 | `↑` / `↓` | Select |
 | `Enter` | Resume the conversation |
 | `Ctrl+Space` | Add or remove a favorite |
+| `Ctrl+D` or `Delete` | Delete the conversation, or all selected ones |
+| `Tab` | Select several for deleting |
+| `Ctrl+A` | Select all in the list, or none |
 | `Ctrl+N` | Start a new session |
-| `Esc` | Clear the filter, or close |
+| `Esc` | Unselect, clear the filter, or close |
 
 In vim mode the list opens with the filter, and `Ctrl+J` / `Ctrl+K` move. `Esc` switches to the list:
 
@@ -218,11 +221,23 @@ In vim mode the list opens with the filter, and `Ctrl+J` / `Ctrl+K` move. `Esc` 
 | :--- | :--- |
 | `j` / `k`, `gg` / `G`, `Ctrl+D` / `Ctrl+U` | Move |
 | `Ctrl+Space` or `Space` | Add or remove a favorite |
+| `d` or `Delete` | Delete the conversation, or all selected ones |
 | `/` or `i` | Back to the filter |
 | `Enter` | Resume the conversation |
 | `Esc` or `q` | Close |
 
 If your system uses `Ctrl+Space` to switch the keyboard layout, click the star instead.
+
+### Deleting conversations
+
+xagy shows what will be deleted and asks first. `y` deletes. `←` / `→` and `Enter` use the buttons, and `Esc` cancels.
+
+- It cannot be undone. The conversations are gone from agy too. Your project files stay.
+- Favorites are protected. Remove the star first.
+- If the open conversation is deleted, a new one starts.
+- xagy cannot see whether a conversation is open in another window. Close it there first.
+
+To delete by age, use `agy conversations clean --older-than 30d` in a terminal. Add `--dry-run` to see what it would delete. This does not protect xagy's favorites.
 
 ### Model (`Alt+M`)
 
@@ -307,6 +322,8 @@ Themes are previewed as you move.
 | Wheel in help or lists | Scroll |
 | Click "Jump to bottom" | Go to the end of the chat |
 | Click a conversation in the session list | Select it. Click it again to resume |
+| `Ctrl` and click a conversation | Select several for deleting |
+| Click a hint at the bottom of the session list | Same as its key |
 | Click at the start of a row in the session list | Add or remove a favorite |
 | Drag over text | Copy it when you release the button |
 | Click a row in the `/` or `@` menu | Choose it, like `Enter` |

@@ -38,6 +38,7 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/app/commands.rs` | List of slash commands |
 | `src/app/run_command.rs` | What the slash commands do, `!command`, held messages, `/btw` |
 | `src/app/session_list.rs` | Favorites and times in the session list |
+| `src/app/delete_sessions.rs` | Deleting conversations from the session list |
 | `src/app/question.rs` | Answering questions from agy |
 | `src/app/agy_settings.rs` | List of agy settings, reading and writing `settings.json` |
 | `src/setup.rs` | Connecting, `doctor`, `login` and `logout` |

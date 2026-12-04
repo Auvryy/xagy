@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
@@ -13,6 +14,7 @@ use crate::acp::protocol::{
 use crate::app::agy_data::{ShellResult, UsageData, fetch_agy_usage};
 use crate::app::agy_settings::{AgySettings, schema_cache_path};
 use crate::app::commands::{COMMANDS, CommandKind};
+use crate::app::delete_sessions::DeleteRequest;
 use crate::app::files::index_workspace_files;
 use crate::app::files::{fuzzy_filter, fuzzy_score};
 use crate::app::models::{
@@ -105,9 +107,23 @@ pub enum SidebarTab {
 #[derive(Debug, Clone)]
 pub enum UiAsyncEvent {
     UsageLoaded(Result<UsageData, String>),
-    InfoLoaded { title: String, content: String },
+    InfoLoaded {
+        title: String,
+        content: String,
+    },
     ShellDone(ShellResult),
-    FilesIndexed { cwd: String, files: Vec<String> },
+    DeletionSize {
+        ids: Vec<String>,
+        size: String,
+    },
+    SessionsDeleted {
+        ids: Vec<String>,
+        result: Result<(), String>,
+    },
+    FilesIndexed {
+        cwd: String,
+        files: Vec<String>,
+    },
     SettingsListRefreshed(Result<(), String>),
 }
 
@@ -167,6 +183,7 @@ pub enum ActiveModal {
     InfoModal,
     Question,
     Confirm,
+    DeleteSessions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,6 +667,13 @@ pub struct AppState {
     pub session_query: String,
     /// Vim mode: keys move in the list instead of filtering it.
     pub session_view: bool,
+    /// Conversations chosen for deleting several at once.
+    pub session_marks: Vec<String>,
+    pub delete_request: Option<DeleteRequest>,
+    /// Deleted in this run. agy may still list them.
+    pub deleted_sessions: std::collections::HashSet<String>,
+    /// Buttons of the session list and the delete dialog, with the key each one stands for.
+    pub key_buttons: Vec<(Rect, KeyEvent)>,
     pub favorites: Vec<String>,
     pub favorites_path: Option<std::path::PathBuf>,
     pub session_modal_rect: Option<Rect>,
@@ -740,7 +764,7 @@ pub struct AppState {
     /// Rows of the open `/command` or `@file` popup, for mouse clicks.
     pub popup_rows_rect: Option<Rect>,
     /// A popup row was clicked and should be accepted as if Enter was pressed.
-    pub popup_clicked: bool,
+    pub clicked_key: Option<KeyEvent>,
     pub info_modal_title: String,
     pub info_modal_lines: Vec<String>,
     pub info_modal_scroll: usize,
@@ -820,6 +844,10 @@ impl AppState {
             session_list: Vec::new(),
             session_query: String::new(),
             session_view: false,
+            session_marks: Vec::new(),
+            delete_request: None,
+            deleted_sessions: std::collections::HashSet::new(),
+            key_buttons: Vec::new(),
             favorites: Vec::new(),
             favorites_path: favorites_path(),
             session_modal_rect: None,
@@ -891,7 +919,7 @@ impl AppState {
             settings_selected: 0,
             help_scroll: 0,
             popup_rows_rect: None,
-            popup_clicked: false,
+            clicked_key: None,
             info_modal_title: String::new(),
             info_modal_lines: Vec::new(),
             info_modal_scroll: 0,
@@ -1533,6 +1561,12 @@ impl AppState {
                 }
                 self.info_modal_scroll = 0;
             }
+            UiAsyncEvent::DeletionSize { ids, size } => {
+                if let Some(request) = self.delete_request.as_mut().filter(|r| r.ids == ids) {
+                    request.size = Some(size);
+                }
+            }
+            UiAsyncEvent::SessionsDeleted { ids, result } => self.sessions_deleted(&ids, result),
             UiAsyncEvent::FilesIndexed { cwd, files } => {
                 if cwd == self.cwd {
                     self.workspace_files = files;
@@ -2178,10 +2212,8 @@ impl AppState {
         let mut scored: Vec<(i32, &SessionSummary)> = self
             .session_list
             .iter()
-            .filter_map(|s| {
-                let title = s.title.as_deref().unwrap_or(&s.session_id);
-                fuzzy_score(q, title).map(|sc| (sc, s))
-            })
+            .filter(|s| !self.deleted_sessions.contains(&s.session_id))
+            .filter_map(|s| fuzzy_score(q, s.display_title()).map(|sc| (sc, s)))
             .collect();
         // Both sorts keep the order of equal rows, which is newest first
         if !q.is_empty() {
