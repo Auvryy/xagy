@@ -3,6 +3,9 @@ use std::path::Path;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc::UnboundedSender;
 
+/// Watches an accent/theme file on disk and sends a notification when it changes.
+///
+/// The underlying watcher is held only to keep it alive; dropping this stops watching.
 pub struct AccentWatcher {
     _watcher: Option<RecommendedWatcher>,
 }
