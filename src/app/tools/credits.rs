@@ -72,3 +72,34 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: &str) -> bool {
     show(app, (!data.is_null()).then_some(Ok(data)));
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tools::{ENTER, test_app};
+
+    #[test]
+    fn credits_are_shown_and_their_use_is_saved() {
+        let dir = std::env::temp_dir().join(format!("xagy-credits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"editor":"nano"}"#).unwrap();
+        let mut app = test_app();
+        app.orch_settings_path = Some(file.clone());
+        app.reload_agy_settings();
+
+        show(&mut app, Some(Err("offline".to_string())));
+        assert!(app.panel.as_ref().unwrap().notes[0].contains("offline"));
+        show(&mut app, Some(Ok(json!({ "remaining_credits": 120 }))));
+        assert_eq!(app.panel.as_ref().unwrap().notes[0], "120 credits left");
+
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+        assert!(handle_key(&mut app, ENTER, "use"));
+        assert_eq!(read(), json!({ "editor": "nano", "useG1Credits": true }));
+        assert_eq!(app.panel.as_ref().unwrap().rows[0].mark, "✓");
+        handle_key(&mut app, ENTER, "use");
+        assert_eq!(read()["useG1Credits"], false);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

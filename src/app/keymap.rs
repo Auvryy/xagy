@@ -71,6 +71,7 @@ const RESERVED: &[&str] = &[
     "alt+d",
     "alt+f",
     "alt+r",
+    "alt+shift+x",
 ];
 
 /// One spelling for each key, whatever the terminal sends.

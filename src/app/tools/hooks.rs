@@ -137,3 +137,30 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: Option<&str>) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tools::{ENTER, test_app};
+
+    #[test]
+    fn a_hook_is_turned_off_in_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("xagy-hooks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hooks.json");
+        std::fs::write(&file, EXAMPLE.replace("false", "true")).unwrap();
+        let list = rows(&json!({ "hooks": [{
+            "name": "example", "source": file.to_string_lossy(), "enabled": true,
+            "actions": [{ "event": "Stop", "command": "echo agy is done" }],
+        }] }));
+        assert_eq!(list.len(), 2);
+        assert!(list[1].text.contains("Stop: echo agy is done"));
+
+        let mut app = test_app();
+        assert!(handle_key(&mut app, ENTER, Some(&list[0].id)));
+        let now: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(now["example"]["enabled"], false);
+        assert!(now["example"]["Stop"].is_array());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

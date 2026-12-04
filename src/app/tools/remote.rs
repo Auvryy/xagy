@@ -91,3 +91,24 @@ pub fn start(app: &mut AppState) {
     show(app, "Turning it on…");
     run(app, &["start", "--session"]);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tools::{ENTER, test_app};
+
+    #[test]
+    fn turning_it_on_asks_first() {
+        let mut app = test_app();
+        show(&mut app, "Daemon status: inactive");
+        assert_eq!(app.panel.as_ref().unwrap().rows[0].id, "start");
+        assert!(handle_key(&mut app, ENTER, "start"));
+        let panel = app.panel.as_ref().unwrap();
+        assert_eq!(panel.tool, Tool::Question);
+        assert_eq!(panel.current().unwrap().id, "no");
+
+        // The newest status counts
+        show(&mut app, "Daemon status: inactive\nDaemon status: active");
+        assert_eq!(app.panel.as_ref().unwrap().rows[0].id, "stop");
+    }
+}

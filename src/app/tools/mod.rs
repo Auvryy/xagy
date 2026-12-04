@@ -243,6 +243,20 @@ pub fn filter_changed(app: &mut AppState) {
     }
 }
 
+/// For tests: none of the user's files, and nothing runs in the background, so neither agy nor the
+/// browser is started.
+#[cfg(test)]
+fn test_app() -> AppState {
+    let mut app = AppState::new(crate::config::Config::default(), "/tmp".to_string());
+    app.config_save_path = None;
+    app.last_model_path = None;
+    app.favorites_path = None;
+    app.orch_settings_path = None;
+    app.agy_settings = crate::app::agy_settings::AgySettings::load(None, None);
+    assert!(app.ui_tx.is_none());
+    app
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

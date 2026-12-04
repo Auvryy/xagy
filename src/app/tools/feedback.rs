@@ -74,3 +74,22 @@ fn encode(text: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tools::{ENTER, test_app};
+
+    #[test]
+    fn a_report_needs_a_title_and_is_encoded() {
+        let mut app = test_app();
+        open(&mut app, "");
+        assert!(handle_key(&mut app, ENTER, "xagy"));
+        assert!(app.panel.as_ref().unwrap().input.is_some());
+        typed(&mut app, "xagy", "  ");
+        assert!(app.panel.is_some());
+        typed(&mut app, "xagy", "It broke");
+        assert!(app.panel.is_none());
+        assert_eq!(encode("a b&c=é\n"), "a%20b%26c%3D%C3%A9%0A");
+    }
+}

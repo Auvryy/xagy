@@ -352,17 +352,6 @@ impl Config {
         Ok(parsed)
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-        }
-        let body = toml::to_string_pretty(self).context("failed to serialize config TOML")?;
-        write_file(path, &body)
-            .with_context(|| format!("failed to write config to {}", path.display()))?;
-        Ok(())
-    }
-
     /// Write what is different from `before`. Comments, and changes made by another window, stay.
     pub fn save_changes(&self, before: &Self, path: &Path) -> Result<()> {
         let old = toml_edit::ser::to_document(before)?;
