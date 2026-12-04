@@ -786,7 +786,7 @@ mod tests {
         let typo = style_composer_line(&app, 0, "/gola fix");
         assert_eq!(&typo[0..5], &[SlashHighlight::Typo; 5]);
 
-        let path = style_composer_line(&app, 0, "/home/andy/file");
+        let path = style_composer_line(&app, 0, "/home/me/file");
         assert!(path.iter().all(|&k| k == SlashHighlight::Normal));
     }
 }
