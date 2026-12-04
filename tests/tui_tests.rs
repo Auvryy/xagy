@@ -3,6 +3,7 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use xagy::acp::protocol::{SessionUpdate, ToolCallData, ToolContentBlock};
@@ -2890,4 +2891,100 @@ async fn no_window_size_crashes() {
     app.modal = ActiveModal::None;
     app.turns.clear();
     draw_small_sizes(&mut app, "empty chat");
+}
+
+/// The demo, with answers from agy's local server.
+async fn with_server(answers: &[(&str, Value)]) -> (AppState, Arc<MockAcpBackend>) {
+    let (app, _, _rx) = setup_demo_app().await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mock = Arc::new(MockAcpBackend::new(tx));
+    for (method, answer) in answers {
+        let mut known = mock.api_answers.lock().await;
+        known.insert((*method).to_string(), answer.clone());
+    }
+    (app, mock)
+}
+
+async fn calls(mock: &MockAcpBackend, method: &str) -> Vec<Value> {
+    let all = mock.api_calls.lock().await;
+    let found = all.iter().filter(|(m, _)| m == method);
+    found.map(|(_, request)| request.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_conversation_is_renamed_in_xagy() {
+    const METHOD: &str = "UpdateConversationAnnotations";
+    let (mut app, mock) = with_server(&[(METHOD, json!({}))]).await;
+    let backend: Arc<dyn AcpBackend> = mock.clone();
+    command(&mut app, &backend, "/rename Parser work").await;
+    assert_eq!(app.session_title, "Parser work");
+    assert_eq!(app.modal, ActiveModal::None);
+
+    // Typed in the dialog, where Esc changes nothing
+    command(&mut app, &backend, "/rename").await;
+    type_keys(&mut app, &backend, " 2").await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.session_title, "Parser work");
+    command(&mut app, &backend, "/rename").await;
+    type_keys(&mut app, &backend, " 2").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.session_title, "Parser work 2");
+    let sent = calls(&mock, METHOD).await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1]["annotations"]["title"], "Parser work 2");
+
+    // agy refuses: the old name stays
+    mock.api_answers.lock().await.clear();
+    command(&mut app, &backend, "/rename Other").await;
+    assert_eq!(app.session_title, "Parser work 2");
+}
+
+#[tokio::test]
+async fn projects_are_archived_and_deleted_only_after_a_yes() {
+    let project = json!({ "id": "p1", "name": "Website" });
+    let (mut app, mock) = with_server(&[
+        ("ListProjects", json!({ "projectIds": ["p1"] })),
+        ("ReadProjects", json!({ "projects": [project] })),
+        ("UpdateProject", json!({})),
+        ("DeleteProject", json!({})),
+    ])
+    .await;
+    let backend: Arc<dyn AcpBackend> = mock.clone();
+    command(&mut app, &backend, "/projects").await;
+    assert!(draw(&mut app).contains("Website"));
+    press(&mut app, &backend, KeyCode::Char('z')).await;
+    let saved = calls(&mock, "UpdateProject").await;
+    assert_eq!(saved[0]["project"]["archived"], true);
+    assert_eq!(saved[0]["project"]["name"], "Website");
+
+    // Cancel is selected
+    press(&mut app, &backend, KeyCode::Char('x')).await;
+    assert!(draw(&mut app).contains("Delete the project Website?"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(calls(&mock, "DeleteProject").await.is_empty());
+    press(&mut app, &backend, KeyCode::Char('x')).await;
+    press(&mut app, &backend, KeyCode::Down).await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(calls(&mock, "DeleteProject").await, [json!({ "id": "p1" })]);
+}
+
+#[tokio::test]
+async fn an_own_command_is_set_and_removed_in_the_status_line() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    command(&mut app, &backend, "/statusline").await;
+    press(&mut app, &backend, KeyCode::Char('c')).await;
+    type_keys(&mut app, &backend, "date").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.config.ui.status_command, "date");
+    assert!(app.config.ui.status_line.contains(&"script".to_string()));
+    app.status_script.text = "half past nine".to_string();
+    assert!(draw(&mut app).contains("half past nine"));
+
+    press(&mut app, &backend, KeyCode::Char('c')).await;
+    for _ in 0..4 {
+        press(&mut app, &backend, KeyCode::Backspace).await;
+    }
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.config.ui.status_command.is_empty());
+    assert!(!app.config.ui.status_line.contains(&"script".to_string()));
 }

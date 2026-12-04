@@ -52,14 +52,14 @@ pub enum VimAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Snapshot {
+pub struct Snapshot {
     lines: Vec<String>,
     row: usize,
     col: usize,
 }
 
 impl Snapshot {
-    fn of(c: &ComposerState) -> Self {
+    pub fn of(c: &ComposerState) -> Self {
         Self {
             lines: c.lines.clone(),
             row: c.row,
@@ -170,6 +170,21 @@ pub fn checkpoint(c: &mut ComposerState, typed: Option<char>) {
     }
     c.vim.redo.clear();
     c.vim.typed_at = typed.map(|_| (c.row, c.col + 1));
+}
+
+/// The same after an edit, with the prompt as it was before. Nothing if the text is the same.
+pub fn checkpoint_before(c: &mut ComposerState, before: Snapshot) {
+    if before.lines == c.lines {
+        return;
+    }
+    let now = Snapshot {
+        lines: std::mem::take(&mut c.lines),
+        row: c.row,
+        col: c.col,
+    };
+    before.restore(c);
+    checkpoint(c, None);
+    now.restore(c);
 }
 
 pub fn undo(c: &mut ComposerState) -> bool {

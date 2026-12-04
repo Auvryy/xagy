@@ -772,13 +772,10 @@ async fn handle_composer_key(
         app.set_toast(format!("Removed Img #{}", img.id));
         return;
     }
-    let before = (!vim_mode).then(|| app.composer.clone());
+    let before = (!vim_mode).then(|| vim::Snapshot::of(&app.composer));
     if editing::handle_key(&mut app.composer, key) {
-        if let Some(mut before) = before
-            && before.lines != app.composer.lines
-        {
-            vim::checkpoint(&mut before, None);
-            app.composer.vim = before.vim;
+        if let Some(before) = before {
+            vim::checkpoint_before(&mut app.composer, before);
         }
         refresh_composer_popups(app);
         return;
