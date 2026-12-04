@@ -14,7 +14,9 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 pub fn render_sidebar(frame: &mut Frame, area: Rect, app: &mut AppState) {
     app.sidebar_tab_rects.clear();
 
-    if area.height >= 14 {
+    if !app.show_inspector {
+        render_activity_panel(frame, area, app);
+    } else if app.show_activity && area.height >= 14 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -55,6 +57,24 @@ fn render_inspector_panel(frame: &mut Frame, area: Rect, app: &mut AppState) {
         SidebarTab::Tools => render_tools_tab(frame, chunks[1], app),
         SidebarTab::Files => render_files_tab(frame, chunks[1], app),
     }
+}
+
+/// Right-aligned shortcut on a panel's title row, if the title leaves room for it.
+fn render_panel_key(frame: &mut Frame, area: Rect, title_w: usize, key: &str, app: &AppState) {
+    let w = key.len() as u16;
+    if area.height == 0 || (area.width as usize) < title_w + key.len() + 3 {
+        return;
+    }
+    let rect = Rect {
+        x: area.x + area.width - w - 1,
+        y: area.y,
+        width: w,
+        height: 1,
+    };
+    let style = Style::default()
+        .fg(app.palette.fg_dim)
+        .bg(app.palette.bg_base);
+    frame.render_widget(Paragraph::new(Span::styled(key.to_string(), style)), rect);
 }
 
 fn render_tab_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
@@ -104,10 +124,10 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
         spans.push(Span::styled(label, st));
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
-        area,
-    );
+    let line = Line::from(spans);
+    let title_w = line.width();
+    frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), area);
+    render_panel_key(frame, area, title_w, "Alt+1", app);
 }
 
 fn render_thinking_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
@@ -454,7 +474,9 @@ fn render_activity_panel(frame: &mut Frame, area: Rect, app: &AppState) {
         )));
     }
 
+    let title_w = lines.first().map_or(0, Line::width) + 1;
     frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), inner);
+    render_panel_key(frame, area, title_w, "Alt+2", app);
 }
 
 fn push_tool_activity_lines(

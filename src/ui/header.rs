@@ -28,7 +28,14 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
     let mut spans = vec![
         Span::styled(format!("  {dot} "), dot_style),
         Span::styled(
-            "xagy",
+            "x",
+            Style::default()
+                .fg(p.accent_primary)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "agy",
             Style::default()
                 .fg(p.fg_primary)
                 .bg(bg)

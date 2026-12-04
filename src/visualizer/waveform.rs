@@ -5,8 +5,20 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::theme::ThemePalette;
 use crate::visualizer::engine::VisualizerEngine;
 
-/// Minimalist centered welcome canvas over transparent glass:
-/// spaced `x a g y` wordmark and clean quick shortcuts (zero heavy waves or blocks).
+/// The X has escaped gravity: it floats one row above AGY and leaves a shadow on the ground.
+const LOGO_X: [&str; 4] = ["▀█▄  ▄█▀", "  ▀██▀  ", "  ▄██▄  ", "▄█▀  ▀█▄"];
+const LOGO_SHADOW: &str = "  ▄▄▄▄  ";
+const LOGO_AGY: [&str; 4] = [
+    "  ▄██▄    ▄█▀▀▀▀█▄  ██    ██",
+    "▄█▀  ▀█▄  ██         ▀█▄▄█▀ ",
+    "██▄▄▄▄██  ██  ▀▀██     ██   ",
+    "██    ██  ▀█▄▄▄▄█▀     ██   ",
+];
+const LOGO_W: u16 = 38;
+const LOGO_H: u16 = 5;
+const TAGLINE: &str = "the lighter way to use agy";
+
+/// Opening screen: logo, tagline and a few shortcuts, centred over transparent glass.
 pub fn render_welcome_canvas(
     area: Rect,
     buf: &mut Buffer,
@@ -18,21 +30,43 @@ pub fn render_welcome_canvas(
     }
 
     let bg = palette.bg_base;
-    let mid_y = area.y + area.height / 2;
+    let centered = |w: u16| area.x + area.width.saturating_sub(w) / 2;
 
-    let wordmark = "x a g y";
-    let subtitle = "structured acp client";
-    let title_y = mid_y.saturating_sub(3).max(area.y + 1);
-    let sub_y = title_y + 1;
+    let sub_y = if area.width >= LOGO_W + 4 && area.height >= LOGO_H + 8 {
+        // Logo, gap, tagline, gap, three shortcut lines
+        let top = area.y + (area.height - (LOGO_H + 6)) / 2;
+        let x = centered(LOGO_W);
+        for (i, row) in LOGO_X.iter().enumerate() {
+            let y = top + i as u16;
+            put_str(x, y, row, palette.accent_primary, bg, false, 8, buf);
+        }
+        let ground = top + LOGO_H - 1;
+        put_str(x, ground, LOGO_SHADOW, palette.divider, bg, false, 8, buf);
+        for (i, row) in LOGO_AGY.iter().enumerate() {
+            let y = top + 1 + i as u16;
+            put_str(x + 10, y, row, palette.fg_primary, bg, false, 28, buf);
+        }
+        top + LOGO_H + 1
+    } else {
+        let y = (area.y + area.height / 2).saturating_sub(3).max(area.y + 1);
+        put_str(
+            centered(7),
+            y,
+            "x a g y",
+            palette.fg_primary,
+            bg,
+            true,
+            7,
+            buf,
+        );
+        y + 1
+    };
 
-    let wx = area.x + area.width.saturating_sub(wordmark.len() as u16) / 2;
-    put_str(wx, title_y, wordmark, palette.fg_primary, bg, true, 16, buf);
-
-    let sx = area.x + area.width.saturating_sub(subtitle.len() as u16) / 2;
+    let tag_x = centered(TAGLINE.len() as u16);
     put_str(
-        sx,
+        tag_x,
         sub_y,
-        subtitle,
+        TAGLINE,
         palette.accent_primary,
         bg,
         false,

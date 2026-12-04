@@ -20,6 +20,7 @@ use crate::app::vim::{self, VimAction, VimMode};
 use crate::ui::clipboard::{
     ImageAttachment, copy_to_clipboard, read_clipboard_image, read_clipboard_text,
 };
+use crate::ui::layout::SIDEBAR_MIN_WIDTH;
 
 /// Rows in the settings modal (see `render_settings_modal`).
 pub const SETTINGS_COUNT: usize = 13;
@@ -94,8 +95,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 return;
             }
             KeyCode::Char('t') => {
-                app.sidebar_open = true;
-                app.sidebar_tab = SidebarTab::Thinking;
+                app.show_thinking();
                 app.toggle_latest_thinking();
                 return;
             }
@@ -117,6 +117,20 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
 
     if alt {
         match key.code {
+            KeyCode::Char(n @ ('1' | '2')) if app.modal == ActiveModal::None => {
+                if n == '1' {
+                    app.toggle_thinking_panel();
+                } else {
+                    app.toggle_activity_panel();
+                }
+                if app.sidebar_open
+                    && app.main_pane_rect.width < SIDEBAR_MIN_WIDTH
+                    && app.sidebar_rect.is_none()
+                {
+                    app.set_toast("Widen the terminal to see the side panels");
+                }
+                return;
+            }
             KeyCode::Char('[') => {
                 jump_prompt(app, false);
                 return;
@@ -326,10 +340,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     // 6. Conversation & Sidebar navigation focus
     match key.code {
         KeyCode::Tab => {
-            app.sidebar_open = !app.sidebar_open;
-            if !app.sidebar_open && app.focus == Focus::Sidebar {
-                app.focus = Focus::Conversation;
-            }
+            app.toggle_sidebar();
         }
         KeyCode::Char('i') => {
             app.focus = Focus::Composer;
@@ -339,8 +350,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             open_help(app);
         }
         KeyCode::Char('t') => {
-            app.sidebar_open = true;
-            app.sidebar_tab = SidebarTab::Thinking;
+            app.show_thinking();
             app.toggle_latest_thinking();
         }
         KeyCode::Char('1') if app.focus == Focus::Sidebar => {
@@ -439,7 +449,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             app.focus = Focus::Conversation;
         }
         KeyCode::Right | KeyCode::Char('l')
-            if app.focus == Focus::Conversation && app.sidebar_open =>
+            if app.focus == Focus::Conversation && app.sidebar_open && app.show_inspector =>
         {
             app.focus = Focus::Sidebar;
         }
@@ -691,7 +701,7 @@ async fn handle_composer_key(
 
     match key.code {
         KeyCode::Tab => {
-            app.sidebar_open = !app.sidebar_open;
+            app.toggle_sidebar();
         }
         KeyCode::Esc => {
             app.focus = Focus::Conversation;

@@ -1,5 +1,13 @@
 # `xagy`
 
+```text
+▀█▄  ▄█▀
+  ▀██▀      ▄██▄    ▄█▀▀▀▀█▄  ██    ██
+  ▄██▄    ▄█▀  ▀█▄  ██         ▀█▄▄█▀
+▄█▀  ▀█▄  ██▄▄▄▄██  ██  ▀▀██     ██
+  ▄▄▄▄    ██    ██  ▀█▄▄▄▄█▀     ██
+```
+
 [![CI](https://github.com/Auvryy/xagy/actions/workflows/ci.yml/badge.svg)](https://github.com/Auvryy/xagy/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
@@ -108,6 +116,7 @@ vim_mode = false          # or toggle with /vim
 | `Enter` / `Shift+Enter` | Send prompt / insert newline (Kitty) |
 | `@` / `/` | Trigger `@file` fuzzy picker / `/` command menu |
 | `Tab` | Toggle Right Sidebar |
+| `Alt+1` / `Alt+2` | Show or hide the Thinking / Live Activity panel (works in every mode) |
 | `Enter` / `d` | Open inline Diff Inspector (`s` = unified/split, `n`/`p` = next/prev file) |
 | `t` / `Ctrl+T` | Expand or collapse Thinking block |
 | `Ctrl+Y` | Copy latest code block (OSC 52 + clipboard) |

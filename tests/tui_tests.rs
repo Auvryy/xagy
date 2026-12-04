@@ -321,8 +321,8 @@ async fn empty_session_renders_minimal_welcome_across_sizes() {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let screen = buffer_to_string(&term);
-        assert!(screen.contains("x a g y"));
-        assert!(screen.contains("structured acp client"));
+        assert!(screen.contains("▀█▄  ▄█▀"), "logo missing on {w}x{h}");
+        assert!(screen.contains("the lighter way to use agy"));
         let buf = term.backend().buffer();
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
@@ -1880,11 +1880,7 @@ async fn finish_working(app: &mut AppState, rx: &mut mpsc::UnboundedReceiver<Bac
 #[tokio::test]
 async fn esc_interrupts_once_normally_and_twice_in_vim_mode() {
     let (mut app, backend, mut rx) = setup_demo_app().await;
-    let interrupted = |app: &AppState| {
-        app.toast
-            .as_ref()
-            .is_some_and(|t| t.message == "Interrupted")
-    };
+    let interrupted = |app: &AppState| matches!(app.turns.last(), Some(Turn::Interrupted));
 
     start_working(&mut app, &backend, &mut rx).await;
     // An open menu closes first
@@ -1901,7 +1897,6 @@ async fn esc_interrupts_once_normally_and_twice_in_vim_mode() {
     press(&mut app, &backend, KeyCode::Esc).await;
     assert_eq!(app.focus, Focus::Conversation);
 
-    app.toast = None;
     app.composer.clear();
     app.config.ui.vim_mode = true;
     start_working(&mut app, &backend, &mut rx).await;
@@ -1956,4 +1951,49 @@ async fn working_pulse_shows_only_while_agy_works() {
     assert!(!app.is_animating());
     let done = screen(&mut app);
     assert!(!done.contains("to interrupt") && !done.contains("Stopping"));
+    assert_eq!(done.matches("⎿ Interrupted").count(), 1);
+}
+
+#[tokio::test]
+async fn alt_1_and_alt_2_toggle_side_panels_in_every_mode() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
+    let mut visible = |app: &mut AppState| {
+        term.draw(|f| ui::draw(f, app)).unwrap();
+        let s = buffer_to_string(&term);
+        (s.contains("Files(1)"), s.contains("Live Activity"))
+    };
+    let alt = |n| KeyEvent::new(KeyCode::Char(n), KeyModifiers::ALT);
+
+    // Same result while typing, in vim INSERT and in vim NORMAL
+    for (vim, mode) in [
+        (false, VimMode::Insert),
+        (true, VimMode::Insert),
+        (true, VimMode::Normal),
+    ] {
+        app.config.ui.vim_mode = vim;
+        app.composer.vim.mode = mode;
+        app.focus = Focus::Composer;
+        assert_eq!(visible(&mut app), (true, true));
+        handle_key_event(&mut app, &backend, alt('1')).await;
+        assert_eq!(visible(&mut app), (false, true));
+        handle_key_event(&mut app, &backend, alt('2')).await;
+        assert!(!app.sidebar_open);
+        assert_eq!(visible(&mut app), (false, false));
+        handle_key_event(&mut app, &backend, alt('1')).await;
+        assert_eq!(visible(&mut app), (true, false));
+        handle_key_event(&mut app, &backend, alt('2')).await;
+        assert!(app.composer.is_empty());
+    }
+
+    // From another tab Alt+1 goes to Thinking first instead of hiding the panel
+    app.sidebar_tab = SidebarTab::Files;
+    handle_key_event(&mut app, &backend, alt('1')).await;
+    assert_eq!(app.sidebar_tab, SidebarTab::Thinking);
+    assert_eq!(visible(&mut app), (true, true));
+
+    // Hiding the focused panel gives focus back to the chat
+    app.focus = Focus::Sidebar;
+    handle_key_event(&mut app, &backend, alt('1')).await;
+    assert_eq!(app.focus, Focus::Conversation);
 }

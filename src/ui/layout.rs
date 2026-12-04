@@ -13,6 +13,9 @@ use crate::ui::header::render_header;
 use crate::ui::modals::render_modal;
 use crate::ui::sidebar::render_sidebar;
 
+/// Narrower terminals show the chat only.
+pub const SIDEBAR_MIN_WIDTH: u16 = 96;
+
 pub fn draw(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     app.kitty_placements.clear();
@@ -36,7 +39,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
 
     render_header(frame, root[0], app);
 
-    let show_sidebar = app.sidebar_open && root[2].width >= 96;
+    let show_sidebar = app.sidebar_open && root[2].width >= SIDEBAR_MIN_WIDTH;
     let sidebar_x = if show_sidebar {
         let sb_pct = app.config.ui.sidebar_width_percent.clamp(24, 40);
         let body = Layout::default()

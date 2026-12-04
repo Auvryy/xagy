@@ -236,6 +236,8 @@ pub enum Turn {
         tool_call_ids: Vec<String>,
         streaming: bool,
     },
+    /// The user stopped agy here.
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -573,6 +575,10 @@ pub struct AppState {
     pub is_demo: bool,
     pub ui_tx: Option<tokio::sync::mpsc::UnboundedSender<UiAsyncEvent>>,
     pub sidebar_tab: SidebarTab,
+    /// Upper sidebar panel: Thinking / Tools / Files (Alt+1).
+    pub show_inspector: bool,
+    /// Lower sidebar panel: Live Activity (Alt+2).
+    pub show_activity: bool,
     pub thinking_scroll: usize,
     pub thinking_follow_tail: bool,
     pub sidebar_tab_rects: Vec<(SidebarTab, Rect)>,
@@ -694,6 +700,8 @@ impl AppState {
             is_demo: false,
             ui_tx: None,
             sidebar_tab: SidebarTab::Thinking,
+            show_inspector: true,
+            show_activity: true,
             thinking_scroll: 0,
             thinking_follow_tail: true,
             sidebar_tab_rects: Vec::new(),
@@ -1147,6 +1155,54 @@ impl AppState {
         self.turns.len() - 1
     }
 
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        if self.sidebar_open && !self.show_inspector && !self.show_activity {
+            self.show_inspector = true;
+            self.show_activity = true;
+        }
+        self.leave_hidden_sidebar();
+    }
+
+    pub fn show_thinking(&mut self) {
+        self.sidebar_open = true;
+        self.show_inspector = true;
+        self.sidebar_tab = SidebarTab::Thinking;
+    }
+
+    /// Alt+1: show Thinking, or hide its panel if it is already on screen.
+    pub fn toggle_thinking_panel(&mut self) {
+        if !self.sidebar_open {
+            self.show_activity = false;
+            self.show_thinking();
+        } else if self.show_inspector && self.sidebar_tab == SidebarTab::Thinking {
+            self.show_inspector = false;
+            self.sidebar_open = self.show_activity;
+        } else {
+            self.show_thinking();
+        }
+        self.leave_hidden_sidebar();
+    }
+
+    /// Alt+2: show or hide Live Activity.
+    pub fn toggle_activity_panel(&mut self) {
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.show_inspector = false;
+            self.show_activity = true;
+        } else {
+            self.show_activity = !self.show_activity;
+            self.sidebar_open = self.show_inspector || self.show_activity;
+        }
+        self.leave_hidden_sidebar();
+    }
+
+    fn leave_hidden_sidebar(&mut self) {
+        if self.focus == Focus::Sidebar && !(self.sidebar_open && self.show_inspector) {
+            self.focus = Focus::Conversation;
+        }
+    }
+
     pub fn begin_prompt(&mut self) {
         self.prompts_in_flight += 1;
         self.streaming = true;
@@ -1240,7 +1296,7 @@ impl AppState {
                 }
                 if interrupted {
                     self.fail_running_tools();
-                    self.set_toast("Interrupted");
+                    self.turns.push(Turn::Interrupted);
                 }
                 match result {
                     Err(_) if interrupted => {}
@@ -1814,6 +1870,19 @@ impl AppState {
                             self.rendered_lines.push(Line::from(spans));
                         }
                     }
+                    self.rendered_lines.push(Line::default());
+                }
+                Turn::Interrupted => {
+                    // Sit right under the message that was stopped
+                    if self.rendered_lines.last().is_some_and(|l| l.width() == 0) {
+                        self.rendered_lines.pop();
+                    }
+                    self.rendered_lines.push(Line::from(Span::styled(
+                        "  ⎿ Interrupted",
+                        Style::default()
+                            .fg(self.palette.fg_dim)
+                            .add_modifier(Modifier::ITALIC | Modifier::DIM),
+                    )));
                     self.rendered_lines.push(Line::default());
                 }
                 Turn::Assistant {

@@ -922,7 +922,8 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             "Zoom attached image preview / remove image",
         ),
         ("@file / /cmd", "Fuzzy file picker / slash-command menu"),
-        ("Tab", "Toggle Right Inspector (Thinking/Tools/Files)"),
+        ("Tab", "Show / hide the side panels"),
+        ("Alt+1 / Alt+2", "Show / hide Thinking / Live Activity"),
         (
             "t / Ctrl+T",
             "Jump to Thinking tab / toggle inline thinking",
