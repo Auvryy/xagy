@@ -125,6 +125,9 @@ pub async fn submitted(app: &mut AppState, backend: &Arc<dyn AcpBackend>, input:
         }
         Some(Tool::Projects) => projects::typed(app, backend, &input.purpose, &input.text).await,
         Some(Tool::Settings) => settings::typed(app, &input.purpose, &input.text),
+        Some(tool @ (Tool::StatusLine | Tool::WindowTitle)) => {
+            status_items::typed(app, tool, &input.text);
+        }
         Some(Tool::Rename) => rename::save(app, backend, &input.text).await,
         _ => {}
     }

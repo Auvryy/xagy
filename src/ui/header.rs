@@ -54,7 +54,8 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
         ));
     }
 
-    let right = status::parts(app, &app.config.ui.status_line).join(" · ") + "  ";
+    let right =
+        status::parts(app, &app.config.ui.status_line, &app.status_script).join(" · ") + "  ";
 
     let left_len: usize = spans.iter().map(Span::width).sum();
     let right_len = right.width();

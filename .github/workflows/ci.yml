@@ -28,7 +28,14 @@ jobs:
       - run: cargo fmt --check
         if: matrix.os == 'ubuntu-latest'
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      # Failed tests are shown on the page of the run
+      - shell: bash
+        run: |
+          set -o pipefail
+          cargo test 2>&1 | tee "$RUNNER_TEMP/test.log" || {
+            grep -E "panicked|FAILED" -A2 "$RUNNER_TEMP/test.log" | head -20 | sed 's/^/::error::/'
+            exit 1
+          }
 
   # The steps from the README, on a clean machine
   install:

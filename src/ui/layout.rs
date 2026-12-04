@@ -5,7 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 
-use crate::app::{AppState, Focus};
+use crate::app::{AppState, Focus, status_script};
 use crate::theme::ThemePalette;
 use crate::ui::composer::{composer_height, render_composer};
 use crate::ui::conversation::render_conversation;
@@ -32,6 +32,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     app.copy_rows.clear();
     app.copy_panes.clear();
     app.refresh_branch();
+    status_script::refresh(app);
     app.jump_rect = None;
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)

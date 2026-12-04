@@ -865,6 +865,8 @@ pub struct AppState {
     pub shell_previous_cwd: Option<String>,
     /// Output of `!commands`, added to the next prompt.
     pub shell_context: String,
+    pub status_script: super::status_script::Script,
+    pub title_script: super::status_script::Script,
     pub extra_dirs: Vec<String>,
     /// Mode given on the command line.
     pub start_mode: Option<String>,
@@ -1045,6 +1047,8 @@ impl AppState {
             shell_cwd: cwd,
             shell_previous_cwd: None,
             shell_context: String::new(),
+            status_script: Default::default(),
+            title_script: Default::default(),
             extra_dirs: Vec::new(),
             start_mode: None,
             agent_lost: None,
@@ -2262,11 +2266,8 @@ impl AppState {
                 rec.command_line = cmd_extracted;
             }
             if !out_snippet.is_empty() {
-                if !rec.output_preview.is_empty() && !rec.output_preview.ends_with('\n') {
-                    rec.output_preview.push('\n');
-                }
-                rec.output_preview.push_str(&out_snippet);
-                rec.output_preview = truncate_tail(&rec.output_preview, 2000);
+                // Each update has all of the output so far
+                rec.output_preview = truncate_tail(&out_snippet, 2000);
             }
             rec.status = status;
             if matches!(status, ToolStatus::Completed | ToolStatus::Failed)

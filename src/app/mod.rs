@@ -17,6 +17,7 @@ pub mod shell;
 pub mod speed;
 pub mod state;
 pub mod status;
+pub mod status_script;
 pub mod tools;
 pub mod transcript;
 pub mod vim;

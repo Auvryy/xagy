@@ -291,6 +291,9 @@ pub struct UiConfig {
     pub status_line: Vec<String>,
     /// Parts of the window title, see `/title`. Empty leaves the title alone.
     pub window_title: Vec<String>,
+    /// Commands that print the `script` part of the two.
+    pub status_command: String,
+    pub title_command: String,
 }
 
 impl Default for UiConfig {
@@ -305,6 +308,8 @@ impl Default for UiConfig {
             vim_mode: false,
             status_line: ["model", "mode", "context", "speed"].map(Into::into).into(),
             window_title: ["conversation", "app"].map(Into::into).into(),
+            status_command: String::new(),
+            title_command: String::new(),
         }
     }
 }

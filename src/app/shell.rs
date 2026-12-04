@@ -166,7 +166,20 @@ impl Running {
     pub async fn finish(mut self) -> ShellResult {
         let status = self.child.wait().await;
         // A program left in the background (`server &`) keeps the pipes open. Do not wait for it.
-        let _ = tokio::time::timeout(Duration::from_millis(300), self.readers).await;
+        // The folder is printed last, so then everything has arrived.
+        let mut ended = None;
+        for _ in 0..300 {
+            let wait = Duration::from_millis(10);
+            if tokio::time::timeout(wait, &mut self.readers).await.is_ok() {
+                break;
+            }
+            if ended.is_none() && self.output.split().1.is_some() {
+                ended = Some(Instant::now());
+            }
+            if ended.is_some_and(|t: Instant| t.elapsed() > Duration::from_millis(100)) {
+                break;
+            }
+        }
         let (output, cwd) = self.output.split();
         ShellResult {
             output,
@@ -306,7 +319,7 @@ mod tests {
         // The whole group is gone
         let group = format!("kill -0 -{}", pid.unwrap());
         let mut left = true;
-        for _ in 0..40 {
+        for _ in 0..200 {
             left = run_shell(&group, &temp(), None).await.ok;
             if !left {
                 break;

@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::app::state::{AppState, display_path};
+use crate::app::status_script::Script;
 
 /// Name in the config, and what it is.
 pub const STATUS_ITEMS: &[(&str, &str)] = &[
@@ -15,6 +16,7 @@ pub const STATUS_ITEMS: &[(&str, &str)] = &[
     ("conversation", "Name of the conversation"),
     ("quota", "Quota left"),
     ("tasks", "Running background tasks"),
+    ("script", "What your own command prints"),
 ];
 
 pub const TITLE_ITEMS: &[(&str, &str)] = &[
@@ -24,6 +26,7 @@ pub const TITLE_ITEMS: &[(&str, &str)] = &[
     ("branch", "Git branch"),
     ("model", "Model"),
     ("app", "xagy"),
+    ("script", "What your own command prints"),
 ];
 
 /// The value of an item now. Empty if there is nothing to show.
@@ -62,9 +65,12 @@ pub fn item(app: &AppState, id: &str) -> String {
 }
 
 /// The items that have something to show, in the user's order.
-pub fn parts(app: &AppState, ids: &[String]) -> Vec<String> {
+pub fn parts(app: &AppState, ids: &[String], script: &Script) -> Vec<String> {
     ids.iter()
-        .map(|id| item(app, id))
+        .map(|id| match id.as_str() {
+            "script" => script.text.clone(),
+            id => item(app, id),
+        })
         .filter(|text| !text.is_empty())
         .collect()
 }
@@ -76,7 +82,7 @@ pub fn window_title(app: &AppState) -> String {
         ids.remove(i);
         item(app, "state")
     });
-    let text = parts(app, &ids).join(" · ");
+    let text = parts(app, &ids, &app.title_script).join(" · ");
     let text = match state.filter(|s| !s.is_empty()) {
         Some(s) => format!("{s} {text}"),
         None => text,

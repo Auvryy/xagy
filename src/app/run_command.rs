@@ -541,13 +541,7 @@ pub async fn delete_unused_sessions(backend: &dyn AcpBackend, keep: Option<&str>
     let list = backend.list_sessions("");
     match tokio::time::timeout(Duration::from_secs(5), list).await {
         Ok(Ok(used)) => unused.retain(|id| used.iter().all(|s| s.session_id != *id)),
-        _ => {
-            // Try again next time
-            for id in &unused {
-                backend.add_unused_session(id).await;
-            }
-            return;
-        }
+        _ => return,
     }
     for id in &unused {
         let close = backend.close_session(id);
