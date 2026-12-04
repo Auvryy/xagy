@@ -109,8 +109,7 @@ impl AgyApi {
             self.token,
             body.len()
         );
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(body).await?;
+        stream.write_all(&[head.as_bytes(), body].concat()).await?;
         stream.flush().await?;
 
         let mut line = String::new();
@@ -274,13 +273,26 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = s.read(&mut buf).await.unwrap();
+            // All of the request: closing with unread data resets the connection
+            let mut buf = Vec::new();
+            loop {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some((head, _)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "));
+                    let length: usize = length.unwrap().parse().unwrap();
+                    if buf.len() >= head.len() + 4 + length {
+                        break;
+                    }
+                }
+                assert_ne!(s.read_buf(&mut buf).await.unwrap(), 0);
+            }
             for part in answer.chunks(7) {
                 s.write_all(part).await.unwrap();
                 s.flush().await.unwrap();
             }
-            String::from_utf8_lossy(&buf[..n]).into_owned()
+            String::from_utf8_lossy(&buf).into_owned()
         });
         let api = AgyApi::new("secret".into(), &[], PathBuf::new(), 0);
         api.port.set(port).unwrap();
