@@ -265,4 +265,4 @@ The workflow builds for Linux (x86_64 and arm64, musl), macOS (Apple silicon and
 
 ### Arch package
 
-`packaging/arch/PKGBUILD` builds from the source archive of the tag `v$pkgver`, so the tag must exist first. It uses `cargo fetch --locked`, so keep `Cargo.lock` committed.
+`packaging/arch/PKGBUILD` builds from the source archive of the tag `v$pkgver`, so the tag must exist first. Then update `sha256sums` with `updpkgsums`. It uses `cargo fetch --locked`, so keep `Cargo.lock` committed.

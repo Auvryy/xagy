@@ -1,0 +1,35 @@
+# Runs the install commands from the README against the latest release.
+name: Install check
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/install-check.yml, install.sh, install.ps1]
+  schedule:
+    - cron: "43 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/Auvryy/xagy/main/install.sh | sh | tee log.txt
+          "$HOME/.local/bin/xagy" --snapshot > /dev/null
+          # It must have downloaded the release, not built it
+          ! grep -q "Building xagy" log.txt
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          irm https://raw.githubusercontent.com/Auvryy/xagy/main/install.ps1 | iex *>&1 | Tee-Object log.txt
+          xagy --snapshot | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Select-String -Path log.txt -Pattern 'Building xagy' -Quiet) { exit 1 }
