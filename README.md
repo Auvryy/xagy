@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">Terminal UI for Google's Antigravity CLI (agy), written in Rust.</p>
+<p align="center">Alternative TUI for Antigravity CLI (agy) with side panels, a diff view, themes and vim mode.</p>
 
 <p align="center">
   <a href="https://github.com/Auvryy/xagy/actions/workflows/ci.yml"><img src="https://github.com/Auvryy/xagy/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
