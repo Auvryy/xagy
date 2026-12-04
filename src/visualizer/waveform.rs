@@ -6,29 +6,21 @@ use crate::theme::ThemePalette;
 use crate::theme::contrast::lerp_rgb;
 use crate::visualizer::engine::VisualizerEngine;
 
-// Rounded pixel letters, two pixels per cell. The A keeps a flat top and a crossbar on purpose:
+// Block letters, two shaded pixels per cell. The A keeps its flat top and crossbar on purpose:
 // it must not resemble the arch of Google's Antigravity logo.
-const LOGO_X: [&str; 6] = [
-    "▄██▄    ▄██▄",
-    " ▀███▄▄███▀ ",
-    "   ▀████▀   ",
-    "   ▄████▄   ",
-    " ▄███▀▀███▄ ",
-    "▀██▀    ▀██▀",
+const LOGO_X: [&str; 5] = ["██   ██", " ██ ██ ", "  ███  ", " ██ ██ ", "██   ██"];
+const LOGO_AGY: [&str; 5] = [
+    " █████    ██████   ██    ██",
+    "██   ██  ██         ██  ██ ",
+    "███████  ██   ███    ████  ",
+    "██   ██  ██    ██     ██   ",
+    "██   ██   ██████      ██   ",
 ];
-const LOGO_AGY: [&str; 6] = [
-    " ▄████████▄    ▄████████▄   ███      ███",
-    "███▀    ▀███  ███▀    ▀███  ▀███▄  ▄███▀",
-    "███▄▄▄▄▄▄███  ███    ▄▄▄▄▄    ▀██████▀  ",
-    "███▀▀▀▀▀▀███  ███    ▀▀███      ████    ",
-    "███      ███  ███▄    ▄███      ████    ",
-    "███      ███   ▀████████▀       ████    ",
-];
-const LOGO_X_W: u16 = 12;
+const LOGO_X_W: u16 = 7;
 const LOGO_GAP: u16 = 2;
-const LOGO_W: u16 = 54;
-const LOGO_H: u16 = 6;
-const LOGO_LAST_PY: f32 = 11.0;
+const LOGO_W: u16 = 36;
+const LOGO_H: u16 = 5;
+const LOGO_LAST_PY: f32 = 9.0;
 
 /// Colours down the left and right edge of the X; cells in between are blended.
 const X_LEFT: [(u8, u8, u8); 6] = [
