@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -22,10 +23,11 @@ use tokio::sync::mpsc;
 
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend, StdioAcpBackend};
 use xagy::app::actions::{
-    handle_key_event, handle_mouse_event, handle_paste_event, prefetch_usage, restore_last_model,
+    handle_key_event, handle_mouse_input, handle_paste_event, prefetch_usage, restore_last_model,
 };
 use xagy::app::files::index_workspace_files;
 use xagy::app::state::{AppState, UiAsyncEvent};
+use xagy::app::vim::VimMode;
 use xagy::config::{Config, ThemeMode, VisualizerMode};
 use xagy::theme::AccentWatcher;
 use xagy::ui;
@@ -270,6 +272,7 @@ async fn run_event_loop(
     let mut dirty = true;
     let mut last_kitty_keys: Vec<(u32, ratatui::layout::Rect)> = Vec::new();
     let mut kitty_resized = false;
+    let mut last_cursor: Option<VimMode> = None;
 
     loop {
         if app.theme_watcher_dirty {
@@ -296,6 +299,17 @@ async fn run_event_loop(
                     last_kitty_keys = cur_keys;
                 }
                 kitty_resized = false;
+            }
+            // Block cursor in vim NORMAL/VISUAL, bar in INSERT, the user's own shape otherwise
+            let cursor = app.config.ui.vim_mode.then_some(app.composer.vim.mode);
+            if cursor != last_cursor {
+                let shape = match cursor {
+                    None => SetCursorStyle::DefaultUserShape,
+                    Some(VimMode::Insert) => SetCursorStyle::SteadyBar,
+                    Some(_) => SetCursorStyle::SteadyBlock,
+                };
+                let _ = execute!(io::stdout(), shape);
+                last_cursor = cursor;
             }
             let _ = io::stdout().write_all(b"\x1b[?2026l");
             let _ = io::stdout().flush();
@@ -327,7 +341,7 @@ async fn run_event_loop(
                         dirty = true;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
-                        handle_mouse_event(app, mouse);
+                        handle_mouse_input(app, backend, mouse).await;
                         dirty = true;
                     }
                     Some(Ok(Event::Paste(text))) => {
@@ -403,7 +417,11 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     let _ = write_kitty_clear(&mut io::stdout());
-    let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+    let _ = execute!(
+        io::stdout(),
+        PopKeyboardEnhancementFlags,
+        SetCursorStyle::DefaultUserShape
+    );
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -419,7 +437,11 @@ fn install_panic_hook() {
     let orig = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = write_kitty_clear(&mut io::stdout());
-        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        let _ = execute!(
+            io::stdout(),
+            PopKeyboardEnhancementFlags,
+            SetCursorStyle::DefaultUserShape
+        );
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),

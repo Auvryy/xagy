@@ -4,6 +4,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Clear;
 
+use crate::app::actions::SETTINGS_COUNT;
 use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
 use crate::app::models::{ModelPickerFocus, effort_description};
 use crate::app::state::{KittyImagePlacement, ThemeCategory, ThemePickerPane};
@@ -899,8 +900,8 @@ fn render_mode_picker(frame: &mut Frame, area: Rect, app: &AppState) {
     }
 }
 
-fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
-    let p = &app.palette;
+fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    let p = &app.palette.clone();
     let popup = centered_rect(68, 66, area);
     frame.render_widget(Clear, popup);
     let buf = frame.buffer_mut();
@@ -909,7 +910,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
 
     let scrim = p.bg_elevated;
     let mw = popup.width.saturating_sub(4);
-    let rows = [
+    let mut rows = vec![
         ("Enter / S-Enter", "Send prompt / insert newline"),
         ("Ctrl+V", "Paste image from clipboard (inline preview)"),
         (
@@ -948,14 +949,34 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             "Cycle agent mode (Default/Accept/Plan)",
         ),
         ("g / Ctrl+G", "Toggle Glass Transparency vs Solid Slate"),
-        ("Ctrl+C", "Cancel generation (or quit when idle)"),
+        (
+            "Esc (agy working)",
+            "Interrupt agy (press twice in vim mode)",
+        ),
+        ("Ctrl+C", "Interrupt agy (or quit when idle)"),
+        ("/vim", "Turn vim keybindings on or off"),
     ];
+    if app.config.ui.vim_mode {
+        rows.extend([
+            ("", ""),
+            ("VIM", "Esc: INSERT → NORMAL → chat"),
+            ("i a I A o O", "Insert"),
+            ("h j k l w b e 0 ^ $", "Move (also gg G f t ; , % { })"),
+            ("d c y + motion", "Delete / change / yank (dd ciw da\" y$)"),
+            ("x s r ~ J D C S", "Quick edits"),
+            ("p P / u Ctrl+R / .", "Put / undo, redo / repeat"),
+            ("v V", "Select characters / lines"),
+            ("/ or : (empty)", "Open the command menu"),
+            ("j / k at the edge", "Next / previous prompt from history"),
+            ("Ctrl+D / Ctrl+U", "Scroll chat half a page"),
+            ("gg / G in chat", "Jump to top / bottom"),
+            ("Ctrl+N / Ctrl+P", "Move in the / and @ menus"),
+        ]);
+    }
+    let view = popup.height.saturating_sub(3) as usize;
+    app.help_scroll = app.help_scroll.min(rows.len().saturating_sub(view));
 
-    for (i, (k, desc)) in rows
-        .iter()
-        .take(popup.height.saturating_sub(3) as usize)
-        .enumerate()
-    {
+    for (i, (k, desc)) in rows.iter().skip(app.help_scroll).take(view).enumerate() {
         put_str(
             buf,
             popup.x + 2,
@@ -965,6 +986,13 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             mw,
         );
     }
+    let sb_area = Rect {
+        x: popup.x + popup.width.saturating_sub(2),
+        y: popup.y + 2,
+        width: 1,
+        height: view as u16,
+    };
+    render_sleek_scrollbar(frame, sb_area, rows.len(), view, app.help_scroll, p);
 }
 
 fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
@@ -1327,7 +1355,7 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let mw = popup.width.saturating_sub(4);
 
     let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
-    let items: [(&str, String); 12] = [
+    let items: [(&str, String); SETTINGS_COUNT] = [
         ("agy Model (see Alt+M)", app.agy_settings.model.clone()),
         ("Tool Permission", app.agy_settings.tool_permission.clone()),
         (
@@ -1339,7 +1367,7 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             on_off(app.agy_settings.allow_non_workspace_access),
         ),
         ("Notifications", on_off(app.agy_settings.notifications)),
-        ("Editor Mode", app.agy_settings.editor_mode.clone()),
+        ("agy Editor Mode", app.agy_settings.editor_mode.clone()),
         ("External Editor", app.agy_settings.editor.clone()),
         ("Queued Messages", app.agy_settings.queued_messages.clone()),
         ("xagy Glass Transparency", on_off(app.config.theme.glass)),
@@ -1352,6 +1380,7 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             "xagy Code Line Numbers",
             on_off(app.config.ui.show_line_numbers),
         ),
+        ("xagy Vim Mode", on_off(app.config.ui.vim_mode)),
     ];
 
     let max_rows = popup.height.saturating_sub(4).max(1) as usize;

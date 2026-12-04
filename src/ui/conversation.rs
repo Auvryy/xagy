@@ -1,21 +1,101 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::state::KittyImagePlacement;
 use crate::app::{ActiveModal, AppState};
+use crate::theme::ThemePalette;
+use crate::theme::contrast::lerp_rgb;
 use crate::ui::clipboard::fit_kitty_cells;
 use crate::ui::composer::render_halfblock_pixels;
 use crate::ui::layout::render_sleek_scrollbar;
 use crate::visualizer::render_welcome_canvas;
 
-pub fn render_conversation(frame: &mut Frame, area: Rect, app: &mut AppState) {
+/// Colour of something breathing between a faint (`level` 0) and the full accent (`level` 1).
+pub fn pulse_style(p: &ThemePalette, level: f32) -> Style {
+    let style = Style::default().bg(p.bg_base);
+    if p.is_ansi {
+        // Terminal palettes cannot be blended, so step between two colours
+        return style.fg(if level > 0.5 {
+            p.accent_primary
+        } else {
+            p.fg_dim
+        });
+    }
+    let (r, g, b) = lerp_rgb(p.bg_base_rgb, p.accent_primary_rgb, 0.3 + 0.7 * level);
+    style.fg(Color::Rgb(r, g, b))
+}
+
+/// Smooth 0..1 wave with one beat every 1.4 seconds.
+pub fn pulse_level(secs: f32) -> f32 {
+    0.5 - 0.5 * (secs * std::f32::consts::TAU / 1.4).cos()
+}
+
+/// Pinned under the chat only while agy works, so its absence means agy is done.
+fn render_working_line(frame: &mut Frame, area: Rect, app: &AppState) {
+    let p = &app.palette;
+    let secs = app.working_since.map_or(0.0, |t| t.elapsed().as_secs_f32());
+    let level = pulse_level(secs);
+    let dot = match level {
+        l if l < 0.25 => "·",
+        l if l < 0.6 => "•",
+        _ => "●",
+    };
+
+    let mut spans = vec![Span::styled(
+        format!("{dot} "),
+        pulse_style(p, level).add_modifier(Modifier::BOLD),
+    )];
+    // The beat travels through the label from left to right
+    spans.extend(app.activity_label().chars().enumerate().map(|(i, ch)| {
+        let level = 0.35 + 0.65 * pulse_level(secs - i as f32 * 0.07);
+        Span::styled(
+            ch.to_string(),
+            pulse_style(p, level).add_modifier(Modifier::BOLD),
+        )
+    }));
+
+    let total = secs as u64;
+    let time = if total < 60 {
+        format!("{total}s")
+    } else {
+        format!("{}m {:02}s", total / 60, total % 60)
+    };
+    let hint = if app.cancelling {
+        ""
+    } else if app.esc_armed() {
+        " · Esc again to interrupt"
+    } else if app.config.ui.vim_mode {
+        " · Esc Esc to interrupt"
+    } else {
+        " · Esc to interrupt"
+    };
+    spans.push(Span::styled(
+        format!("  {time}{hint}"),
+        Style::default().fg(p.fg_muted).bg(p.bg_base),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState) {
     if app.turns.is_empty() {
         app.conv_max_scroll = 0;
         app.conv_scroll = 0;
         render_welcome_canvas(area, frame.buffer_mut(), &app.visualizer, &app.palette);
         return;
+    }
+
+    if app.streaming && area.height >= 5 {
+        area.height -= 2; // blank row + working line
+        let line = Rect {
+            x: area.x + 2,
+            y: area.y + area.height + 1,
+            width: area.width.saturating_sub(4),
+            height: 1,
+        };
+        render_working_line(frame, line, app);
     }
 
     // Generous horizontal breathing room (2 cols left, 2 cols right)

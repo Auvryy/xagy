@@ -22,6 +22,9 @@ A crisp, structured, ultra-readable Terminal TUI client in Rust (`ratatui` + `cr
 - **Multi-line Composer:**
   - Kitty keyboard protocol support (`Shift+Enter` newline, `Enter` send; `Alt+Enter` / `Ctrl+J` fallback).
   - `.gitignore`-aware `@file` fuzzy picker and `/` slash-command menu (live from `agy` + local `/model`, `/mode`, `/theme`, `/new`, `/sessions`, `/help`).
+- **Optional Vim Mode (off by default):** `/vim` turns on INSERT / NORMAL / VISUAL editing in the composer with motions, operators, text objects, counts, undo/redo and `.` repeat, plus `gg`/`G`/`Ctrl+D`/`Ctrl+U` in the chat.
+- **Mouse Friendly:** Scroll the `/` and `@` menus and every picker with the wheel; click a menu row to choose it.
+- **Live Working Pulse:** A pulsing `Thinking` / `Running tool` / `Writing` line with a timer stays under the chat while `agy` works and disappears when it is done.
 - **Power & Performance:**
   - Fuzzy session switcher (`Ctrl+P`), interactive tool permission approval modal, and low-CPU event-driven idle loop.
 - **3-Tier Readability-First Theming:**
@@ -93,6 +96,7 @@ expand_thinking_by_default = false
 diff_style = "unified"    # "unified" | "split"
 show_line_numbers = true
 syntax_theme = "base16-ocean.dark"
+vim_mode = false          # or toggle with /vim
 ```
 
 ---
@@ -114,7 +118,9 @@ syntax_theme = "base16-ocean.dark"
 | `v` / `Ctrl+V` | Cycle Braille Harmonic Pulse visualizer (`mini` / `full` / `off`) |
 | `g` / `Ctrl+G` | Toggle Glass Transparency vs Solid Deep-Space Void |
 | `Esc` / `i` | Switch focus between Composer and Conversation |
-| `Ctrl+C` | Cancel active generation (or quit when idle) |
+| `Esc` (while agy works) | Interrupt agy (press twice in vim mode) |
+| `Ctrl+C` | Interrupt agy (or quit when idle) |
+| `/vim` | Turn vim keybindings on or off (press `?` in NORMAL for the list) |
 | `?` | Show keybindings help modal |
 
 ---

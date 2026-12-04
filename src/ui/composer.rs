@@ -5,11 +5,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::files::fuzzy_filter;
 use crate::app::state::KittyImagePlacement;
+use crate::app::vim::{self, VimMode};
 use crate::app::{ActiveModal, AppState, Focus};
 use crate::ui::clipboard::fit_kitty_cells;
-use crate::ui::layout::draw_hline;
+use crate::ui::layout::{adjust_scroll, draw_hline, render_sleek_scrollbar};
+
+/// Entries visible at once in the `/command` and `@file` popups.
+const POPUP_ROWS: usize = 8;
 
 pub fn render_halfblock_pixels(
     buf: &mut ratatui::buffer::Buffer,
@@ -178,6 +181,7 @@ pub fn render_composer(
 ) {
     app.image_remove_rects.clear();
     app.image_preview_rects.clear();
+    app.popup_rows_rect = None;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -276,9 +280,14 @@ pub fn render_composer(
                         .add_modifier(Modifier::BOLD),
                 )];
                 let line_hl = row_highlights.get(vl.row_idx);
-                let mut run_kind: Option<SlashHighlight> = None;
+                let selected = vim::selected_cols(&app.composer, vl.row_idx);
+                let mut run_kind: Option<(SlashHighlight, bool)> = None;
                 let mut run_text = String::new();
-                let style_for = |k: SlashHighlight| match k {
+                let style_for = |(k, selected): (SlashHighlight, bool)| match k {
+                    _ if selected => Style::default()
+                        .fg(p.fg_primary)
+                        .bg(bg)
+                        .add_modifier(Modifier::REVERSED),
                     SlashHighlight::Normal => Style::default().fg(p.fg_primary).bg(bg),
                     SlashHighlight::Valid => Style::default()
                         .fg(p.success)
@@ -298,6 +307,8 @@ pub fn render_composer(
                         .and_then(|v| v.get(vl.char_start + offset))
                         .copied()
                         .unwrap_or(SlashHighlight::Normal);
+                    let col = vl.char_start + offset;
+                    let k = (k, selected.is_some_and(|(s, e)| col >= s && col < e));
                     if run_kind == Some(k) {
                         run_text.push(ch);
                     } else {
@@ -343,73 +354,113 @@ pub fn render_composer(
     let legend = format!(
         "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · /theme · /usage · /settings · Tab inspector · ? help"
     );
+    let dim = Style::default().fg(p.fg_dim).bg(bg);
+    let legend_line = if app.config.ui.vim_mode {
+        let vim = &app.composer.vim;
+        let (label, hint) = match (app.focus, vim.mode) {
+            (Focus::Composer, VimMode::Insert) => {
+                ("INSERT", "Enter send · Esc normal · / commands")
+            }
+            (Focus::Composer, VimMode::Normal) => (
+                "NORMAL",
+                "i insert · v select · Enter send · Esc chat · ? help",
+            ),
+            (Focus::Composer, mode) => (mode.label(), "d delete · y yank · c change · Esc normal"),
+            _ => ("VIEW", "j/k scroll · gg/G top/bottom · i insert · ? help"),
+        };
+        Line::from(vec![
+            Span::styled(
+                format!("  {label} "),
+                Style::default()
+                    .fg(p.accent_primary)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<4} {tok_prefix}{hint}", vim.pending_label()),
+                dim,
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(legend, dim))
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            legend,
-            Style::default().fg(p.fg_dim).bg(bg),
-        )))
-        .style(Style::default().bg(bg)),
+        Paragraph::new(legend_line).style(Style::default().bg(bg)),
         chunks[3],
     );
 
     // Floating @file or /command autocomplete popup
-    if app.modal == ActiveModal::None {
-        if app.composer.file_popup.active {
-            let matches = fuzzy_filter(&app.composer.file_popup.query, &app.workspace_files, 8);
-            if !matches.is_empty() {
-                let h = (matches.len() as u16 + 2).min(10);
-                let popup_area = Rect {
-                    x: input_area.x,
-                    y: chunks[0].y.saturating_sub(h),
-                    width: input_area.width.min(68),
-                    height: h,
-                };
-                app.kitty_placements
-                    .retain(|kp| !rects_intersect(kp.rect, popup_area));
-                render_floating_popup(
-                    frame,
-                    popup_area,
-                    &format!(" @file · {} ", app.composer.file_popup.query),
-                    matches
-                        .iter()
-                        .enumerate()
-                        .map(|(i, path)| {
-                            let sel = i == app.composer.file_popup.selected;
-                            (sel, format!(" {path}"))
-                        })
-                        .collect(),
-                    &p,
-                );
-            }
-        } else if app.composer.cmd_popup.active {
-            let matches = app.filtered_slash_commands();
-            if !matches.is_empty() {
-                let h = (matches.len() as u16 + 2).min(10);
-                let popup_area = Rect {
-                    x: input_area.x,
-                    y: chunks[0].y.saturating_sub(h),
-                    width: input_area.width.min(72),
-                    height: h,
-                };
-                app.kitty_placements
-                    .retain(|kp| !rects_intersect(kp.rect, popup_area));
-                render_floating_popup(
-                    frame,
-                    popup_area,
-                    &format!(" /command · {} ", app.composer.cmd_popup.query),
-                    matches
-                        .iter()
-                        .enumerate()
-                        .map(|(i, cmd)| {
-                            let sel = i == app.composer.cmd_popup.selected;
-                            (sel, format!(" /{:<12} {}", cmd.name, cmd.description))
-                        })
-                        .collect(),
-                    &p,
-                );
-            }
-        }
+    if app.modal != ActiveModal::None {
+        return;
     }
+    let (title, max_w, rows): (String, u16, Vec<String>) = if app.composer.file_popup.active {
+        (
+            format!(" @file · {} ", app.composer.file_popup.query),
+            68,
+            app.filtered_popup_files()
+                .iter()
+                .map(|path| format!(" {path}"))
+                .collect(),
+        )
+    } else if app.composer.cmd_popup.active {
+        (
+            format!(" /command · {} ", app.composer.cmd_popup.query),
+            72,
+            app.filtered_slash_commands()
+                .iter()
+                .map(|cmd| format!(" /{:<12} {}", cmd.name, cmd.description))
+                .collect(),
+        )
+    } else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+
+    let total = rows.len();
+    let h = (total.min(POPUP_ROWS) as u16 + 2).min(chunks[0].y.max(3));
+    let popup_area = Rect {
+        x: input_area.x,
+        y: chunks[0].y.saturating_sub(h),
+        width: input_area.width.min(max_w),
+        height: h,
+    };
+    app.kitty_placements
+        .retain(|kp| !rects_intersect(kp.rect, popup_area));
+
+    let view = h as usize - 2;
+    let popup = if app.composer.file_popup.active {
+        &mut app.composer.file_popup
+    } else {
+        &mut app.composer.cmd_popup
+    };
+    popup.selected = popup.selected.min(total - 1);
+    adjust_scroll(&mut popup.scroll, popup.selected, view);
+    popup.scroll = popup.scroll.min(total.saturating_sub(view));
+    let (selected, scroll) = (popup.selected, popup.scroll);
+
+    let visible = rows
+        .into_iter()
+        .enumerate()
+        .skip(scroll)
+        .take(view)
+        .map(|(i, text)| (i == selected, text))
+        .collect();
+    render_floating_popup(frame, popup_area, &title, visible, &p);
+
+    let rows_rect = Rect {
+        y: popup_area.y + 1,
+        height: view as u16,
+        ..popup_area
+    };
+    app.popup_rows_rect = Some(rows_rect);
+    let sb_area = Rect {
+        x: popup_area.x + popup_area.width - 1,
+        width: 1,
+        ..rows_rect
+    };
+    render_sleek_scrollbar(frame, sb_area, total, view, scroll, &p);
 }
 
 fn rects_intersect(a: Rect, b: Rect) -> bool {

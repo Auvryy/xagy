@@ -318,6 +318,7 @@ pub struct UiConfig {
     pub diff_style: DiffStyle,
     pub show_line_numbers: bool,
     pub syntax_theme: String,
+    pub vim_mode: bool,
 }
 
 impl Default for UiConfig {
@@ -330,6 +331,7 @@ impl Default for UiConfig {
             diff_style: DiffStyle::Unified,
             show_line_numbers: true,
             syntax_theme: "base16-ocean.dark".to_string(),
+            vim_mode: false,
         }
     }
 }
@@ -413,6 +415,8 @@ expand_thinking_by_default = false
 diff_style = "unified"
 show_line_numbers = true
 syntax_theme = "base16-ocean.dark"
+# Vim keybindings in the prompt and chat (/vim toggles)
+vim_mode = false
 "#
         .to_string()
     }
@@ -431,6 +435,7 @@ mod tests {
         assert!(parsed.ui.sidebar_open);
         assert_eq!(parsed.ui.visualizer, VisualizerMode::Mini);
         assert_eq!(parsed.ui.diff_style, DiffStyle::Unified);
+        assert!(!parsed.ui.vim_mode);
     }
 
     #[test]

@@ -463,10 +463,15 @@ impl AcpBackend for MockAcpBackend {
                     size: 1_048_576,
                 },
             });
+            let stop_reason = if *cancelled.lock().await {
+                "cancelled"
+            } else {
+                "end_turn"
+            };
             let _ = tx.send(BackendEvent::PromptFinished {
                 session_id: sid,
                 result: Ok(PromptResult {
-                    stop_reason: Some("end_turn".to_string()),
+                    stop_reason: Some(stop_reason.to_string()),
                     usage: Some(TokenUsage {
                         input_tokens: 1200,
                         output_tokens: 64,

@@ -7,9 +7,12 @@ use tokio::sync::mpsc;
 
 use xagy::acp::protocol::{SessionUpdate, ToolCallData, ToolContentBlock};
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
-use xagy::app::actions::{handle_key_event, handle_mouse_event, handle_paste_event};
+use xagy::app::actions::{
+    handle_key_event, handle_mouse_event, handle_mouse_input, handle_paste_event,
+};
 use xagy::app::models::ModelPickerFocus;
 use xagy::app::state::{ActiveModal, AppState, Focus, SidebarTab, ThemePickerPane, Turn};
+use xagy::app::vim::VimMode;
 use xagy::config::{Config, DiffStyle, ThemeMode, ThemePreset, WatcherSource};
 use xagy::ui;
 use xagy::ui::clipboard::decode_image_attachment;
@@ -1630,11 +1633,11 @@ async fn floating_command_popup_hides_overlapping_kitty_chat_images() {
         "expected chat image placement 20_008 before opening popup"
     );
 
-    // Attach an extra composer image below the popup and type `/usa` to open command popup
+    // Attach an extra composer image below the popup and type `/u` for a popup tall enough to overlap
     app.composer
         .images
         .push(decode_image_attachment(9, sample_png_bytes(), None).unwrap());
-    for ch in "/usa".chars() {
+    for ch in "/u".chars() {
         handle_key_event(
             &mut app,
             &backend,
@@ -1668,4 +1671,289 @@ async fn floating_command_popup_hides_overlapping_kitty_chat_images() {
         app.kitty_placements.iter().any(|p| p.id == 20_008),
         "chat image placement 20_008 must return after dismissing popup"
     );
+}
+
+async fn press(app: &mut AppState, backend: &Arc<dyn AcpBackend>, code: KeyCode) {
+    handle_key_event(app, backend, KeyEvent::new(code, KeyModifiers::NONE)).await;
+}
+
+async fn type_keys(app: &mut AppState, backend: &Arc<dyn AcpBackend>, keys: &str) {
+    for ch in keys.chars() {
+        press(app, backend, KeyCode::Char(ch)).await;
+    }
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[tokio::test]
+async fn vim_mode_is_off_by_default_and_toggles_persistently() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let dir = std::env::temp_dir().join(format!("xagy-vim-test-{}", std::process::id()));
+    let path = dir.join("config.toml");
+    app.config_save_path = Some(path.clone());
+
+    // Off: Esc still goes straight to the chat and `i` comes back
+    assert!(!app.config.ui.vim_mode);
+    app.focus = Focus::Composer;
+    type_keys(&mut app, &backend, "hello").await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.focus, Focus::Conversation);
+    type_keys(&mut app, &backend, "idd").await;
+    assert_eq!(app.composer.text(), "hellodd");
+
+    app.composer.clear();
+    type_keys(&mut app, &backend, "/vim").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.config.ui.vim_mode);
+    assert!(app.composer.is_empty());
+    assert!(Config::load_from(&path).unwrap().ui.vim_mode);
+
+    // Off again from the settings modal
+    app.modal = ActiveModal::SettingsModal;
+    app.settings_selected = 12;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(!app.config.ui.vim_mode);
+    assert!(!Config::load_from(&path).unwrap().ui.vim_mode);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn vim_mode_edits_prompt_and_moves_between_modes() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.config.ui.vim_mode = true;
+    app.focus = Focus::Composer;
+    let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
+
+    type_keys(&mut app, &backend, "fix the old bug").await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("INSERT"));
+
+    // Ctrl+[ is Esc, which stays in the prompt
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL),
+    )
+    .await;
+    assert_eq!(app.focus, Focus::Composer);
+    type_keys(&mut app, &backend, "bbciwnew").await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.composer.text(), "fix the new bug");
+    type_keys(&mut app, &backend, "u").await;
+    assert_eq!(app.composer.text(), "fix the old bug");
+
+    type_keys(&mut app, &backend, "0ve").await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("VISUAL"));
+    let reversed = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .filter(|c| c.modifier.contains(ratatui::style::Modifier::REVERSED))
+        .count();
+    assert_eq!(reversed, 3);
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // Paste at the end of the line goes after the cursor, not before the last letter
+    type_keys(&mut app, &backend, "$").await;
+    handle_paste_event(&mut app, "s!");
+    assert_eq!(app.composer.text(), "fix the old bugs!");
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // Esc from NORMAL reads the chat: gg / G move, glass is untouched
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.focus, Focus::Conversation);
+    let glass = app.config.theme.glass;
+    app.conv_max_scroll = 50;
+    type_keys(&mut app, &backend, "G").await;
+    assert_eq!(app.conv_scroll, 50);
+    type_keys(&mut app, &backend, "gg").await;
+    assert_eq!(app.conv_scroll, 0);
+    assert_eq!(app.config.theme.glass, glass);
+    type_keys(&mut app, &backend, "i").await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // Enter sends from NORMAL, then k recalls the prompt and j returns to an empty one
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.composer.is_empty());
+    type_keys(&mut app, &backend, "k").await;
+    assert_eq!(app.composer.text(), "fix the old bugs!");
+    type_keys(&mut app, &backend, "j").await;
+    assert!(app.composer.is_empty());
+
+    // `/` in an empty prompt opens the command menu; Ctrl+N moves in it
+    type_keys(&mut app, &backend, "/").await;
+    assert!(app.composer.cmd_popup.active);
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+    )
+    .await;
+    assert_eq!(app.composer.cmd_popup.selected, 1);
+}
+
+#[tokio::test]
+async fn mouse_wheel_scrolls_command_and_file_popups_and_click_accepts() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.focus = Focus::Composer;
+    let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let conv_scroll = app.conv_scroll;
+
+    type_keys(&mut app, &backend, "/").await;
+    let all = app.filtered_slash_commands();
+    assert!(all.len() > 10, "the menu must not hide commands");
+    for _ in 0..all.len() + 5 {
+        handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 5, 5));
+    }
+    assert_eq!(app.composer.cmd_popup.selected, all.len() - 1);
+    assert_eq!(app.conv_scroll, conv_scroll);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let last = format!("/{}", all.last().unwrap().name);
+    assert!(buffer_to_string(&term).contains(&last));
+
+    // Click /help while the list is scrolled
+    let target = all.iter().position(|c| c.name == "help").unwrap();
+    app.composer.cmd_popup.selected = target;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let rows = app.popup_rows_rect.unwrap();
+    let y = rows.y + (target - app.composer.cmd_popup.scroll) as u16;
+    app.composer.cmd_popup.selected = 0;
+    let click = mouse(MouseEventKind::Down(MouseButton::Left), rows.x + 3, y);
+    handle_mouse_input(&mut app, &backend, click).await;
+    assert_eq!(app.modal, ActiveModal::Help);
+    assert!(app.composer.is_empty());
+
+    // Help and settings scroll too, without moving the chat behind them
+    let mut small = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    for _ in 0..50 {
+        handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 5, 5));
+    }
+    small.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&small).contains("Turn vim keybindings on or off"));
+    app.modal = ActiveModal::SettingsModal;
+    handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert_eq!(app.settings_selected, 1);
+    app.modal = ActiveModal::None;
+
+    app.workspace_files = (0..30).map(|i| format!("src/file_{i:02}.rs")).collect();
+    type_keys(&mut app, &backend, "@").await;
+    for _ in 0..20 {
+        handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 5, 5));
+    }
+    handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollUp, 5, 5));
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("src/file_19.rs"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.composer.text(), "@src/file_19.rs ");
+}
+
+/// Send a prompt and wait until agy has started answering.
+async fn start_working(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
+) {
+    app.focus = Focus::Composer;
+    app.composer.vim.mode = VimMode::Insert;
+    type_keys(app, backend, "go").await;
+    press(app, backend, KeyCode::Enter).await;
+    app.handle_backend_event(rx.recv().await.unwrap());
+    assert!(app.streaming);
+}
+
+async fn finish_working(app: &mut AppState, rx: &mut mpsc::UnboundedReceiver<BackendEvent>) {
+    while app.streaming {
+        app.handle_backend_event(rx.recv().await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn esc_interrupts_once_normally_and_twice_in_vim_mode() {
+    let (mut app, backend, mut rx) = setup_demo_app().await;
+    let interrupted = |app: &AppState| {
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.message == "Interrupted")
+    };
+
+    start_working(&mut app, &backend, &mut rx).await;
+    // An open menu closes first
+    type_keys(&mut app, &backend, "/").await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(!app.cancelling);
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(app.cancelling);
+    assert_eq!(app.focus, Focus::Composer);
+    finish_working(&mut app, &mut rx).await;
+    assert!(interrupted(&app) && !app.is_animating());
+
+    // Idle again: Esc goes back to switching focus
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.focus, Focus::Conversation);
+
+    app.toast = None;
+    app.composer.clear();
+    app.config.ui.vim_mode = true;
+    start_working(&mut app, &backend, &mut rx).await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(!app.cancelling && app.esc_armed());
+    assert_eq!(app.composer.vim.mode, VimMode::Normal);
+    // Another key in between starts over
+    type_keys(&mut app, &backend, "l").await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(!app.cancelling);
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(app.cancelling);
+    assert_eq!(app.focus, Focus::Composer);
+    finish_working(&mut app, &mut rx).await;
+    assert!(interrupted(&app));
+}
+
+#[tokio::test]
+async fn working_pulse_shows_only_while_agy_works() {
+    let (mut app, backend, mut rx) = setup_demo_app().await;
+    let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
+    let mut screen = |app: &mut AppState| {
+        term.draw(|f| ui::draw(f, app)).unwrap();
+        buffer_to_string(&term)
+    };
+
+    // Replayed history must not look like live work
+    let idle = screen(&mut app);
+    assert!(!idle.contains("to interrupt") && !idle.contains("streaming"));
+
+    start_working(&mut app, &backend, &mut rx).await;
+    let busy = screen(&mut app);
+    assert!(busy.contains("Thinking  0s · Esc to interrupt"));
+    // Still visible after scrolling away from the newest line
+    app.conv_follow_tail = false;
+    app.conv_scroll = 0;
+    assert!(screen(&mut app).contains("Esc to interrupt"));
+
+    // A tool cut off by the interrupt does not keep spinning
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: app.session_id.clone().unwrap(),
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "cut-off".to_string(),
+            status: Some("in_progress".to_string()),
+            ..Default::default()
+        }),
+    });
+    assert!(screen(&mut app).contains("Running tool"));
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(screen(&mut app).contains("Stopping"));
+    finish_working(&mut app, &mut rx).await;
+    assert!(!app.is_animating());
+    let done = screen(&mut app);
+    assert!(!done.contains("to interrupt") && !done.contains("Stopping"));
 }

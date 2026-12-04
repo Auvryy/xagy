@@ -5,6 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::AppState;
+use crate::ui::conversation::{pulse_level, pulse_style};
 
 pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
     let p = &app.palette;
@@ -16,16 +17,16 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
     };
 
     let dot = if app.streaming { "◉" } else { "●" };
-    let dot_col = if app.streaming {
-        p.accent_primary
+    let dot_style = if let Some(since) = app.working_since {
+        pulse_style(p, pulse_level(since.elapsed().as_secs_f32()))
     } else if app.agent_name.contains("Demo") {
-        p.accent_secondary
+        Style::default().fg(p.accent_secondary).bg(bg)
     } else {
-        p.success
+        Style::default().fg(p.success).bg(bg)
     };
 
     let mut spans = vec![
-        Span::styled(format!("  {dot} "), Style::default().fg(dot_col).bg(bg)),
+        Span::styled(format!("  {dot} "), dot_style),
         Span::styled(
             "xagy",
             Style::default()

@@ -8,20 +8,62 @@ use crate::app::agy_data::{
     fetch_agy_cli_list, fetch_agy_usage, load_agy_settings_from, mock_usage_data,
     save_agy_settings_to,
 };
-use crate::app::files::fuzzy_filter;
 use crate::app::models::{
     ModelPickerFocus, load_last_model_from, resolve_orchestrator_model_id,
     save_agy_orchestrator_settings_to, save_last_model_to,
 };
 use crate::app::state::{
-    ActiveModal, AppState, Focus, SidebarTab, TextSelection, ThemeCategory, ThemePickerPane,
-    UiAsyncEvent,
+    ActiveModal, AppState, Focus, PopupState, SidebarTab, TextSelection, ThemeCategory,
+    ThemePickerPane, UiAsyncEvent,
 };
+use crate::app::vim::{self, VimAction, VimMode};
 use crate::ui::clipboard::{
     ImageAttachment, copy_to_clipboard, read_clipboard_image, read_clipboard_text,
 };
 
+/// Rows in the settings modal (see `render_settings_modal`).
+pub const SETTINGS_COUNT: usize = 13;
+
+/// Mouse entry point for the event loop: clicking a popup row also accepts it.
+pub async fn handle_mouse_input(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    mouse: MouseEvent,
+) {
+    handle_mouse_event(app, mouse);
+    if std::mem::take(&mut app.popup_clicked) {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_key_event(app, backend, enter).await;
+    }
+}
+
+/// Vim spellings of keys that the rest of the app already understands.
+fn translate_vim_key(app: &AppState, key: KeyEvent) -> KeyEvent {
+    if !app.config.ui.vim_mode || key.modifiers != KeyModifiers::CONTROL {
+        return key;
+    }
+    let popup_open = app.modal == ActiveModal::None
+        && app.focus == Focus::Composer
+        && (app.composer.cmd_popup.active || app.composer.file_popup.active);
+    let filter_list = matches!(
+        app.modal,
+        ActiveModal::SessionSwitcher | ActiveModal::ModelPicker
+    );
+    let code = match key.code {
+        KeyCode::Char('[') => KeyCode::Esc,
+        KeyCode::Char('n') if popup_open => KeyCode::Down,
+        KeyCode::Char('p') if popup_open => KeyCode::Up,
+        KeyCode::Char('j') if popup_open || filter_list => KeyCode::Down,
+        KeyCode::Char('k') if popup_open || filter_list => KeyCode::Up,
+        _ => return key,
+    };
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
 pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
+    let key = translate_vim_key(app, key);
+    let esc_armed = app.esc_armed();
+    app.esc_armed_at = None;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -37,10 +79,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         match key.code {
             KeyCode::Char('c') => {
                 if app.streaming {
-                    if let Some(sid) = app.session_id.clone() {
-                        let _ = backend.cancel(&sid).await;
-                        app.set_toast("Cancelling generation...");
-                    }
+                    interrupt(app, backend).await;
                 } else {
                     app.should_quit = true;
                 }
@@ -152,11 +191,14 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             return;
         }
         ActiveModal::Help => {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
-            ) {
-                app.modal = ActiveModal::None;
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?' | 'q') => app.modal = ActiveModal::None,
+                // The renderer clamps the scroll to the content
+                KeyCode::Down | KeyCode::Char('j') => app.help_scroll += 1,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.help_scroll = app.help_scroll.saturating_sub(1);
+                }
+                _ => {}
             }
             return;
         }
@@ -204,9 +246,30 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         ActiveModal::PermissionPrompt | ActiveModal::None => {}
     }
 
+    // Esc interrupts agy while it works: once normally, twice in vim mode, where the first
+    // press keeps its usual meaning. Open menus and the diff view close first.
+    if key.code == KeyCode::Esc
+        && app.streaming
+        && !app.cancelling
+        && app.focus != Focus::DiffInspector
+        && !app.composer.file_popup.active
+        && !app.composer.cmd_popup.active
+    {
+        if !app.config.ui.vim_mode || esc_armed {
+            interrupt(app, backend).await;
+            app.focus = Focus::Composer;
+            return;
+        }
+        app.esc_armed_at = Some(std::time::Instant::now());
+    }
+
     // Shift+Tab cycles agent permission modes anywhere when no modal is open
     if key.code == KeyCode::BackTab {
         cycle_agent_mode(app, backend).await;
+        return;
+    }
+
+    if app.config.ui.vim_mode && app.focus != Focus::Composer && handle_vim_view_key(app, key) {
         return;
     }
 
@@ -270,9 +333,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         }
         KeyCode::Char('i') => {
             app.focus = Focus::Composer;
+            app.composer.vim.mode = VimMode::Insert;
         }
         KeyCode::Char('?') => {
-            app.modal = ActiveModal::Help;
+            open_help(app);
         }
         KeyCode::Char('t') => {
             app.sidebar_open = true;
@@ -386,6 +450,131 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     }
 }
 
+async fn interrupt(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+    let Some(sid) = app.session_id.clone() else {
+        return;
+    };
+    match backend.cancel(&sid).await {
+        Ok(()) => app.cancelling = true,
+        Err(e) => app.set_toast(format!("Interrupt failed: {e}")),
+    }
+}
+
+fn open_help(app: &mut AppState) {
+    app.help_scroll = 0;
+    app.modal = ActiveModal::Help;
+}
+
+fn scroll_by(pos: usize, delta: isize, max: usize) -> usize {
+    pos.saturating_add_signed(delta).min(max)
+}
+
+fn scroll_conversation(app: &mut AppState, delta: isize) {
+    app.conv_scroll = scroll_by(app.conv_scroll, delta, app.conv_max_scroll);
+    app.conv_follow_tail = app.conv_scroll >= app.conv_max_scroll;
+}
+
+/// `gg`, `G`, Ctrl+D/U and Ctrl+F/B while reading the chat, sidebar or a diff.
+fn handle_vim_view_key(app: &mut AppState, key: KeyEvent) -> bool {
+    let had_g = std::mem::take(&mut app.composer.vim.view_g);
+    let page = app.main_pane_rect.height.max(2) as isize;
+    let delta = if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('d') => page / 2,
+            KeyCode::Char('u') => -(page / 2),
+            KeyCode::Char('f') => page,
+            KeyCode::Char('b') => -page,
+            _ => return false,
+        }
+    } else {
+        match key.code {
+            KeyCode::Char('g') if key.modifiers.is_empty() => {
+                if !had_g {
+                    app.composer.vim.view_g = true;
+                    return true;
+                }
+                isize::MIN
+            }
+            KeyCode::Char('G') => isize::MAX,
+            _ => return false,
+        }
+    };
+
+    match app.focus {
+        Focus::DiffInspector => {
+            app.diff_scroll = scroll_by(app.diff_scroll, delta, app.diff_max_scroll);
+        }
+        Focus::Sidebar if app.sidebar_tab == SidebarTab::Thinking => {
+            // The renderer clamps the scroll to the content
+            app.thinking_follow_tail = delta == isize::MAX;
+            app.thinking_scroll = scroll_by(app.thinking_scroll, delta, u16::MAX as usize);
+        }
+        Focus::Sidebar => {
+            let total = if app.sidebar_tab == SidebarTab::Tools {
+                app.tool_calls.len()
+            } else {
+                app.changed_files.len()
+            };
+            app.sidebar_selected = scroll_by(app.sidebar_selected, delta, total.saturating_sub(1));
+        }
+        _ => scroll_conversation(app, delta),
+    }
+    true
+}
+
+/// Handle a normal/visual mode key in the prompt. Returns false if the regular binding applies.
+async fn handle_vim_composer_key(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    key: KeyEvent,
+) -> bool {
+    match vim::handle_key(&mut app.composer, key) {
+        VimAction::None => {}
+        VimAction::Unhandled => return false,
+        VimAction::Submit => submit_composer(app, backend).await,
+        VimAction::LeaveComposer => app.focus = Focus::Conversation,
+        VimAction::Help => open_help(app),
+        VimAction::ScrollHalfPage { down } => {
+            let half = (app.main_pane_rect.height / 2).max(1) as isize;
+            scroll_conversation(app, if down { half } else { -half });
+        }
+        VimAction::OpenCommandMenu => {
+            app.composer.vim.mode = VimMode::Insert;
+            app.composer.vim.drop_recording();
+            app.composer.insert_char('/');
+            open_command_popup(app);
+        }
+        VimAction::HistoryPrev => {
+            // Never replace a draft the user is still writing
+            let c = &mut app.composer;
+            if !c.history.is_empty() && (c.history_idx.is_some() || !c.has_text()) {
+                let idx = c.history_idx.unwrap_or(c.history.len()).saturating_sub(1);
+                c.history_idx = Some(idx);
+                let text = c.history[idx].clone();
+                vim::replace_all(c, &text);
+            }
+        }
+        VimAction::HistoryNext => {
+            let c = &mut app.composer;
+            if let Some(idx) = c.history_idx {
+                let next = (idx + 1 < c.history.len()).then_some(idx + 1);
+                c.history_idx = next;
+                let text = next.map_or(String::new(), |i| c.history[i].clone());
+                vim::replace_all(c, &text);
+            }
+        }
+    }
+    true
+}
+
+fn open_command_popup(app: &mut AppState) {
+    app.composer.cmd_popup = PopupState {
+        active: true,
+        ..Default::default()
+    };
+    app.composer.file_popup.active = false;
+}
+
 async fn handle_composer_key(
     app: &mut AppState,
     backend: &Arc<dyn AcpBackend>,
@@ -396,7 +585,7 @@ async fn handle_composer_key(
 ) {
     // Handle @file or /command popup navigation first
     if app.composer.file_popup.active {
-        let matches = fuzzy_filter(&app.composer.file_popup.query, &app.workspace_files, 10);
+        let matches = app.filtered_popup_files();
         match key.code {
             KeyCode::Esc => {
                 app.composer.file_popup.active = false;
@@ -416,9 +605,10 @@ async fn handle_composer_key(
             }
             KeyCode::Tab | KeyCode::Enter => {
                 if let Some(&picked) = matches.get(app.composer.file_popup.selected) {
+                    let replacement = format!("@{picked} ");
                     let row = app.composer.file_popup.trigger_row;
                     let col = app.composer.file_popup.trigger_col;
-                    let replacement = format!("@{picked} ");
+                    app.composer.vim.drop_recording();
                     app.composer.replace_trigger_span(row, col, &replacement);
                 }
                 app.composer.file_popup.active = false;
@@ -447,6 +637,7 @@ async fn handle_composer_key(
                 return;
             }
             KeyCode::Tab => {
+                app.composer.vim.drop_recording();
                 if let Some(picked) = matches.get(app.composer.cmd_popup.selected) {
                     let row = app.composer.cmd_popup.trigger_row;
                     let col = app.composer.cmd_popup.trigger_col;
@@ -460,6 +651,7 @@ async fn handle_composer_key(
                 if let Some(picked) = matches.get(app.composer.cmd_popup.selected) {
                     let name = picked.name.clone();
                     app.composer.cmd_popup.active = false;
+                    app.composer.vim.drop_recording();
                     if picked.is_local {
                         app.composer.clear();
                         execute_local_command(app, backend, &name, "").await;
@@ -478,6 +670,22 @@ async fn handle_composer_key(
                 }
             }
             _ => {}
+        }
+    }
+
+    if app.config.ui.vim_mode {
+        if app.composer.vim.mode != VimMode::Insert {
+            if handle_vim_composer_key(app, backend, key).await {
+                return;
+            }
+        } else if key.code == KeyCode::Esc {
+            vim::leave_insert(&mut app.composer);
+            return;
+        } else {
+            vim::before_insert_key(&mut app.composer, key);
+            if matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab) {
+                app.composer.vim.drop_recording();
+            }
         }
     }
 
@@ -535,7 +743,10 @@ async fn handle_composer_key(
         KeyCode::Home => app.composer.col = 0,
         KeyCode::End => app.composer.col = app.composer.lines[app.composer.row].chars().count(),
         KeyCode::Char('u') if ctrl => {
+            let undo = app.composer.vim.clone();
             app.composer.clear();
+            app.composer.vim = undo;
+            app.composer.vim.drop_recording();
         }
         KeyCode::Char('w') if ctrl => {
             app.composer.delete_word_before_cursor();
@@ -551,12 +762,7 @@ async fn handle_composer_key(
                 app.composer.file_popup.selected = 0;
                 app.composer.cmd_popup.active = false;
             } else if ch == '/' && app.composer.row == 0 && app.composer.col == 1 {
-                app.composer.cmd_popup.active = true;
-                app.composer.cmd_popup.trigger_row = 0;
-                app.composer.cmd_popup.trigger_col = 0;
-                app.composer.cmd_popup.query.clear();
-                app.composer.cmd_popup.selected = 0;
-                app.composer.file_popup.active = false;
+                open_command_popup(app);
             } else {
                 refresh_composer_popups(app);
             }
@@ -615,6 +821,7 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
                 | "plugin"
                 | "theme"
                 | "glass"
+                | "vim"
                 | "new"
                 | "clear"
                 | "help"
@@ -629,6 +836,7 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
                 app.composer.col = 0;
                 app.composer.cmd_popup.active = false;
                 app.composer.file_popup.active = false;
+                app.composer.vim.on_clear();
             }
             execute_local_command(app, backend, cmd_name, rest).await;
             return;
@@ -668,10 +876,10 @@ async fn send_prompt_with_images(
     };
 
     app.push_user_turn_with_images(text.clone(), attachments);
-    app.streaming = true;
+    app.begin_prompt();
 
     if let Err(e) = backend.start_prompt(&sid, &text, &images).await {
-        app.streaming = false;
+        app.end_prompt();
         app.set_toast(format!("Send failed: {e}"));
     }
 }
@@ -712,11 +920,14 @@ async fn execute_local_command(
         "glass" => {
             app.toggle_glass();
         }
+        "vim" => {
+            app.toggle_vim_mode();
+        }
         "resume" | "sessions" => {
             open_session_switcher(app, backend, arg).await;
         }
         "help" => {
-            app.modal = ActiveModal::Help;
+            open_help(app);
         }
         "quit" | "exit" => {
             app.should_quit = true;
@@ -1195,10 +1406,47 @@ async fn handle_permission_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>
 }
 
 pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
+    let wheel = match mouse.kind {
+        MouseEventKind::ScrollUp => Some(-1),
+        MouseEventKind::ScrollDown => Some(1),
+        _ => None,
+    };
+    if let Some(step) = wheel {
+        match app.modal {
+            ActiveModal::None => {
+                if let Some((popup, total)) = app.active_popup()
+                    && total > 0
+                {
+                    popup.selected = scroll_by(popup.selected, step, total - 1);
+                    return;
+                }
+            }
+            ActiveModal::SettingsModal => {
+                app.settings_selected = scroll_by(app.settings_selected, step, SETTINGS_COUNT - 1);
+                return;
+            }
+            ActiveModal::PermissionPrompt => {
+                let total = app
+                    .pending_permission
+                    .as_ref()
+                    .map_or(0, |r| r.options.len());
+                app.picker_selected = scroll_by(app.picker_selected, step, total.saturating_sub(1));
+                return;
+            }
+            ActiveModal::Help => {
+                app.help_scroll = app.help_scroll.saturating_add_signed(step);
+                return;
+            }
+            ActiveModal::UsageModal | ActiveModal::ImagePreview => return,
+            _ => {}
+        }
+    }
+
     match mouse.kind {
         MouseEventKind::ScrollUp => match app.modal {
             ActiveModal::ModelPicker => {
                 app.model_picker_family = app.model_picker_family.saturating_sub(1);
+                app.sync_model_filter_variant();
             }
             ActiveModal::SessionSwitcher => {
                 app.session_selected = app.session_selected.saturating_sub(1);
@@ -1329,6 +1577,17 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             if app.modal != ActiveModal::None {
                 return;
             }
+            if let Some(rows) = app.popup_rows_rect.filter(|r| hit(*r))
+                && let Some((popup, total)) = app.active_popup()
+            {
+                let idx = popup.scroll + (my - rows.y) as usize;
+                if idx < total {
+                    popup.selected = idx;
+                    app.focus = Focus::Composer;
+                    app.popup_clicked = true;
+                }
+                return;
+            }
             if let Some(&(img_id, _)) = app.image_remove_rects.iter().find(|(_, r)| hit(*r)) {
                 app.composer.images.retain(|img| img.id != img_id);
                 app.set_toast(format!("Removed Img #{img_id}"));
@@ -1419,6 +1678,9 @@ pub fn handle_paste_event(app: &mut AppState, text: &str) {
         }
         ActiveModal::None => {
             app.focus = Focus::Composer;
+            if app.config.ui.vim_mode {
+                vim::prepare_paste(&mut app.composer);
+            }
             app.composer.insert_str(text);
             refresh_composer_popups(app);
         }
@@ -1569,17 +1831,16 @@ fn open_settings_modal(app: &mut AppState) {
 }
 
 fn handle_settings_modal_key(app: &mut AppState, key: KeyEvent) {
-    const TOTAL: usize = 12;
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
         KeyCode::Up | KeyCode::Char('k') => {
             app.settings_selected = app.settings_selected.saturating_sub(1);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            app.settings_selected = (app.settings_selected + 1).min(TOTAL - 1);
+            app.settings_selected = (app.settings_selected + 1).min(SETTINGS_COUNT - 1);
         }
-        KeyCode::Left => apply_setting_step(app, false),
-        KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => apply_setting_step(app, true),
+        KeyCode::Left | KeyCode::Char('h') => apply_setting_step(app, false),
+        KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ' | 'l') => apply_setting_step(app, true),
         _ => {}
     }
 }
@@ -1657,6 +1918,10 @@ fn apply_setting_step(app: &mut AppState, forward: bool) {
             agy_dirty = false;
             app.config.ui.show_line_numbers = !app.config.ui.show_line_numbers;
             app.render_dirty = true;
+        }
+        12 => {
+            agy_dirty = false;
+            app.toggle_vim_mode();
         }
         _ => {
             agy_dirty = false;

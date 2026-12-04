@@ -10,11 +10,12 @@ use crate::acp::protocol::{
     SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
 };
 use crate::app::agy_data::{AgySettingsState, UsageData, fetch_agy_usage, load_agy_settings};
-use crate::app::files::fuzzy_score;
+use crate::app::files::{fuzzy_filter, fuzzy_score};
 use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
     find_active_position, group_models, load_agy_orchestrator_settings, xagy_last_model_path,
 };
+use crate::app::vim::VimState;
 use crate::config::{
     Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, VisualizerMode, WatcherSource,
 };
@@ -23,6 +24,12 @@ use crate::markdown::{CodeBlock, render_markdown};
 use crate::theme::ThemePalette;
 use crate::ui::clipboard::ImageAttachment;
 use crate::visualizer::{StreamKind, VisualizerEngine};
+
+/// Most files offered by the `@file` popup at once (it scrolls).
+const MAX_POPUP_FILES: usize = 100;
+
+/// Two Esc presses this close together interrupt agy in vim mode.
+const DOUBLE_ESC_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextSelection {
@@ -238,6 +245,7 @@ pub struct PopupState {
     pub trigger_col: usize,
     pub query: String,
     pub selected: usize,
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +259,7 @@ pub struct ComposerState {
     pub cmd_popup: PopupState,
     pub images: Vec<ImageAttachment>,
     pub next_image_id: usize,
+    pub vim: VimState,
 }
 
 impl Default for ComposerState {
@@ -265,6 +274,7 @@ impl Default for ComposerState {
             cmd_popup: PopupState::default(),
             images: Vec::new(),
             next_image_id: 1,
+            vim: VimState::default(),
         }
     }
 }
@@ -290,6 +300,7 @@ impl ComposerState {
         self.file_popup.active = false;
         self.cmd_popup.active = false;
         self.images.clear();
+        self.vim.on_clear();
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -536,6 +547,13 @@ pub struct AppState {
     pub pending_permission: Option<PermissionRequest>,
     pub workspace_files: Vec<String>,
     pub streaming: bool,
+    /// Prompts sent but not answered yet (a second one can be sent while agy works).
+    pub prompts_in_flight: usize,
+    pub working_since: Option<Instant>,
+    /// An interrupt was sent and agy has not confirmed it yet.
+    pub cancelling: bool,
+    /// Vim mode: first of the two Esc presses that interrupt agy.
+    pub esc_armed_at: Option<Instant>,
     pub last_error: Option<String>,
     pub toast: Option<Toast>,
     pub spinner_tick: usize,
@@ -566,6 +584,11 @@ pub struct AppState {
     pub usage_error: Option<String>,
     pub agy_settings: AgySettingsState,
     pub settings_selected: usize,
+    pub help_scroll: usize,
+    /// Rows of the open `/command` or `@file` popup, for mouse clicks.
+    pub popup_rows_rect: Option<Rect>,
+    /// A popup row was clicked and should be accepted as if Enter was pressed.
+    pub popup_clicked: bool,
     pub info_modal_title: String,
     pub info_modal_lines: Vec<String>,
     pub info_modal_scroll: usize,
@@ -654,6 +677,10 @@ impl AppState {
             pending_permission: None,
             workspace_files: Vec::new(),
             streaming: false,
+            prompts_in_flight: 0,
+            working_since: None,
+            cancelling: false,
+            esc_armed_at: None,
             last_error: None,
             toast: None,
             spinner_tick: 0,
@@ -678,6 +705,9 @@ impl AppState {
             usage_error: None,
             agy_settings: load_agy_settings(),
             settings_selected: 0,
+            help_scroll: 0,
+            popup_rows_rect: None,
+            popup_clicked: false,
             info_modal_title: String::new(),
             info_modal_lines: Vec::new(),
             info_modal_scroll: 0,
@@ -982,7 +1012,7 @@ impl AppState {
 
     pub fn apply_session_init(&mut self, init: SessionStateInit, clear_turns: bool) {
         self.session_id = Some(init.session_id);
-        self.streaming = false;
+        self.stop_working();
         self.diff_inspector_open = false;
         self.conv_follow_tail = true;
         if clear_turns {
@@ -1111,9 +1141,70 @@ impl AppState {
             thinking_duration_ms: 0,
             text: String::new(),
             tool_call_ids: Vec::new(),
-            streaming: true,
+            // Replayed history is not live work
+            streaming: self.streaming,
         });
         self.turns.len() - 1
+    }
+
+    pub fn begin_prompt(&mut self) {
+        self.prompts_in_flight += 1;
+        self.streaming = true;
+        self.cancelling = false;
+        self.working_since.get_or_insert_with(Instant::now);
+    }
+
+    /// One prompt was answered, interrupted or failed.
+    pub fn end_prompt(&mut self) {
+        self.prompts_in_flight = self.prompts_in_flight.saturating_sub(1);
+        self.cancelling = false;
+        if self.prompts_in_flight == 0 {
+            self.stop_working();
+        }
+    }
+
+    fn stop_working(&mut self) {
+        self.prompts_in_flight = 0;
+        self.streaming = false;
+        self.cancelling = false;
+        self.working_since = None;
+        self.esc_armed_at = None;
+    }
+
+    /// Tools cut off by an interrupt never report back, so their spinners must be stopped here.
+    fn fail_running_tools(&mut self) {
+        for t in &mut self.tool_calls {
+            if matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress) {
+                t.status = ToolStatus::Failed;
+            }
+        }
+    }
+
+    pub fn esc_armed(&self) -> bool {
+        self.esc_armed_at
+            .is_some_and(|t| t.elapsed() < DOUBLE_ESC_WINDOW)
+    }
+
+    /// What agy is doing right now, for the pulse in the chat.
+    pub fn activity_label(&self) -> &'static str {
+        if self.cancelling {
+            return "Stopping";
+        }
+        if self
+            .tool_calls
+            .iter()
+            .any(|t| matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress))
+        {
+            return "Running tool";
+        }
+        match self.turns.last() {
+            Some(Turn::Assistant {
+                thinking_started_at: Some(_),
+                ..
+            }) => "Thinking",
+            Some(Turn::Assistant { text, .. }) if !text.is_empty() => "Writing",
+            _ => "Working",
+        }
     }
 
     pub fn handle_backend_event(&mut self, ev: BackendEvent) {
@@ -1124,21 +1215,35 @@ impl AppState {
                 self.modal = ActiveModal::PermissionPrompt;
                 self.picker_selected = 0;
             }
-            BackendEvent::PromptFinished { result, .. } => {
-                self.streaming = false;
-                if let Some(Turn::Assistant {
-                    streaming,
-                    thinking_started_at,
-                    thinking_duration_ms,
-                    ..
-                }) = self.turns.last_mut()
-                {
-                    *streaming = false;
-                    if let Some(started) = thinking_started_at.take() {
-                        *thinking_duration_ms = started.elapsed().as_millis() as u64;
+            BackendEvent::PromptFinished { session_id, result } => {
+                if self.session_id.as_ref().is_some_and(|s| *s != session_id) {
+                    return; // left over from a session the user already switched away from
+                }
+                let interrupted = match &result {
+                    Ok(res) => res.stop_reason.as_deref() == Some("cancelled"),
+                    Err(_) => self.cancelling,
+                };
+                self.end_prompt();
+                for turn in &mut self.turns {
+                    if let Turn::Assistant {
+                        streaming,
+                        thinking_started_at,
+                        thinking_duration_ms,
+                        ..
+                    } = turn
+                    {
+                        *streaming = false;
+                        if let Some(started) = thinking_started_at.take() {
+                            *thinking_duration_ms = started.elapsed().as_millis() as u64;
+                        }
                     }
                 }
+                if interrupted {
+                    self.fail_running_tools();
+                    self.set_toast("Interrupted");
+                }
                 match result {
+                    Err(_) if interrupted => {}
                     Ok(res) => {
                         if let Some(u) = res.usage {
                             self.total_input_tokens = self.total_input_tokens.max(u.input_tokens);
@@ -1170,7 +1275,8 @@ impl AppState {
                 }
             }
             BackendEvent::Disconnected(msg) => {
-                self.streaming = false;
+                self.stop_working();
+                self.fail_running_tools();
                 self.set_toast(msg);
             }
         }
@@ -1463,6 +1569,11 @@ impl AppState {
                 is_local: true,
             },
             SlashCommandItem {
+                name: "vim".to_string(),
+                description: "Turn vim keybindings on or off".to_string(),
+                is_local: true,
+            },
+            SlashCommandItem {
                 name: "help".to_string(),
                 description: "Show keybindings & shortcuts".to_string(),
                 is_local: true,
@@ -1528,7 +1639,39 @@ impl AppState {
             .filter_map(|item| fuzzy_score(q, &item.name).map(|sc| (sc, item)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-        scored.into_iter().take(10).map(|(_, item)| item).collect()
+        scored.into_iter().map(|(_, item)| item).collect()
+    }
+
+    pub fn filtered_popup_files(&self) -> Vec<&str> {
+        fuzzy_filter(
+            &self.composer.file_popup.query,
+            &self.workspace_files,
+            MAX_POPUP_FILES,
+        )
+    }
+
+    /// The open autocomplete popup and its number of entries.
+    pub fn active_popup(&mut self) -> Option<(&mut PopupState, usize)> {
+        if self.composer.file_popup.active {
+            let total = self.filtered_popup_files().len();
+            Some((&mut self.composer.file_popup, total))
+        } else if self.composer.cmd_popup.active {
+            let total = self.filtered_slash_commands().len();
+            Some((&mut self.composer.cmd_popup, total))
+        } else {
+            None
+        }
+    }
+
+    pub fn toggle_vim_mode(&mut self) {
+        self.config.ui.vim_mode = !self.config.ui.vim_mode;
+        self.composer.vim = VimState::default();
+        self.save_config();
+        self.set_toast(if self.config.ui.vim_mode {
+            "Vim mode on · Esc for NORMAL"
+        } else {
+            "Vim mode off"
+        });
     }
 
     pub fn filtered_sessions(&self) -> Vec<&SessionSummary> {
