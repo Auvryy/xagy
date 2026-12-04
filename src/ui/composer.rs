@@ -44,10 +44,15 @@ pub enum SlashHighlight {
     Valid,
     Partial,
     Typo,
+    /// Part of a `!command`.
+    Shell,
 }
 
 pub fn style_composer_line(app: &AppState, row_idx: usize, line: &str) -> Vec<SlashHighlight> {
     let chars: Vec<char> = line.chars().collect();
+    if app.typing_shell_command() {
+        return vec![SlashHighlight::Shell; chars.len()];
+    }
     let mut kinds = vec![SlashHighlight::Normal; chars.len()];
     let mut i = 0usize;
     while i < chars.len() {
@@ -212,9 +217,7 @@ pub fn render_composer(
         let room = end.saturating_sub(area.x + 6);
         let text = format!(" {} ", display_path(&app.shell_cwd, room as usize));
         let style = if shell {
-            Style::default()
-                .fg(p.accent_primary)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(p.fg_muted)
         };
@@ -289,7 +292,9 @@ pub fn render_composer(
                 let mut spans = vec![Span::styled(
                     prefix.to_string(),
                     Style::default()
-                        .fg(if is_focused {
+                        .fg(if shell {
+                            p.warning
+                        } else if is_focused {
                             p.accent_primary
                         } else {
                             p.fg_dim
@@ -311,6 +316,7 @@ pub fn render_composer(
                         .fg(p.success)
                         .bg(bg)
                         .add_modifier(Modifier::BOLD),
+                    SlashHighlight::Shell => Style::default().fg(p.warning).bg(bg),
                     SlashHighlight::Partial => Style::default()
                         .fg(p.warning)
                         .bg(bg)

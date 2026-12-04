@@ -2364,8 +2364,11 @@ impl AppState {
                             let mark = if i + j == 0 { "! " } else { "  " };
                             self.rendered_lines.push(Line::from(vec![
                                 Span::styled("┃ ", accent),
-                                Span::styled(mark, accent.add_modifier(Modifier::BOLD)),
-                                Span::styled(part, Style::default().fg(self.palette.fg_primary)),
+                                Span::styled(
+                                    mark,
+                                    accent.fg(self.palette.warning).add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(part, Style::default().fg(self.palette.warning)),
                             ]));
                         }
                     }

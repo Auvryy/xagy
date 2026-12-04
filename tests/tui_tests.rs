@@ -2494,3 +2494,26 @@ async fn favorites_are_on_top_of_the_session_list() {
     click(&mut app, &backend, rows.x + 20, rows.y + 1).await;
     assert_eq!(app.modal, ActiveModal::None);
 }
+
+#[tokio::test]
+async fn shell_commands_have_their_own_color_in_the_prompt() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    app.focus = Focus::Composer;
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    for (text, shell) in [("!ls /usr/bin", true), ("ls usr", false)] {
+        app.composer.clear();
+        app.composer.insert_str(text);
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let (x, y) = (app.composer_rect.x + 4, app.composer_rect.y + 1);
+        let want = if shell {
+            app.palette.warning
+        } else {
+            app.palette.fg_primary
+        };
+        for (i, ch) in text.chars().enumerate().filter(|(_, c)| *c != ' ') {
+            let cell = &buf[(x + i as u16, y)];
+            assert_eq!((cell.symbol(), cell.fg), (ch.to_string().as_str(), want));
+        }
+    }
+}
