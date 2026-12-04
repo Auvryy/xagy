@@ -27,19 +27,56 @@
 
 ## Install
 
-You need [Rust](https://rustup.rs) and a working, signed-in `agy`.
+xagy works on Linux, macOS and Windows. It needs [agy](https://antigravity.google/docs/cli/install), and [Rust](https://rustup.rs) to build it.
+
+**Linux and macOS**
 
 ```bash
-cargo install --git https://github.com/Auvryy/xagy
+git clone https://github.com/Auvryy/xagy
+cd xagy
+./install.sh
 ```
+
+**Windows** (PowerShell)
+
+```powershell
+git clone https://github.com/Auvryy/xagy
+cd xagy
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Then open a terminal in your project and type:
+
+```bash
+xagy
+```
+
+If you are not signed in to agy yet, xagy helps you do that first.
+
+### Update
+
+```bash
+cd xagy
+git pull
+./install.sh   # Windows: powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+To uninstall, delete `~/.local/bin/xagy`, or `%LOCALAPPDATA%\Programs\xagy` on Windows.
 
 ## Start
 
 ```bash
-xagy          # open in the current folder
-xagy --demo   # try it without agy
-xagy --help   # all options
+xagy              # open in the current folder
+xagy -c           # continue the last conversation here
+xagy --demo       # try it without agy
+xagy doctor       # check for problems and how to fix them
+xagy login        # sign in, or switch account
+xagy --help       # all options
 ```
+
+## Coming from agy
+
+Commands, settings, skills and past conversations from `agy` are available here too. What only works on agy's own screen opens there, in the same conversation, and `/exit` brings you back. See the [full list of agy features](docs/agy-features.md).
 
 ## Essential keys
 
@@ -55,6 +92,9 @@ xagy --help   # all options
 | `Alt+1` / `Alt+2` | Show or hide Thinking / Live Activity |
 | `Ctrl+P` | Resume a past conversation |
 | `Alt+M` | Choose the model |
+| `Alt+S` | Settings of agy and xagy |
+| `Alt+E` | Write the prompt in your editor |
+| `!command` | Run a shell command and share the output with agy |
 | `Ctrl+V` | Attach an image from the clipboard |
 | `Ctrl+Y` | Copy the latest code block |
 | `Ctrl+C` | Interrupt, or quit when idle |
@@ -63,6 +103,8 @@ Type `/help` inside the app for the full list.
 
 ## Documentation
 
+- [agy features in xagy](docs/agy-features.md)
+- [Troubleshooting](docs/troubleshooting.md)
 - [Keybindings and vim mode](docs/keybindings.md)
 - [Configuration and themes](docs/configuration.md)
 - [Architecture and development](docs/architecture.md)

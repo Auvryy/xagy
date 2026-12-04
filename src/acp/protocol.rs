@@ -1,5 +1,23 @@
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+/// Read a list, skipping entries of a shape this version does not know. A newer agy can then add
+/// things without breaking the rest of the message.
+fn lenient_vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    let items = Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
+/// agy answers with this error until the user signs in.
+pub fn is_sign_in_error(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("authentication required")
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,8 +34,32 @@ pub struct InitializeResult {
     pub agent_info: Option<AgentInfo>,
     #[serde(default)]
     pub agent_capabilities: Value,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub auth_methods: Vec<AuthMethod>,
+}
+
+impl InitializeResult {
+    /// Whether the agent lists a session capability such as `fork`.
+    pub fn can(&self, capability: &str) -> bool {
+        self.agent_capabilities
+            .get("sessionCapabilities")
+            .and_then(|c| c.get(capability))
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+    }
+}
+
+/// A way to sign in, as offered by the agent.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AuthMethod {
+    pub id: String,
+    pub name: String,
     #[serde(default)]
-    pub auth_methods: Vec<Value>,
+    pub description: Option<String>,
+    /// `terminal`: run the agent with `args` in a terminal. Otherwise send `authenticate`.
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -35,7 +77,7 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionListResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub sessions: Vec<SessionSummary>,
 }
 
@@ -49,7 +91,7 @@ pub struct ModelInfo {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsState {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub available_models: Vec<ModelInfo>,
     #[serde(default)]
     pub current_model_id: Option<String>,
@@ -69,7 +111,7 @@ pub struct ModeInfo {
 pub struct ModesState {
     #[serde(default)]
     pub current_mode_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub available_modes: Vec<ModeInfo>,
 }
 
@@ -89,7 +131,7 @@ pub struct ConfigOption {
     pub category: Option<String>,
     #[serde(default)]
     pub current_value: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub options: Vec<ConfigOptionChoice>,
 }
 
@@ -101,7 +143,7 @@ pub struct SessionStateInit {
     pub models: Option<ModelsState>,
     #[serde(default)]
     pub modes: Option<ModesState>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub config_options: Vec<ConfigOption>,
 }
 
@@ -185,13 +227,13 @@ pub struct ToolCallData {
     pub kind: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub locations: Vec<ToolLocation>,
     #[serde(default)]
     pub raw_input: Option<Value>,
     #[serde(default)]
     pub raw_output: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub content: Vec<ToolContentBlock>,
 }
 
@@ -219,12 +261,12 @@ pub enum SessionUpdate {
     ToolCallUpdate(ToolCallData),
     #[serde(rename_all = "camelCase")]
     AvailableCommandsUpdate {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "lenient_vec")]
         available_commands: Vec<AvailableCommand>,
     },
     #[serde(rename_all = "camelCase")]
     ConfigOptionUpdate {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "lenient_vec")]
         config_options: Vec<ConfigOption>,
     },
     SessionInfoUpdate {
@@ -268,7 +310,7 @@ pub struct PermissionRequestParams {
     pub session_id: String,
     #[serde(default)]
     pub tool_call: Option<ToolCallData>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_vec")]
     pub options: Vec<PermissionOption>,
 }
 
@@ -278,6 +320,120 @@ pub struct PermissionRequest {
     pub session_id: String,
     pub tool_call: Option<ToolCallData>,
     pub options: Vec<PermissionOption>,
+}
+
+/// A question or form from the agent (`elicitation/create`).
+#[derive(Debug, Clone)]
+pub struct QuestionRequest {
+    pub rpc_id: Value,
+    pub session_id: String,
+    pub message: String,
+    pub fields: Vec<QuestionField>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuestionField {
+    pub key: String,
+    pub title: String,
+    pub required: bool,
+    /// Answer value and label. Empty for a field the user types into.
+    pub choices: Vec<(Value, String)>,
+    pub multiple: bool,
+    pub number: bool,
+    /// Field that takes a typed answer instead of one of the choices.
+    pub other_key: Option<String>,
+    pub default: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuestionAnswer {
+    Accept(serde_json::Map<String, Value>),
+    Cancel,
+}
+
+impl QuestionRequest {
+    pub fn parse(rpc_id: Value, params: &Value) -> Option<Self> {
+        if params
+            .get("mode")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m != "form")
+        {
+            return None;
+        }
+        let schema = params.get("requestedSchema")?;
+        let props = schema.get("properties")?.as_object()?;
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+
+        let mut fields: Vec<QuestionField> = Vec::new();
+        for (key, spec) in props {
+            if key
+                .strip_suffix("_other")
+                .is_some_and(|base| props.contains_key(base))
+            {
+                continue;
+            }
+            let kind = spec.get("type").and_then(Value::as_str).unwrap_or("string");
+            let source = if kind == "array" {
+                spec.get("items").unwrap_or(&Value::Null)
+            } else {
+                spec
+            };
+            let mut choices: Vec<(Value, String)> = Vec::new();
+            if let Some(list) = ["oneOf", "anyOf"]
+                .iter()
+                .find_map(|k| source.get(k).and_then(Value::as_array))
+            {
+                for o in list {
+                    if let Some(value) = o.get("const") {
+                        let label = text(o, "title").unwrap_or_else(|| plain(value));
+                        choices.push((value.clone(), label));
+                    }
+                }
+            } else if let Some(list) = source.get("enum").and_then(Value::as_array) {
+                let names = source.get("enumNames").and_then(Value::as_array);
+                for (i, value) in list.iter().enumerate() {
+                    let label = names
+                        .and_then(|n| n.get(i))
+                        .map_or_else(|| plain(value), plain);
+                    choices.push((value.clone(), label));
+                }
+            } else if kind == "boolean" {
+                choices = vec![
+                    (Value::Bool(true), "Yes".to_string()),
+                    (Value::Bool(false), "No".to_string()),
+                ];
+            }
+            let other = format!("{key}_other");
+            fields.push(QuestionField {
+                title: text(spec, "title")
+                    .or_else(|| text(spec, "description"))
+                    .unwrap_or_else(|| key.clone()),
+                required: required.contains(&key.as_str()),
+                multiple: kind == "array",
+                number: matches!(kind, "number" | "integer"),
+                other_key: props.contains_key(&other).then_some(other),
+                default: spec.get("default").cloned(),
+                choices,
+                key: key.clone(),
+            });
+        }
+        Some(Self {
+            rpc_id,
+            session_id: text(params, "sessionId").unwrap_or_default(),
+            message: text(params, "message").unwrap_or_default(),
+            fields,
+        })
+    }
+}
+
+/// A JSON value without quotes around strings.
+pub fn plain(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,5 +503,48 @@ mod tests {
                 size: 1048576
             }
         ));
+    }
+
+    #[test]
+    fn unknown_shapes_do_not_break_a_message() {
+        let init: SessionStateInit = serde_json::from_value(serde_json::json!({
+            "sessionId": "s",
+            "models": { "availableModels": [{ "modelId": "a", "name": "A" }, { "new": 1 }] },
+            "configOptions": [
+                { "id": "fast", "name": "Fast", "type": "boolean", "currentValue": true },
+                { "id": "mode", "name": "Mode", "currentValue": "plan", "options": null }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(init.models.unwrap().available_models.len(), 1);
+        assert_eq!(init.config_options.len(), 1);
+        assert_eq!(init.config_options[0].id, "mode");
+    }
+
+    #[test]
+    fn parses_agent_questions() {
+        // Captured from agy 1.5.23, plus the other field types ACP allows
+        let q = QuestionRequest::parse(
+            serde_json::json!("1"),
+            &serde_json::json!({
+                "sessionId": "s", "mode": "form", "message": "The agent has a question.",
+                "requestedSchema": { "type": "object", "required": ["n"], "properties": {
+                    "q1": { "type": "string", "title": "Tea or coffee?", "oneOf": [
+                        { "const": "1", "title": "Tea" }, { "const": "2", "title": "Coffee" }] },
+                    "q1_other": { "type": "string", "title": "Other" },
+                    "many": { "type": "array", "items": { "enum": ["a", "b"] } },
+                    "ok": { "type": "boolean", "title": "Sure?" },
+                    "n": { "type": "integer", "title": "How many?" }
+                } }
+            }),
+        )
+        .unwrap();
+        let by = |k: &str| q.fields.iter().find(|f| f.key == k).unwrap();
+        assert_eq!(q.fields.len(), 4);
+        assert_eq!(by("q1").choices[1].1, "Coffee");
+        assert_eq!(by("q1").other_key.as_deref(), Some("q1_other"));
+        assert!(by("many").multiple && by("many").choices.len() == 2);
+        assert_eq!(by("ok").choices.len(), 2);
+        assert!(by("n").required && by("n").number && by("n").choices.is_empty());
     }
 }

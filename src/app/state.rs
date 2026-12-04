@@ -6,15 +6,19 @@ use ratatui::text::Line;
 
 use crate::acp::backend::BackendEvent;
 use crate::acp::protocol::{
-    AvailableCommand, ConfigOption, ModeInfo, ModelInfo, PermissionRequest, SessionStateInit,
-    SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
+    AvailableCommand, ConfigOption, ModeInfo, ModelInfo, PermissionRequest, QuestionRequest,
+    SessionStateInit, SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
+    is_sign_in_error,
 };
-use crate::app::agy_data::{AgySettingsState, UsageData, fetch_agy_usage, load_agy_settings};
+use crate::app::agy_data::{UsageData, fetch_agy_usage};
+use crate::app::agy_settings::{AgySettings, schema_cache_path};
+use crate::app::commands::{COMMANDS, CommandKind};
 use crate::app::files::{fuzzy_filter, fuzzy_score};
 use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
     find_active_position, group_models, load_agy_orchestrator_settings, xagy_last_model_path,
 };
+use crate::app::question::QuestionState;
 use crate::app::vim::VimState;
 use crate::config::{
     Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, VisualizerMode, WatcherSource,
@@ -24,6 +28,8 @@ use crate::markdown::{CodeBlock, render_markdown};
 use crate::theme::ThemePalette;
 use crate::ui::clipboard::ImageAttachment;
 use crate::visualizer::{StreamKind, VisualizerEngine};
+
+const BTW_TITLE: &str = "Side question";
 
 /// Most files offered by the `@file` popup at once (it scrolls).
 const MAX_POPUP_FILES: usize = 100;
@@ -98,6 +104,49 @@ pub enum SidebarTab {
 pub enum UiAsyncEvent {
     UsageLoaded(Result<UsageData, String>),
     InfoLoaded { title: String, content: String },
+    ShellDone { output: String, ok: bool },
+    SettingsListRefreshed(Result<(), String>),
+}
+
+/// Work that needs the terminal for itself, or a new connection to agy. The event loop does it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    /// Open the conversation in agy, to use the named command there.
+    OpenAgy(Option<String>),
+    Login,
+    Logout,
+    Doctor,
+    UpdateAgy,
+    Reconnect,
+    Edit(std::path::PathBuf),
+    EditPrompt,
+}
+
+/// A yes or no question from xagy. Enter runs `job`.
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    pub title: String,
+    pub lines: Vec<String>,
+    /// What Enter does, for the hint.
+    pub action: String,
+    pub job: Job,
+    /// Prompt that `s` sends as it is instead.
+    pub text: Option<String>,
+}
+
+/// `/btw`: a question answered in a copy of the conversation.
+#[derive(Debug, Clone)]
+pub struct Btw {
+    pub session_id: String,
+    pub question: String,
+    pub answer: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum AgentRequest {
+    Permission(Box<PermissionRequest>),
+    Question(QuestionRequest),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +162,8 @@ pub enum ActiveModal {
     UsageModal,
     SettingsModal,
     InfoModal,
+    Question,
+    Confirm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +289,14 @@ pub enum Turn {
     },
     /// The user stopped agy here.
     Interrupted,
+    /// `!command` run by the user. No output yet while it runs.
+    Shell {
+        command: String,
+        output: Option<String>,
+        ok: bool,
+    },
+    /// A message from xagy itself.
+    Notice(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -469,6 +528,27 @@ impl ComposerState {
     }
 }
 
+/// Break a line into parts that fit the width, at spaces where possible.
+pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out = Vec::new();
+    let mut rest: Vec<char> = line.chars().collect();
+    while rest.len() > width {
+        let cut = rest[..=width]
+            .iter()
+            .rposition(|c| *c == ' ')
+            .filter(|&i| i > width / 2)
+            .unwrap_or(width);
+        out.push(rest[..cut].iter().collect());
+        rest.drain(..cut);
+        if rest.first() == Some(&' ') {
+            rest.remove(0);
+        }
+    }
+    out.push(rest.into_iter().collect());
+    out
+}
+
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
@@ -598,7 +678,29 @@ pub struct AppState {
     pub usage_data: Option<UsageData>,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
-    pub agy_settings: AgySettingsState,
+    pub agy_settings: AgySettings,
+    pub settings_schema_path: Option<std::path::PathBuf>,
+    pub job: Option<Job>,
+    pub confirm: Option<Confirm>,
+    pub question: Option<QuestionState>,
+    /// Requests from agy that arrived while another one was on screen.
+    pub waiting_requests: std::collections::VecDeque<AgentRequest>,
+    pub btw: Option<Btw>,
+    pub finished_btw: Option<String>,
+    /// Prompts held until agy is done (agy's `queuedMessages` setting).
+    pub queued: Vec<String>,
+    pub shell_running: bool,
+    /// Output of `!commands`, added to the next prompt.
+    pub shell_context: String,
+    pub extra_dirs: Vec<String>,
+    /// Mode given on the command line.
+    pub start_mode: Option<String>,
+    /// agy stopped. Holds the reason.
+    pub agent_lost: Option<String>,
+    /// Whether the terminal window has focus, if the terminal tells.
+    pub focused: Option<bool>,
+    /// Desktop notification to send.
+    pub notify: Option<String>,
     pub settings_selected: usize,
     pub help_scroll: usize,
     /// Rows of the open `/command` or `@file` popup, for mouse clicks.
@@ -608,6 +710,8 @@ pub struct AppState {
     pub info_modal_title: String,
     pub info_modal_lines: Vec<String>,
     pub info_modal_scroll: usize,
+    /// Lines of the open info dialog after wrapping.
+    pub info_modal_rows: usize,
     pub kitty_graphics: bool,
     pub kitty_placements: Vec<KittyImagePlacement>,
     pub conv_image_slots: Vec<ConvImageSlot>,
@@ -723,7 +827,25 @@ impl AppState {
             usage_data: None,
             usage_loading: false,
             usage_error: None,
-            agy_settings: load_agy_settings(),
+            agy_settings: AgySettings::load(
+                agy_settings_path().as_deref(),
+                schema_cache_path().as_deref(),
+            ),
+            settings_schema_path: schema_cache_path(),
+            job: None,
+            confirm: None,
+            question: None,
+            waiting_requests: std::collections::VecDeque::new(),
+            btw: None,
+            finished_btw: None,
+            queued: Vec::new(),
+            shell_running: false,
+            shell_context: String::new(),
+            extra_dirs: Vec::new(),
+            start_mode: None,
+            agent_lost: None,
+            focused: None,
+            notify: None,
             settings_selected: 0,
             help_scroll: 0,
             popup_rows_rect: None,
@@ -731,6 +853,7 @@ impl AppState {
             info_modal_title: String::new(),
             info_modal_lines: Vec::new(),
             info_modal_scroll: 0,
+            info_modal_rows: 0,
             kitty_graphics: false,
             kitty_placements: Vec::new(),
             conv_image_slots: Vec::new(),
@@ -756,6 +879,132 @@ impl AppState {
         self.toast = Some(Toast {
             message: msg.into(),
             expires_at: Instant::now() + std::time::Duration::from_secs(3),
+        });
+    }
+
+    pub fn ask(&mut self, confirm: Confirm) {
+        self.confirm = Some(confirm);
+        self.modal = ActiveModal::Confirm;
+    }
+
+    pub fn ask_to_sign_in(&mut self) {
+        self.ask(Confirm {
+            title: "You are signed out".to_string(),
+            lines: vec!["agy needs you to sign in before it can answer.".to_string()],
+            action: "sign in".to_string(),
+            job: Job::Login,
+            text: None,
+        });
+    }
+
+    pub fn open_info(&mut self, title: &str, lines: Vec<String>) {
+        self.info_modal_title = title.to_string();
+        self.info_modal_lines = lines;
+        if self.info_modal_lines.is_empty() {
+            self.info_modal_lines.push("Nothing to show".to_string());
+        }
+        self.info_modal_scroll = 0;
+        self.modal = ActiveModal::InfoModal;
+    }
+
+    /// Show the latest side question, or update it if it is already open.
+    pub fn show_btw(&mut self) {
+        let Some(b) = &self.btw else { return };
+        let mut lines = vec![format!("› {}", b.question), String::new()];
+        lines.extend(b.answer.lines().map(str::to_string));
+        if !b.done {
+            lines.push("Thinking…".to_string());
+        }
+        let scroll = self.info_modal_scroll;
+        let open = self.modal == ActiveModal::InfoModal && self.info_modal_title == BTW_TITLE;
+        self.open_info(BTW_TITLE, lines);
+        if open {
+            self.info_modal_scroll = scroll;
+        }
+    }
+
+    fn refresh_open_btw(&mut self) {
+        if self.modal == ActiveModal::InfoModal && self.info_modal_title == BTW_TITLE {
+            self.show_btw();
+        }
+    }
+
+    /// Show a request from agy, or keep it until the one on screen is answered.
+    fn receive_request(&mut self, req: AgentRequest) {
+        if matches!(
+            self.modal,
+            ActiveModal::PermissionPrompt | ActiveModal::Question
+        ) {
+            self.waiting_requests.push_back(req);
+            return;
+        }
+        if self.modal == ActiveModal::ThemePicker {
+            self.cancel_theme_picker();
+        }
+        match req {
+            AgentRequest::Permission(p) => {
+                self.pending_permission = Some(*p);
+                self.modal = ActiveModal::PermissionPrompt;
+                self.picker_selected = 0;
+            }
+            AgentRequest::Question(q) => {
+                self.question = Some(QuestionState::new(q));
+                self.modal = ActiveModal::Question;
+            }
+        }
+        self.notify_user("agy needs an answer");
+    }
+
+    /// The request on screen was answered: close it and show the next one.
+    pub fn request_answered(&mut self) {
+        self.pending_permission = None;
+        self.question = None;
+        self.modal = ActiveModal::None;
+        if let Some(next) = self.waiting_requests.pop_front() {
+            self.receive_request(next);
+        }
+    }
+
+    /// agy no longer waits for answers after an interrupt or a crash.
+    fn drop_requests(&mut self) {
+        self.waiting_requests.clear();
+        if matches!(
+            self.modal,
+            ActiveModal::PermissionPrompt | ActiveModal::Question
+        ) {
+            self.request_answered();
+        }
+    }
+
+    fn notify_user(&mut self, message: &str) {
+        if self.agy_settings.is_on("notifications") && self.focused != Some(true) {
+            self.notify = Some(message.to_string());
+        }
+    }
+
+    pub fn reload_agy_settings(&mut self) {
+        if let Some(path) = &self.orch_settings_path {
+            self.agy_settings = AgySettings::load(Some(path), self.settings_schema_path.as_deref());
+        }
+    }
+
+    pub fn toggle_all_thinking(&mut self) {
+        let expand = !self.config.ui.expand_thinking_by_default;
+        self.config.ui.expand_thinking_by_default = expand;
+        for turn in &mut self.turns {
+            if let Turn::Assistant {
+                thinking_expanded, ..
+            } = turn
+            {
+                *thinking_expanded = expand;
+            }
+        }
+        self.save_config();
+        self.render_dirty = true;
+        self.set_toast(if expand {
+            "Thinking is shown in the chat"
+        } else {
+            "Thinking is collapsed"
         });
     }
 
@@ -1024,7 +1273,7 @@ impl AppState {
         }
         self.model_picker_scroll = 0;
         self.model_picker_focus = ModelPickerFocus::List;
-        self.orch_config = load_agy_orchestrator_settings();
+        self.orch_config = load_agy_orchestrator_settings(self.orch_settings_path.as_deref());
         self.modal = ActiveModal::ModelPicker;
     }
 
@@ -1153,13 +1402,49 @@ impl AppState {
                 }
             }
             UiAsyncEvent::InfoLoaded { title, content } => {
-                self.info_modal_title = title;
+                if self.modal != ActiveModal::InfoModal || self.info_modal_title != title {
+                    return; // closed before it was loaded
+                }
                 self.info_modal_lines = content.lines().map(str::to_string).collect();
                 if self.info_modal_lines.is_empty() {
                     self.info_modal_lines.push("(empty output)".to_string());
                 }
                 self.info_modal_scroll = 0;
             }
+            UiAsyncEvent::ShellDone {
+                output: text,
+                ok: success,
+            } => {
+                self.shell_running = false;
+                for turn in self.turns.iter_mut().rev() {
+                    if let Turn::Shell {
+                        command,
+                        output,
+                        ok,
+                    } = turn
+                        && output.is_none()
+                    {
+                        let shared = truncate_tail(&text, 8000);
+                        self.shell_context.push_str(&format!(
+                            "I ran `{command}`. Output:\n```\n{shared}\n```\n\n"
+                        ));
+                        *output = Some(text);
+                        *ok = success;
+                        break;
+                    }
+                }
+                self.render_dirty = true;
+            }
+            UiAsyncEvent::SettingsListRefreshed(res) => match res {
+                Ok(()) => {
+                    self.reload_agy_settings();
+                    self.set_toast(format!(
+                        "{} agy settings, up to date",
+                        self.agy_settings.specs.len()
+                    ));
+                }
+                Err(e) => self.set_toast(format!("Could not refresh: {e}")),
+            },
         }
     }
 
@@ -1293,13 +1578,32 @@ impl AppState {
 
     pub fn handle_backend_event(&mut self, ev: BackendEvent) {
         match ev {
-            BackendEvent::SessionUpdate { update, .. } => self.apply_session_update(update),
+            BackendEvent::SessionUpdate { session_id, update } => {
+                if let Some(b) = self.btw.as_mut().filter(|b| b.session_id == session_id) {
+                    if let SessionUpdate::AgentMessageChunk { content } = update {
+                        b.answer.push_str(&content.text);
+                        self.refresh_open_btw();
+                    }
+                } else if self.session_id.as_ref().is_none_or(|s| *s == session_id) {
+                    self.apply_session_update(update);
+                }
+            }
             BackendEvent::PermissionRequested(req) => {
-                self.pending_permission = Some(req);
-                self.modal = ActiveModal::PermissionPrompt;
-                self.picker_selected = 0;
+                self.receive_request(AgentRequest::Permission(Box::new(req)));
+            }
+            BackendEvent::QuestionAsked(req) => {
+                self.receive_request(AgentRequest::Question(req));
             }
             BackendEvent::PromptFinished { session_id, result } => {
+                if let Some(b) = self.btw.as_mut().filter(|b| b.session_id == session_id) {
+                    b.done = true;
+                    if let Err(e) = result {
+                        b.answer.push_str(&format!("\nError: {e}"));
+                    }
+                    self.finished_btw = Some(session_id);
+                    self.refresh_open_btw();
+                    return;
+                }
                 if self.session_id.as_ref().is_some_and(|s| *s != session_id) {
                     return; // left over from a session the user already switched away from
                 }
@@ -1324,7 +1628,18 @@ impl AppState {
                 }
                 if interrupted {
                     self.fail_running_tools();
+                    self.drop_requests();
                     self.turns.push(Turn::Interrupted);
+                    // Held prompts go back to the editor instead of starting agy again
+                    if !self.queued.is_empty() {
+                        let mut text = std::mem::take(&mut self.queued);
+                        if self.composer.has_text() {
+                            text.push(self.composer.text());
+                        }
+                        self.composer.set_text(&text.join("\n\n"));
+                    }
+                } else if self.prompts_in_flight == 0 {
+                    self.notify_user("agy is done");
                 }
                 match result {
                     Err(_) if interrupted => {}
@@ -1335,8 +1650,11 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        self.last_error = Some(e.clone());
-                        self.set_toast(format!("Error: {e}"));
+                        if is_sign_in_error(&e) {
+                            self.ask_to_sign_in();
+                        } else if self.agent_lost.is_none() {
+                            self.turns.push(Turn::Notice(format!("Error: {e}")));
+                        }
                     }
                 }
                 if !self.usage_loading
@@ -1361,7 +1679,16 @@ impl AppState {
             BackendEvent::Disconnected(msg) => {
                 self.stop_working();
                 self.fail_running_tools();
-                self.set_toast(msg);
+                self.drop_requests();
+                self.btw = None;
+                let mut text = format!("{msg}. Press Enter to restart it, or type /doctor.");
+                if let Some(e) = self.last_error.take() {
+                    text.push_str(&format!("\n{e}"));
+                }
+                self.turns.push(Turn::Notice(text));
+                self.agent_lost = Some(msg);
+                self.conv_follow_tail = true;
+                self.render_dirty = true;
             }
         }
     }
@@ -1473,7 +1800,12 @@ impl AppState {
     }
 
     fn upsert_tool_call(&mut self, tc: ToolCallData) {
+        let known = self.tool_index.get(&tc.tool_call_id).copied();
         let status = match tc.status.as_deref() {
+            // An update without a status only adds details
+            None if known.is_some() => {
+                known.map_or(ToolStatus::InProgress, |i| self.tool_calls[i].status)
+            }
             Some("completed") => ToolStatus::Completed,
             Some("failed") | Some("error") => ToolStatus::Failed,
             Some("pending") => ToolStatus::Pending,
@@ -1596,78 +1928,17 @@ impl AppState {
     }
 
     pub fn all_slash_commands(&self) -> Vec<SlashCommandItem> {
-        let mut items = vec![
-            SlashCommandItem {
-                name: "usage".to_string(),
-                description: "Show session token usage & agy account quota (Alt+U)".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "settings".to_string(),
-                description: "Edit agy settings.json & xagy preferences (Alt+S)".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "mcp".to_string(),
-                description: "List configured MCP servers".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "plugins".to_string(),
-                description: "List installed agy plugins".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "resume".to_string(),
-                description: "Resume a past agy conversation (Ctrl+P)".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "model".to_string(),
-                description: "Switch AI model, quality & Orchestrator tier (Alt+M)".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "mode".to_string(),
-                description: "Switch agent mode (Shift+Tab)".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "new".to_string(),
-                description: "Start a fresh ACP session".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "clear".to_string(),
-                description: "Clear & start a fresh session".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "theme".to_string(),
-                description: "Open Theme & Matugen/Caelestia Sync Picker (Alt+T)".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "glass".to_string(),
-                description: "Toggle glass transparency vs solid void".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "vim".to_string(),
-                description: "Turn vim keybindings on or off".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "help".to_string(),
-                description: "Show keybindings & shortcuts".to_string(),
-                is_local: true,
-            },
-            SlashCommandItem {
-                name: "quit".to_string(),
-                description: "Exit xagy".to_string(),
-                is_local: true,
-            },
-        ];
+        let local = |in_agy: bool| {
+            COMMANDS
+                .iter()
+                .filter(move |c| (c.kind == CommandKind::InAgy) == in_agy)
+                .map(|c| SlashCommandItem {
+                    name: c.name.to_string(),
+                    description: c.help.to_string(),
+                    is_local: true,
+                })
+        };
+        let mut items: Vec<SlashCommandItem> = local(false).collect();
         for cmd in &self.available_commands {
             if !items.iter().any(|i| i.name == cmd.name) {
                 items.push(SlashCommandItem {
@@ -1675,6 +1946,11 @@ impl AppState {
                     description: cmd.description.clone(),
                     is_local: false,
                 });
+            }
+        }
+        for item in local(true) {
+            if !items.iter().any(|i| i.name == item.name) {
+                items.push(item);
             }
         }
         items
@@ -1686,10 +1962,13 @@ impl AppState {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        for extra in [
-            "sessions", "config", "plugin", "exit", "goal", "plan", "compact", "learn", "boost",
-            "grill-me", "teamwork", "schedule", "browser", "swarm",
-        ] {
+        // agy sends its own list shortly after the start
+        let agy = [
+            "goal", "plan", "compact", "learn", "boost", "grill-me", "teamwork", "schedule",
+            "browser", "swarm",
+        ];
+        let aliases = COMMANDS.iter().flat_map(|c| c.aliases);
+        for extra in aliases.copied().chain(agy) {
             if !names.iter().any(|n| n.eq_ignore_ascii_case(extra)) {
                 names.push(extra.to_string());
             }
@@ -1911,6 +2190,56 @@ impl AppState {
                             .fg(self.palette.fg_dim)
                             .add_modifier(Modifier::ITALIC | Modifier::DIM),
                     )));
+                    self.rendered_lines.push(Line::default());
+                }
+                Turn::Notice(text) => {
+                    for line in text.lines() {
+                        for part in wrap_line(line, width.saturating_sub(4)) {
+                            self.rendered_lines.push(Line::from(Span::styled(
+                                format!("  {part}"),
+                                Style::default().fg(self.palette.warning),
+                            )));
+                        }
+                    }
+                    self.rendered_lines.push(Line::default());
+                }
+                Turn::Shell {
+                    command,
+                    output,
+                    ok,
+                } => {
+                    self.rendered_lines.push(Line::from(Span::styled(
+                        format!("  ! {command}"),
+                        Style::default()
+                            .fg(self.palette.accent_primary)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    let text = match output.as_deref() {
+                        None => "running…",
+                        Some("") if *ok => "(no output)",
+                        Some("") => "(failed without output)",
+                        Some(t) => t,
+                    };
+                    let color = if *ok {
+                        self.palette.fg_muted
+                    } else {
+                        self.palette.error
+                    };
+                    let total = text.lines().count();
+                    for line in text.lines().skip(total.saturating_sub(40)) {
+                        for part in wrap_line(line, width.saturating_sub(6)) {
+                            self.rendered_lines.push(Line::from(Span::styled(
+                                format!("    {part}"),
+                                Style::default().fg(color),
+                            )));
+                        }
+                    }
+                    if output.is_some() {
+                        self.rendered_lines.push(Line::from(Span::styled(
+                            "  ⎿ agy sees this with your next message",
+                            Style::default().fg(self.palette.fg_dim),
+                        )));
+                    }
                     self.rendered_lines.push(Line::default());
                 }
                 Turn::Assistant {

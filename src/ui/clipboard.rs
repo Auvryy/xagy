@@ -218,6 +218,17 @@ pub fn read_clipboard_image(next_id: usize) -> Result<ImageAttachment, String> {
         "image/bmp",
     ];
 
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Ok(img) = arboard::Clipboard::new().and_then(|mut c| c.get_image())
+        && let Some(rgba) =
+            image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+    {
+        let mut png = std::io::Cursor::new(Vec::new());
+        if rgba.write_to(&mut png, ImageFormat::Png).is_ok() {
+            return decode_image_attachment(next_id, png.into_inner(), Some("image/png"));
+        }
+    }
+
     // 1. Wayland (`wl-paste --list-types` -> `wl-paste --no-newline --type <mime>`)
     if let Ok(types_out) = Command::new("wl-paste").arg("--list-types").output()
         && types_out.status.success()
@@ -286,6 +297,12 @@ pub fn read_clipboard_image(next_id: usize) -> Result<ImageAttachment, String> {
 
 /// Read plain text from the system clipboard (`wl-paste`, `xclip`, `xsel`).
 pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
     for (cmd, args) in [
         ("wl-paste", &["--no-newline"][..]),
         ("xclip", &["-selection", "clipboard", "-o"][..]),
@@ -313,6 +330,13 @@ pub fn copy_to_clipboard(text: &str) {
     let _ = stdout.flush();
 
     let owned = text.to_string();
+    #[cfg(any(windows, target_os = "macos"))]
+    if arboard::Clipboard::new()
+        .and_then(|mut c| c.set_text(owned.clone()))
+        .is_ok()
+    {
+        return;
+    }
     std::thread::spawn(move || {
         for (cmd, args) in [
             ("wl-copy", &[][..]),

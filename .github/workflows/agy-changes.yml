@@ -1,0 +1,30 @@
+# Opens an issue when a new agy has settings or commands that xagy does not know yet.
+name: Check for agy changes
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 .github/agy-changes.py > report.md
+      - name: Open an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -s report.md ] || exit 0
+          title="agy has something new"
+          open=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue edit "$open" --body-file report.md
+          else
+            gh issue create --title "$title" --body-file report.md
+          fi

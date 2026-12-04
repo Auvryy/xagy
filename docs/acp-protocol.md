@@ -2,7 +2,7 @@
 
 xagy starts `agy acp --disable-telemetry` as a child process and speaks the Agent Client Protocol (ACP) with it: JSON-RPC 2.0 over stdin and stdout, one JSON object per line.
 
-The wire facts below were observed with **agy 1.5.22**. Other versions may differ. What xagy does with them comes from the code:
+The wire facts below were observed with **agy 1.5.23**. Other versions may differ. What xagy does with them comes from the code:
 
 | File | Role |
 | :--- | :--- |
@@ -29,27 +29,30 @@ The stdout reader looks at two fields:
 
 | `method` | `id` | Meaning | Handling |
 | :--- | :--- | :--- | :--- |
-| yes | yes | Request from agy | Only `session/request_permission` is handled |
+| yes | yes | Request from agy | `session/request_permission` and `elicitation/create` are handled. Others get the error `-32601`, so agy does not wait for an answer. |
 | yes | no | Notification | Only `session/update` is handled |
 | no | yes | Response | Matched to the waiting request by its numeric id |
 
-When stdout closes, all waiting requests fail and the app gets `BackendEvent::Disconnected`. xagy does not restart the process.
+When stdout closes, all waiting requests fail and the app gets `BackendEvent::Disconnected`. New requests fail at once. The app then offers to start agy again, which makes a new backend and loads the session.
 
 ## Methods xagy sends
 
 | Method | Params | When |
 | :--- | :--- | :--- |
 | `initialize` | See below | Once at startup |
-| `session/new` | `cwd`, `mcpServers: []` | Startup, `/new`, `/clear`, `Ctrl+N` in the session list |
-| `session/load` | `sessionId`, `cwd`, `mcpServers: []` | `--session`, or picking a session in the list |
+| `session/new` | `cwd`, `mcpServers: []` | Startup, `/new`, `/clear`, `Ctrl+N` in the session list. Also `additionalDirectories` if folders were added. |
+| `session/load` | `sessionId`, `cwd`, `mcpServers: []` | `--session`, `--continue`, picking a session in the list, reconnecting |
+| `session/resume` | Same as load | `/add-dir`. Reopens the session without replaying it. |
+| `session/fork` | Same as load | `/fork` and `/btw`. Returns a new `sessionId`. |
 | `session/list` | `cwd` | Opening the session list |
 | `session/prompt` | `sessionId`, `prompt` | Sending a prompt |
 | `session/cancel` | `sessionId` | Interrupting. This is a notification, so it has no `id` and no response. |
 | `session/set_model` | `sessionId`, `modelId` | Choosing a model, or restoring the last one in a new session |
 | `session/set_mode` | `sessionId`, `modeId` | `Shift+Tab` or `/mode` |
-| `session/close` | `sessionId` | Only in `--smoke-test` |
-
-`session/set_config_option` (`sessionId`, `configId`, `value`) is implemented in the backend, but nothing in the app calls it.
+| `session/set_config_option` | `sessionId`, `configId`, `value` | `/effort` |
+| `session/close` | `sessionId` | Before opening agy on the same conversation, `/add-dir`, after `/btw`, `--smoke-test` |
+| `authenticate` | `methodId` | `xagy login` |
+| `logout` | none | `xagy logout` |
 
 xagy sends an empty `mcpServers` list. MCP servers configured in agy are agy's own business.
 
@@ -64,16 +67,20 @@ xagy sends an empty `mcpServers` list. MCP servers configured in agy are agy's o
     "protocolVersion": 1,
     "clientCapabilities": {
       "fs": { "readTextFile": false, "writeTextFile": false },
-      "terminal": false
+      "terminal": false,
+      "auth": { "terminal": true },
+      "elicitation": { "form": {} }
     },
     "clientInfo": { "name": "xagy", "version": "0.1.0" }
   }
 }
 ```
 
-The client capabilities are all `false`: agy reads files, writes files and runs commands itself.
+`fs` and `terminal` are `false`: agy reads files, writes files and runs commands itself. `auth.terminal` makes agy offer its terminal login. Without `elicitation.form`, agy cannot ask questions.
 
-xagy uses `agentInfo.name` from the result. `--smoke-test` also prints `protocolVersion`. The capabilities and auth methods are parsed but not used, so log in with `agy` first.
+xagy uses `agentInfo.name` from the result. `--smoke-test` also prints `protocolVersion`. `authMethods` fill the menu of `xagy login`. A method of type `terminal` is run as `agy acp` plus its `args`, which is `--login`. The others use `authenticate`.
+
+When agy is signed out, `session/new` fails with code `-32000` and "Authentication required".
 
 ### Session results
 
@@ -164,7 +171,7 @@ The commands agy offered were `goal`, `compact`, `schedule`, `browser`, `plan`, 
 
 Both tool updates carry `toolCallId`, `name`, `args`, `status`, `kind`, `title`, `locations`, `rawInput`, `rawOutput` and `content`. Only `toolCallId` is required by xagy.
 
-- **Status:** `completed`, `failed` (or `error`) and `pending` are recognised. Anything else, including a missing status, counts as in progress.
+- **Status:** `completed`, `failed` (or `error`) and `pending` are recognized. Anything else counts as in progress. An update without a status keeps the old one.
 - **Diffs:** file edits include `{ "type": "diff", "path", "oldText", "newText" }` in `content`. xagy builds its diff view from this and does not read the file from disk.
 - **Output:** text is taken from `text` and `content` blocks and from `rawOutput`. Only the last 2000 characters are kept.
 - **Command line:** taken from well-known keys in `args` or `rawInput`, such as `CommandLine`, `command` or `Path`.
@@ -193,6 +200,30 @@ Choosing an option sends its `optionId`:
 
 The response reuses the `id` from agy exactly as it came. The options are shown in the order and with the names agy sends. xagy never answers by itself. `--dangerously-skip-permissions` is passed on to agy.
 
+## Questions
+
+agy asks the user with the request `elicitation/create`:
+
+```json
+{
+  "sessionId": "...",
+  "mode": "form",
+  "message": "The agent has a question.",
+  "requestedSchema": {
+    "type": "object",
+    "properties": {
+      "q1": { "type": "string", "title": "Tea or coffee?",
+              "oneOf": [{ "const": "1", "title": "Tea" }, { "const": "2", "title": "Coffee" }] },
+      "q1_other": { "type": "string" }
+    }
+  }
+}
+```
+
+The answer is `{ "action": "accept", "content": { "q1": "2" } }`, or `{ "action": "cancel" }`. A field named `<key>_other` becomes the "Other" row of that question.
+
+Permission requests and questions that arrive while one is open wait in line.
+
 ## Interrupting
 
 ```text
@@ -210,30 +241,28 @@ When the response says `cancelled`, the app marks unfinished tools as failed, be
 
 - Lines on stdout that are not JSON.
 - Notifications other than `session/update`.
-- Requests from agy other than `session/request_permission`. xagy sends no error response to them.
 - Unknown `sessionUpdate` kinds, and unknown block types in tool `content`.
 - Updates and permission requests that do not match the types in `src/acp/protocol.rs`. They are dropped without a message.
 - Unknown fields, such as `_meta`.
-- `sessionId` in `session/update`. Updates are applied to the open session. Only the end of a prompt is checked against the current session id.
+- Updates for sessions other than the open one and the current `/btw` question.
 
 Keep fields in `src/acp/protocol.rs` optional with `#[serde(default)]` where possible. One missing required field drops the whole message.
 
 ## Offered by agy, not used by xagy
 
-Observed in the `initialize` result of agy 1.5.22:
+Observed in the `initialize` result of agy 1.5.23:
 
-- **Session capabilities:** `resume` and `additionalDirectories`. xagy reopens sessions with `session/load`. `close` is used only by the smoke test.
 - **Prompt capabilities:** `embeddedContext`. xagy sends only text and image blocks. Audio was reported as not supported.
-- **Auth:** `auth.logout`, and the auth methods `oauth-personal`, `oauth-business`, `gemini-api-key` and `agent-platform`.
 - **`_meta.antigravity`:** `tier` and `systemPrompt.append`. The session result also has `_meta.antigravity.tier`.
-- **`session/set_config_option`:** can switch the thinking level. xagy switches between model ids instead.
 
 ## Not part of ACP
 
 Some features bypass the protocol (`src/app/agy_data.rs`, `src/app/models.rs`):
 
 - `/usage` runs `agy usage --json`. This also runs at startup, and after a turn if the data is more than 20 seconds old.
-- `/mcp` runs `agy mcp list` and `/plugins` runs `agy plugin list`.
+- `/mcp`, `/plugins`, `/agents` and `/changelog` run the `agy` command with that name.
+- `/agy` and commands that only agy's own screen has run `agy --conversation <id>` in the terminal.
+- After `/btw`, `agy conversations clean --yes <id>` removes the copy that was made for it.
 - `/settings` and the model picker read and write `~/.gemini/antigravity-cli/settings.json`.
 
 These always use the `agy` binary and its settings file, even if `[backend] command` names another agent.

@@ -230,8 +230,15 @@ Flags take priority over the config file.
 | Flag | What it does |
 | :--- | :--- |
 | `--demo` | Open a scripted demo. Does not start an agent. |
-| `--session <SESSION_ID>` | Resume a session. Ignored with `--demo` and `--snapshot`. |
-| `--cwd <DIR>` | Working folder for the session. Defaults to the current folder. Use a full path. |
+| `-c`, `--continue` | Continue the most recent conversation in this folder. |
+| `-r`, `--resume`, `--session <ID>` | Resume a conversation. Ignored with `--demo` and `--snapshot`. |
+| `-i`, `--prompt <TEXT>` | Send this prompt at the start. |
+| `--model <MODEL>` | Model name or ID for this run. |
+| `--effort <LEVEL>` | Thinking level for this run. |
+| `--mode <MODE>` | Agent mode for this run. |
+| `--agent <NAME>` | Custom agent. |
+| `--add-dir <DIR>` | Add a folder to the workspace. Can be repeated. |
+| `--cwd <DIR>` | Working folder for the session. Defaults to the current folder. |
 | `--theme <MODE>` | Set the theme mode: `dark`, `ansi` or `watcher`. Does not accept preset names. |
 | `--solid` | Use the solid background. Same as `glass = false`. |
 | `--no-sidebar` | Start with the side panels closed. |
@@ -245,6 +252,8 @@ Flags take priority over the config file.
 | `--height <N>` | Height for `--snapshot`. Default `36`. |
 | `-h`, `--help` | Print help. |
 | `-V`, `--version` | Print the version. |
+
+`xagy doctor`, `xagy login` and `xagy logout` check the setup, sign in and sign out. See [troubleshooting](troubleshooting.md).
 
 There are no flags to turn a setting back on or off the other way. For example, if the config has `sandbox = true`, edit the file to turn it off.
 
@@ -266,16 +275,18 @@ Press `Alt+S` or type `/settings`. Use `Up` and `Down` to select, and `Left`, `R
 | Agent mode (`Shift+Tab`, `/mode`) | Not by xagy | Sent to the agent for the current session |
 | Model (`Alt+M`, `/model`) | Yes | `last_model.json` and agy's `settings.json` |
 | Orchestrator planner and executor | Yes | agy's `settings.json` |
-| Tool permission, artifact review policy, non-workspace access, notifications, agy editor mode, external editor, queued messages | Yes | agy's `settings.json` |
+| All other agy settings | Yes | agy's `settings.json` |
+
+The rows come from a list in xagy. `r` replaces it with the current list published by Google, so settings of a newer agy appear too. The last rows only change agy's own screen.
 
 Each save replaces the whole `config.toml`:
 
 - Comments and unknown keys are removed.
 - Edits you made to the file while xagy was running are lost. Quit xagy before editing.
 
-The saved model is used for new sessions at startup and with `/new`. It is not applied to sessions you resume, or to sessions started with `Ctrl+N` in the session list.
+The saved model is used for new sessions at startup and with `/new`. It is not applied to sessions you resume.
 
-"agy Editor Mode" is agy's own setting. It does not change vim mode in xagy.
+"Agent mode at start" is applied to new sessions if you have set it. "Prompt keys" is for agy's own prompt and does not change vim mode in xagy.
 
 ## Files xagy reads and writes
 
@@ -286,25 +297,14 @@ Paths are for Linux. On macOS, the first two files are in `~/Library/Application
 | `~/.config/xagy/config.toml` | At startup | By `--init-config`, and when you change an xagy setting | xagy settings |
 | `~/.config/xagy/last_model.json` | When a new session starts | When you choose a model | ID and name of the last model |
 | `~/.gemini/antigravity-cli/settings.json` | At startup, in Settings, in the model picker, and when restoring the model | When you choose a model or change an agy setting | agy's own settings |
+| `~/.cache/xagy/agy-settings-schema.json` | In Settings | By `r` in Settings | List of agy settings from Google |
 | caelestia, matugen or pywal color file | In `watcher` mode and in the theme picker | Never | Accent colors |
 | `~/.config/matugen/config.toml` | When looking for the matugen file | Never | Finds template output paths |
 | Files in the working folder | File names only, at startup | Never | The `@` file picker |
 
-In agy's `settings.json`, xagy changes only these keys and keeps the rest:
+In agy's `settings.json`, xagy changes only the setting you change and keeps the rest. If the file is not valid JSON, xagy leaves it alone and says so.
 
-- `model`
-- `orchestrator`
-- `toolPermission`
-- `artifactReviewPolicy`
-- `allowNonWorkspaceAccess`
-- `notifications`
-- `editorMode`
-- `editor`
-- `queuedMessages`
-
-Changing one agy row in Settings writes all of these except `orchestrator`. Keys that were missing are added with the value shown in Settings. If the file is not valid JSON, xagy replaces it with a new one that has only the keys it writes.
-
-Settings and model changes made in `--demo` are written to the same files.
+`--demo` reads and writes none of agy's files, and saves no settings.
 
 The `@` picker skips hidden files and files ignored by Git. It looks up to 8 levels deep and lists up to 8000 files. The agent reads and edits files itself, and stores the conversations.
 
@@ -331,7 +331,7 @@ Use `Alt+Enter` or `Ctrl+J` instead. xagy turns the protocol on by itself if the
 
 `Ctrl+V` also works if the clipboard holds the path of a PNG, JPEG, WebP, GIF or BMP file. `xsel` is enough for that, but not for image data.
 
-On Wayland, `wl-copy` and `wl-paste` are usually in the `wl-clipboard` package. xagy does not use the macOS `pbcopy` and `pbpaste` tools. On macOS, copying depends on OSC 52, and `Ctrl+V` cannot attach images unless one of the tools above works.
+On Wayland, `wl-copy` and `wl-paste` are usually in the `wl-clipboard` package. macOS and Windows need no extra tools.
 
 Over SSH, OSC 52 copies to your local clipboard. `Ctrl+V` reads the clipboard of the remote machine.
 

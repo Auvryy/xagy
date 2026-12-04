@@ -1,9 +1,9 @@
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-
-use crate::app::models::agy_settings_path;
 
 pub fn short_bucket_name(name: &str) -> String {
     match name.trim() {
@@ -232,8 +232,9 @@ pub async fn fetch_agy_usage(is_demo: bool) -> Result<UsageData, String> {
     if is_demo {
         return Ok(mock_usage_data());
     }
-    let out = tokio::process::Command::new("agy")
+    let out = tokio::process::Command::new(agy_program())
         .args(["usage", "--json"])
+        .stdin(Stdio::null())
         .output()
         .await
         .map_err(|e| format!("Failed to launch `agy usage --json`: {e}"))?;
@@ -249,17 +250,18 @@ pub async fn fetch_agy_usage(is_demo: bool) -> Result<UsageData, String> {
     parse_agy_usage_json(&stdout).ok_or_else(|| "Unable to parse `agy usage --json`".to_string())
 }
 
-pub async fn fetch_agy_cli_list(args: &[&str], is_demo: bool) -> Result<String, String> {
+pub async fn run_agy(args: &[String], is_demo: bool) -> Result<String, String> {
     if is_demo {
-        return Ok(if args.first().copied() == Some("mcp") {
+        return Ok(if args.first().is_some_and(|a| a == "mcp") {
             "NAME      TYPE   STATUS   COMMAND\nrea       stdio  enabled  /usr/bin/rea mcp\n"
                 .to_string()
         } else {
             "Installed plugins (demo):\n- flutter (enabled, 1.0.5)\n".to_string()
         });
     }
-    let out = tokio::process::Command::new("agy")
+    let out = tokio::process::Command::new(agy_program())
         .args(args)
+        .stdin(Stdio::null())
         .output()
         .await
         .map_err(|e| format!("Failed to run `agy {}`: {e}", args.join(" ")))?;
@@ -268,121 +270,126 @@ pub async fn fetch_agy_cli_list(args: &[&str], is_demo: bool) -> Result<String, 
     if !out.status.success() && stdout.trim().is_empty() {
         return Err(stderr.trim().to_string());
     }
-    Ok(if stdout.trim().is_empty() {
-        stderr
+    Ok(strip_ansi(if stdout.trim().is_empty() {
+        &stderr
     } else {
-        stdout
-    })
+        &stdout
+    }))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgySettingsState {
-    pub model: String,
-    pub tool_permission: String,
-    pub artifact_review_policy: String,
-    pub allow_non_workspace_access: bool,
-    pub notifications: bool,
-    pub editor_mode: String,
-    pub editor: String,
-    pub queued_messages: String,
+/// Where Google's installer puts agy, which is not always on the PATH yet.
+fn default_agy_path() -> Option<PathBuf> {
+    let path = if cfg!(windows) {
+        dirs::data_local_dir()?
+            .join("agy")
+            .join("bin")
+            .join("agy.exe")
+    } else {
+        dirs::home_dir()?.join(".local/bin/agy")
+    };
+    path.is_file().then_some(path)
 }
 
-impl Default for AgySettingsState {
-    fn default() -> Self {
-        Self {
-            model: "Gemini 4 Neon (High)".to_string(),
-            tool_permission: "ask".to_string(),
-            artifact_review_policy: "always-proceed".to_string(),
-            allow_non_workspace_access: false,
-            notifications: true,
-            editor_mode: "default".to_string(),
-            editor: "vim".to_string(),
-            queued_messages: "send-immediately".to_string(),
+pub fn find_on_path(command: &str) -> Option<PathBuf> {
+    if command.contains(['/', '\\']) {
+        let path = PathBuf::from(command);
+        return path.is_file().then_some(path);
+    }
+    let names: Vec<String> = if cfg!(windows) && !command.contains('.') {
+        ["exe", "cmd", "bat"]
+            .iter()
+            .map(|ext| format!("{command}.{ext}"))
+            .collect()
+    } else {
+        vec![command.to_string()]
+    };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|p| p.is_file())
+}
+
+/// The program to start. `agy` is also found in its install folder when the PATH lacks it.
+pub fn resolve_command(command: &str) -> PathBuf {
+    find_on_path(command)
+        .or_else(|| (command == "agy").then(default_agy_path).flatten())
+        .unwrap_or_else(|| PathBuf::from(command))
+}
+
+static AGY: OnceLock<String> = OnceLock::new();
+
+/// Use the configured program for `agy usage` and the like too, if it is some path to agy.
+pub fn remember_agy(command: &str) {
+    if Path::new(command).file_stem().is_some_and(|s| s == "agy") {
+        let _ = AGY.set(command.to_string());
+    }
+}
+
+pub fn agy_program() -> PathBuf {
+    resolve_command(AGY.get().map_or("agy", String::as_str))
+}
+
+#[cfg(windows)]
+fn shell_command(command: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new("cmd");
+    // `arg` would escape the quotes inside the command
+    c.raw_arg(format!("/C {command}"));
+    c
+}
+
+#[cfg(not(windows))]
+fn shell_command(command: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new("sh");
+    c.args(["-c", command]);
+    c
+}
+
+/// Run a command in the project folder, with its output as text. Stops it after two minutes.
+pub async fn run_shell(command: &str, cwd: &str) -> (String, bool) {
+    let mut cmd = shell_command(command);
+    let run = cmd
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(120), run).await {
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            (strip_ansi(text.trim_end()), out.status.success())
+        }
+        Ok(Err(e)) => (e.to_string(), false),
+        Err(_) => ("Stopped after 2 minutes".to_string(), false),
+    }
+}
+
+/// Remove color codes and other control characters, which would break the screen.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.next() {
+                Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\t' => out.push_str("    "),
+            '\n' => out.push('\n'),
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
-}
-
-pub fn load_agy_settings() -> AgySettingsState {
-    let Some(path) = agy_settings_path() else {
-        return AgySettingsState::default();
-    };
-    load_agy_settings_from(&path)
-}
-
-pub fn load_agy_settings_from(path: &Path) -> AgySettingsState {
-    let mut cfg = AgySettingsState::default();
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return cfg;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return cfg;
-    };
-    if let Some(v) = val.get("model").and_then(Value::as_str) {
-        cfg.model = v.to_string();
-    }
-    if let Some(v) = val.get("toolPermission").and_then(Value::as_str) {
-        cfg.tool_permission = v.to_string();
-    }
-    if let Some(v) = val.get("artifactReviewPolicy").and_then(Value::as_str) {
-        cfg.artifact_review_policy = v.to_string();
-    }
-    if let Some(v) = val.get("allowNonWorkspaceAccess").and_then(Value::as_bool) {
-        cfg.allow_non_workspace_access = v;
-    }
-    if let Some(v) = val.get("notifications").and_then(Value::as_bool) {
-        cfg.notifications = v;
-    }
-    if let Some(v) = val.get("editorMode").and_then(Value::as_str) {
-        cfg.editor_mode = v.to_string();
-    }
-    if let Some(v) = val.get("editor").and_then(Value::as_str) {
-        cfg.editor = v.to_string();
-    }
-    if let Some(v) = val.get("queuedMessages").and_then(Value::as_str) {
-        cfg.queued_messages = v.to_string();
-    }
-    cfg
-}
-
-pub fn save_agy_settings_to(path: &Path, s: &AgySettingsState) -> std::io::Result<()> {
-    let mut root: Value = if let Ok(raw) = std::fs::read_to_string(path) {
-        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-    if !root.is_object() {
-        root = serde_json::json!({});
-    }
-    if let Some(obj) = root.as_object_mut() {
-        obj.insert("model".to_string(), serde_json::json!(s.model));
-        obj.insert(
-            "toolPermission".to_string(),
-            serde_json::json!(s.tool_permission),
-        );
-        obj.insert(
-            "artifactReviewPolicy".to_string(),
-            serde_json::json!(s.artifact_review_policy),
-        );
-        obj.insert(
-            "allowNonWorkspaceAccess".to_string(),
-            serde_json::json!(s.allow_non_workspace_access),
-        );
-        obj.insert(
-            "notifications".to_string(),
-            serde_json::json!(s.notifications),
-        );
-        obj.insert("editorMode".to_string(), serde_json::json!(s.editor_mode));
-        obj.insert("editor".to_string(), serde_json::json!(s.editor));
-        obj.insert(
-            "queuedMessages".to_string(),
-            serde_json::json!(s.queued_messages),
-        );
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let formatted = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
-    std::fs::write(path, formatted)
+    out
 }
 
 #[cfg(test)]
@@ -418,45 +425,27 @@ mod tests {
     }
 
     #[test]
-    fn save_agy_settings_preserves_unknown_keys() {
-        let dir = std::env::temp_dir().join(format!(
-            "xagy_agy_settings_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{"orchestrator":{"planner":"Gemini 4 Neon (High)","executor":"Gemini 4 Hydrogen (Medium)"},"trustedWorkspaces":["/home/andy"]}"#,
-        )
-        .unwrap();
+    fn strips_control_codes() {
+        assert_eq!(
+            strip_ansi("\x1b[1;31mred\x1b[0m\tx\r\n\x1b]0;title\x07ok"),
+            "red    x\nok"
+        );
+    }
 
-        let s = AgySettingsState {
-            model: "Orchestrator (Neon)".to_string(),
-            tool_permission: "auto".to_string(),
-            artifact_review_policy: "always-proceed".to_string(),
-            allow_non_workspace_access: true,
-            notifications: false,
-            editor_mode: "vim".to_string(),
-            editor: "nvim".to_string(),
-            queued_messages: "queue".to_string(),
-        };
-        save_agy_settings_to(&path, &s).unwrap();
+    #[tokio::test]
+    async fn runs_shell_commands() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        assert_eq!(run_shell("echo hi", &dir).await, ("hi".to_string(), true));
+        assert!(!run_shell("exit 3", &dir).await.1);
+    }
 
-        let val: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(val["orchestrator"]["planner"], "Gemini 4 Neon (High)");
-        assert_eq!(val["trustedWorkspaces"][0], "/home/andy");
-        assert_eq!(val["toolPermission"], "auto");
-        assert_eq!(val["notifications"], false);
-        assert_eq!(val["editor"], "nvim");
-
-        let loaded = load_agy_settings_from(&path);
-        assert_eq!(loaded, s);
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn keeps_unknown_programs_as_typed() {
+        assert_eq!(
+            resolve_command("no-such-agent"),
+            PathBuf::from("no-such-agent")
+        );
+        assert!(find_on_path("no-such-agent").is_none());
     }
 
     #[test]

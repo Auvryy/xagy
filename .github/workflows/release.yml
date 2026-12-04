@@ -16,28 +16,42 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             name: xagy-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            name: xagy-linux-aarch64
           - os: macos-latest
             target: aarch64-apple-darwin
             name: xagy-macos-aarch64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            name: xagy-macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: xagy-windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Install musl tools (Linux)
-        if: matrix.os == 'ubuntu-latest'
+      - name: Install musl tools
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --target ${{ matrix.target }}
-      - name: Package archive
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/xagy dist/
-          cp README.md LICENSE-MIT LICENSE-APACHE dist/
+          cp target/${{ matrix.target }}/release/xagy README.md LICENSE-MIT LICENSE-APACHE dist/
           tar -C dist -czf ${{ matrix.name }}.tar.gz .
-          sha256sum ${{ matrix.name }}.tar.gz > ${{ matrix.name }}.tar.gz.sha256
+          shasum -a 256 ${{ matrix.name }}.tar.gz > ${{ matrix.name }}.tar.gz.sha256
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = "${{ matrix.name }}.zip"
+          Compress-Archive -Path target/${{ matrix.target }}/release/xagy.exe, README.md, LICENSE-MIT, LICENSE-APACHE -DestinationPath $zip
+          "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $zip" | Out-File -Encoding ascii "$zip.sha256"
       - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            ${{ matrix.name }}.tar.gz
-            ${{ matrix.name }}.tar.gz.sha256
+          files: ${{ matrix.name }}.*

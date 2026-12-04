@@ -1,0 +1,30 @@
+{
+  "properties": {
+    "agentMode": { "title": "Agent mode at start", "type": "string", "enum": ["", "accept-edits", "auto", "plan"], "default": "auto", "description": "Mode for new sessions. default asks before edits and commands." },
+    "toolPermission": { "title": "Tool permission", "type": "string", "enum": ["request-review", "proceed-in-sandbox", "always-proceed", "strict"], "default": "request-review", "description": "When agy asks before it uses a tool. strict asks every time." },
+    "artifactReviewPolicy": { "title": "Plan review", "type": "string", "enum": ["asks-for-review", "agent-decides", "always-proceed"], "default": "asks-for-review", "description": "Whether agy waits for you to review plans and other artifacts." },
+    "allowNonWorkspaceAccess": { "title": "Files outside the workspace", "type": "boolean", "default": false, "description": "Let agy read and edit files outside the project folder." },
+    "enableTerminalSandbox": { "title": "Terminal sandbox", "type": "boolean", "default": false, "description": "Run agy's commands with restricted access to your system." },
+    "useG1Credits": { "title": "Use AI credits", "type": "boolean", "default": false, "description": "Spend AI credits when the plan quota runs out." },
+    "queuedMessages": { "title": "Messages while agy works", "type": "string", "enum": ["queue", "send-immediately"], "default": "queue", "description": "Hold them until agy is done, or send them right away." },
+    "notifications": { "title": "Notifications", "type": "boolean", "default": false, "description": "Alert you when agy is done or needs an answer." },
+    "editor": { "title": "External editor", "type": "string", "default": "auto", "examples": ["auto", "vim", "nvim", "nano", "emacs", "code --wait"], "description": "Opened with Alt+E and /open. auto uses $EDITOR." },
+    "modelProvider": { "title": "Model provider", "type": "string", "enum": ["", "gemini"], "default": "", "description": "gemini uses the API key in GEMINI_API_KEY instead of your account." },
+    "historySize": { "title": "Prompt history size", "type": "integer", "default": 2000, "description": "Prompts agy keeps on disk. -1 keeps all of them." },
+    "altScreenMode": { "title": "Rendering mode", "type": "string", "enum": ["default", "always", "never"], "default": "default", "description": "How agy's own screen uses the terminal." },
+    "clearScrollbackOnResize": { "title": "Clear scrollback on resize", "type": "boolean", "default": true, "description": "When agy redraws its own screen." },
+    "colorScheme": { "title": "Color scheme", "type": "string", "enum": ["terminal", "adaptive", "light", "solarized light", "colorblind-friendly light", "dark", "solarized dark", "colorblind-friendly dark", "tokyo night"], "default": "terminal", "description": "Colors of agy's own screen. For xagy use Alt+T." },
+    "copyOnSelect": { "title": "Copy on select", "type": "boolean", "default": true, "description": "In agy's full screen mode." },
+    "disableSlashCommands": { "title": "Plain slash text with -p", "type": "boolean", "default": false, "description": "agy -p sends text that starts with / as it is." },
+    "editorMode": { "title": "Prompt keys", "type": "string", "enum": ["default", "vim"], "default": "default", "description": "Keys in agy's own prompt. For xagy use /vim." },
+    "vimInsertFirst": { "title": "Vim starts in INSERT", "type": "boolean", "default": false, "description": "In agy's own prompt." },
+    "hideActiveItems": { "title": "Hide active tasks", "type": "boolean", "default": false, "description": "The task list below agy's own prompt." },
+    "pickerGrouping": { "title": "Conversation list", "type": "string", "enum": ["none", "grouped"], "default": "none", "description": "Group agy's own /resume list by folder." },
+    "runningLightSpeed": { "title": "Animation speed", "type": "string", "enum": ["fast", "medium", "slow", "off"], "default": "medium", "description": "Progress animation on agy's own screen." },
+    "showFeedbackSurvey": { "title": "Feedback survey", "type": "boolean", "default": true, "description": "agy asks for feedback now and then." },
+    "showThinking": { "title": "Show thinking", "type": "boolean", "default": false, "description": "On agy's own screen. In xagy use /thinking." },
+    "showTips": { "title": "Tips", "type": "boolean", "default": true, "description": "Shown on agy's own screen while it works." },
+    "useTerminalCursor": { "title": "Terminal cursor", "type": "boolean", "default": false, "description": "Use your terminal's cursor shape on agy's own screen." },
+    "verbosity": { "title": "Verbosity", "type": "string", "enum": ["high", "medium", "low"], "default": "medium", "description": "How much of the work agy's own screen shows." }
+  }
+}

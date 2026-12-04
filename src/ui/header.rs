@@ -19,6 +19,8 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
     let dot = if app.streaming { "◉" } else { "●" };
     let dot_style = if let Some(since) = app.working_since {
         pulse_style(p, pulse_level(since.elapsed().as_secs_f32()))
+    } else if app.agent_lost.is_some() {
+        Style::default().fg(p.error).bg(bg)
     } else if app.agent_name.contains("Demo") {
         Style::default().fg(p.accent_secondary).bg(bg)
     } else {

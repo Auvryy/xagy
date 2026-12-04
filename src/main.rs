@@ -1,34 +1,42 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use crossterm::cursor::SetCursorStyle;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, EventStream, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode,
+    enable_raw_mode,
 };
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 
-use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend, StdioAcpBackend};
+use xagy::acp::protocol::{InitializeResult, SessionStateInit, is_sign_in_error};
+use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
 use xagy::app::actions::{
     handle_key_event, handle_mouse_input, handle_paste_event, prefetch_usage, restore_last_model,
 };
+use xagy::app::agy_data::{agy_program, remember_agy, resolve_command};
+use xagy::app::agy_settings::AgySettings;
+use xagy::app::commands::split_args;
+use xagy::app::editing;
 use xagy::app::files::index_workspace_files;
-use xagy::app::state::{AppState, UiAsyncEvent};
-use xagy::app::vim::VimMode;
+use xagy::app::run_command::{apply_start_mode, finish_btw, send_queued, set_effort};
+use xagy::app::state::{AppState, Job, Turn, UiAsyncEvent};
+use xagy::app::vim::{self, VimMode};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
+use xagy::setup;
 use xagy::theme::AccentWatcher;
 use xagy::ui;
 use xagy::ui::clipboard::{supports_kitty_graphics, write_kitty_clear, write_kitty_image};
@@ -40,12 +48,49 @@ use xagy::ui::clipboard::{supports_kitty_graphics, write_kitty_clear, write_kitt
     about = "Alternative TUI for Antigravity CLI (agy) with side panels, a diff view, themes and vim mode"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Continue the most recent conversation in this folder
+    #[arg(short = 'c', long = "continue", conflicts_with = "session")]
+    continue_last: bool,
+
+    /// Send this prompt right away
+    #[arg(short = 'i', long, value_name = "TEXT")]
+    prompt: Option<String>,
+
+    /// Model for this run, by name or ID (see `agy models`)
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+
+    /// Thinking level for this run, such as low or high
+    #[arg(long, value_name = "LEVEL")]
+    effort: Option<String>,
+
+    /// Agent mode for this run, such as default, accept-edits, auto or plan
+    #[arg(long, value_name = "MODE")]
+    mode: Option<String>,
+
+    /// Custom agent to use (see `agy agents`)
+    #[arg(long, value_name = "NAME")]
+    agent: Option<String>,
+
+    /// Add a folder to the workspace (repeatable)
+    #[arg(long, value_name = "DIR")]
+    add_dir: Vec<PathBuf>,
+
     /// Run with an offline scripted demo backend (no `agy` subprocess required)
     #[arg(long)]
     demo: bool,
 
-    /// Resume an existing ACP session ID on startup
-    #[arg(long, value_name = "SESSION_ID")]
+    /// Resume a conversation by ID
+    #[arg(
+        short = 'r',
+        long,
+        visible_alias = "resume",
+        visible_alias = "conversation",
+        value_name = "SESSION_ID"
+    )]
     session: Option<String>,
 
     /// Working directory for the ACP session (defaults to current directory)
@@ -101,10 +146,30 @@ struct Cli {
     smoke_test: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+#[derive(Debug, Clone, Copy, Subcommand)]
+enum Command {
+    /// Check for problems and how to fix them
+    Doctor,
+    /// Sign in to agy, or switch account
+    Login,
+    /// Sign out of agy
+    Logout,
+}
 
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run(Cli::parse()).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("\n{e:#}\n\nTo check for problems, run: xagy doctor");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+const OK: std::process::ExitCode = std::process::ExitCode::SUCCESS;
+
+async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     if cli.init_config {
         let path = Config::config_path();
         if let Some(parent) = path.parent() {
@@ -116,10 +181,15 @@ async fn main() -> Result<()> {
             fs::write(&path, Config::default_toml())?;
             println!("Wrote default config to {}", path.display());
         }
-        return Ok(());
+        return Ok(OK);
     }
 
-    let mut config = Config::load()?;
+    let mut config = match Config::load() {
+        Ok(c) => c,
+        // The doctor has to run with a broken config too, to repair it
+        Err(_) if matches!(cli.command, Some(Command::Doctor)) => Config::default(),
+        Err(e) => return Err(e),
+    };
     let file_config = config.clone();
     if let Some(mode) = cli.theme {
         config.theme.mode = mode;
@@ -143,16 +213,47 @@ async fn main() -> Result<()> {
         config.backend.sandbox = true;
     }
 
-    let cwd = cli
-        .cwd
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    if let Some(agent) = &cli.agent {
+        config
+            .backend
+            .args
+            .extend(["--agent".to_string(), agent.clone()]);
+    }
+    remember_agy(&config.backend.command);
+
+    match cli.command {
+        Some(Command::Doctor) => {
+            let fine = setup::doctor(&config.backend).await;
+            return Ok(if fine {
+                OK
+            } else {
+                std::process::ExitCode::FAILURE
+            });
+        }
+        Some(Command::Login) => {
+            setup::login(&config.backend).await?;
+            return Ok(OK);
+        }
+        Some(Command::Logout) => {
+            setup::logout(&config.backend).await?;
+            println!("Signed out");
+            return Ok(OK);
+        }
+        None => {}
+    }
+
+    let cwd = match cli.cwd {
+        Some(dir) => full_path(&dir)?,
+        None => std::env::current_dir()?,
+    };
+    let mut extra_dirs = Vec::new();
+    for dir in &cli.add_dir {
+        extra_dirs.push(full_path(dir)?.to_string_lossy().into_owned());
+    }
     let cwd_str = cwd.to_string_lossy().to_string();
 
-    let (backend_tx, mut backend_rx) = mpsc::unbounded_channel::<BackendEvent>();
-
     if cli.smoke_test {
-        let backend = StdioAcpBackend::spawn(&config.backend, backend_tx).await?;
-        let init = backend.initialize().await?;
+        let (backend, init, _rx) = setup::connect(&config.backend).await?;
         let sessions = backend.list_sessions(&cwd_str).await?;
         let new_s = backend.new_session(&cwd_str).await?;
         backend.close_session(&new_s.session_id).await?;
@@ -165,23 +266,33 @@ async fn main() -> Result<()> {
             sessions.len(),
             new_s.session_id
         );
-        return Ok(());
+        return Ok(OK);
     }
 
-    let backend: Arc<dyn AcpBackend> = if cli.demo || cli.snapshot {
-        Arc::new(MockAcpBackend::new(backend_tx))
+    let offline = cli.demo || cli.snapshot;
+    let (mut backend, mut backend_rx, init_res): (Arc<dyn AcpBackend>, _, _) = if offline {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mock = MockAcpBackend::new(tx);
+        let init = mock.initialize().await?;
+        (Arc::new(mock), rx, init)
     } else {
-        Arc::new(StdioAcpBackend::spawn(&config.backend, backend_tx).await?)
+        let (stdio, init, rx) = setup::connect(&config.backend).await?;
+        stdio.set_extra_dirs(extra_dirs.clone()).await;
+        (Arc::new(stdio), rx, init)
     };
 
-    let init_res = backend
-        .initialize()
-        .await
-        .context("ACP initialize handshake failed")?;
-
     let mut app = AppState::new(config.clone(), cwd_str.clone());
+    app.extra_dirs = extra_dirs;
+    app.start_mode = cli.mode;
     app.config_before_flags = Some((file_config, config));
-    app.is_demo = cli.demo || cli.snapshot;
+    app.is_demo = offline;
+    if app.is_demo {
+        // The demo must not change anyone's real settings
+        app.config_save_path = None;
+        app.last_model_path = None;
+        app.orch_settings_path = None;
+        app.agy_settings = AgySettings::load(None, None);
+    }
     app.kitty_graphics = !cli.snapshot && supports_kitty_graphics();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiAsyncEvent>();
     app.ui_tx = Some(ui_tx);
@@ -199,15 +310,37 @@ async fn main() -> Result<()> {
     } else if cli.snapshot {
         let sess = backend.new_session(&cwd_str).await?;
         app.apply_session_init(sess, true);
-    } else if let Some(sid) = cli.session {
-        let sess = backend.load_session(&sid, &cwd_str).await?;
-        app.apply_session_init(sess, false);
     } else {
-        let sess = backend.new_session(&cwd_str).await?;
-        app.apply_session_init(sess, true);
-        if !cli.demo && !cli.snapshot {
+        let first = open_first_session(
+            backend.as_ref(),
+            &cwd_str,
+            cli.session.clone(),
+            cli.continue_last,
+        )
+        .await;
+        let (sess, is_new) = match first {
+            Err(e) if is_sign_in_error(&format!("{e:#}")) && io::stdin().is_terminal() => {
+                println!("Welcome to xagy. agy is not signed in yet.");
+                setup::login(&app.config.backend).await?;
+                let conn = connect(&app).await?;
+                backend = conn.backend;
+                backend_rx = conn.events;
+                if let Some(info) = conn.init.agent_info {
+                    app.agent_name = info.name;
+                }
+                open_first_session(backend.as_ref(), &cwd_str, cli.session, cli.continue_last)
+                    .await?
+            }
+            Err(e) if is_sign_in_error(&format!("{e:#}")) => {
+                anyhow::bail!("agy is not signed in. Run: xagy login")
+            }
+            other => other?,
+        };
+        app.apply_session_init(sess, is_new);
+        if is_new {
             restore_last_model(&mut app, &backend).await;
         }
+        apply_start_options(&mut app, &backend, cli.model, cli.effort, is_new).await?;
     }
 
     if !cli.snapshot {
@@ -229,7 +362,15 @@ async fn main() -> Result<()> {
             }
             println!("{line}");
         }
-        return Ok(());
+        return Ok(OK);
+    }
+
+    if let Some(text) = cli.prompt.filter(|t| !t.trim().is_empty()) {
+        app.queued.push(text);
+        while let Ok(ev) = backend_rx.try_recv() {
+            app.handle_backend_event(ev);
+        }
+        send_queued(&mut app, &backend).await;
     }
 
     // Background workspace file indexer for @file fuzzy picker
@@ -247,7 +388,7 @@ async fn main() -> Result<()> {
     let res = run_event_loop(
         &mut terminal,
         &mut app,
-        &backend,
+        &mut backend,
         &mut backend_rx,
         &mut files_rx,
         &mut ui_rx,
@@ -255,13 +396,271 @@ async fn main() -> Result<()> {
     .await;
 
     restore_terminal(&mut terminal)?;
-    res
+    res?;
+    if !app.is_demo
+        && !app.turns.is_empty()
+        && let Some(id) = &app.session_id
+    {
+        println!("Resume this conversation with: xagy -r {id}");
+    }
+    Ok(OK)
+}
+
+fn full_path(dir: &std::path::Path) -> Result<PathBuf> {
+    let path = dir
+        .canonicalize()
+        .with_context(|| format!("No such folder: {}", dir.display()))?;
+    // Windows adds a `\\\\?\\` prefix that other programs do not expect
+    let text = path.to_string_lossy();
+    Ok(text
+        .strip_prefix(r"\\?\")
+        .map_or_else(|| path.clone(), PathBuf::from))
+}
+
+/// Model, thinking level and mode given on the command line. Not saved.
+async fn apply_start_options(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    model: Option<String>,
+    effort: Option<String>,
+    is_new: bool,
+) -> Result<()> {
+    if let Some(wanted) = model {
+        let found = app
+            .models
+            .iter()
+            .find(|m| m.model_id == wanted || m.name.eq_ignore_ascii_case(&wanted))
+            .map(|m| m.model_id.clone());
+        let Some(id) = found else {
+            let names: Vec<&str> = app.models.iter().map(|m| m.model_id.as_str()).collect();
+            anyhow::bail!("Unknown model: {wanted}\nAvailable: {}", names.join(", "));
+        };
+        if let Some(sid) = app.session_id.clone() {
+            backend.set_model(&sid, &id).await?;
+            app.current_model_id = Some(id);
+        }
+    }
+    if let Some(level) = effort {
+        set_effort(app, backend, &level).await;
+    }
+    if is_new || app.start_mode.is_some() {
+        apply_start_mode(app, backend).await;
+    }
+    Ok(())
+}
+
+/// Open the conversation the user asked for.
+async fn open_first_session(
+    backend: &dyn AcpBackend,
+    cwd: &str,
+    session: Option<String>,
+    continue_last: bool,
+) -> Result<(SessionStateInit, bool)> {
+    let mut wanted = session;
+    if continue_last {
+        // Newest first
+        wanted = backend
+            .list_sessions(cwd)
+            .await?
+            .into_iter()
+            .filter(|s| s.cwd == cwd)
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            .map(|s| s.session_id);
+    }
+    Ok(match wanted {
+        Some(id) => (backend.load_session(&id, cwd).await?, false),
+        None => (backend.new_session(cwd).await?, true),
+    })
+}
+
+struct Connection {
+    backend: Arc<dyn AcpBackend>,
+    events: mpsc::UnboundedReceiver<BackendEvent>,
+    init: InitializeResult,
+}
+
+async fn connect(app: &AppState) -> Result<Connection> {
+    let (backend, init, events) = setup::connect(&app.config.backend).await?;
+    backend.set_extra_dirs(app.extra_dirs.clone()).await;
+    Ok(Connection {
+        backend: Arc::new(backend),
+        events,
+        init,
+    })
+}
+
+/// Start agy again and reopen the conversation that was on screen.
+async fn reconnect(
+    app: &mut AppState,
+    backend: &mut Arc<dyn AcpBackend>,
+    backend_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
+) -> Result<()> {
+    if app.is_demo {
+        return Ok(());
+    }
+    let (model, mode) = (app.current_model_id.clone(), app.current_mode_id.clone());
+    let conn = connect(app).await?;
+    let had_chat = app
+        .turns
+        .iter()
+        .any(|t| matches!(t, Turn::User { .. } | Turn::Assistant { .. }));
+    let opened = match app.session_id.clone().filter(|_| had_chat) {
+        Some(id) => conn.backend.load_session(&id, &app.cwd).await?,
+        None => conn.backend.new_session(&app.cwd).await?,
+    };
+    *backend = conn.backend;
+    *backend_rx = conn.events;
+    app.agent_lost = None;
+    app.last_error = None;
+    // The history follows as events
+    app.apply_session_init(opened, true);
+    if let (Some(id), Some(model)) = (app.session_id.clone(), model)
+        && backend.set_model(&id, &model).await.is_ok()
+    {
+        app.current_model_id = Some(model);
+    }
+    if let (Some(id), Some(mode)) = (app.session_id.clone(), mode)
+        && app.current_mode_id.as_ref() != Some(&mode)
+        && backend.set_mode(&id, &mode).await.is_ok()
+    {
+        app.current_mode_id = Some(mode);
+    }
+    Ok(())
+}
+
+/// Run a program that takes over the terminal.
+async fn run_in_terminal(program: PathBuf, args: &[String], cwd: &str) -> Result<()> {
+    let name = program.display().to_string();
+    tokio::process::Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .await
+        .with_context(|| format!("Could not start {name}"))?;
+    Ok(())
+}
+
+async fn open_editor(app: &AppState, file: &std::path::Path) -> Result<()> {
+    let configured = app.agy_settings.text("editor");
+    let command = Some(configured)
+        .filter(|e| !e.is_empty() && e != "auto")
+        .or_else(|| std::env::var("VISUAL").ok().filter(|e| !e.is_empty()))
+        .or_else(|| std::env::var("EDITOR").ok().filter(|e| !e.is_empty()))
+        .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "vi" }.to_string());
+    // A path with spaces, or a command with arguments
+    let mut parts = if std::path::Path::new(&command).is_file() {
+        vec![command]
+    } else {
+        split_args(&command)
+    };
+    if parts.is_empty() {
+        anyhow::bail!("No editor is set");
+    }
+    let program = resolve_command(&parts.remove(0));
+    parts.push(file.to_string_lossy().into_owned());
+    run_in_terminal(program, &parts, &app.cwd).await
+}
+
+/// Do a job that needs the normal terminal. xagy's screen is already closed.
+async fn run_job(
+    app: &mut AppState,
+    backend: &mut Arc<dyn AcpBackend>,
+    backend_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
+    job: Job,
+) -> Result<()> {
+    let cfg = app.config.backend.clone();
+    match job {
+        Job::Reconnect => {
+            reconnect(app, backend, backend_rx).await?;
+            app.set_toast("agy is running");
+        }
+        Job::OpenAgy(command) => {
+            if app.is_demo {
+                anyhow::bail!("Not available in the demo");
+            }
+            let mut args = Vec::new();
+            let had_chat = !app.turns.is_empty();
+            if had_chat && let Some(id) = &app.session_id {
+                // Only one program should write to a conversation
+                let _ = backend.close_session(id).await;
+                args.extend(["--conversation".to_string(), id.clone()]);
+            }
+            for dir in &app.extra_dirs {
+                args.extend(["--add-dir".to_string(), dir.clone()]);
+            }
+            match &command {
+                Some(c) => {
+                    println!("\nThis is agy. Type /{c} here. /exit brings you back to xagy.\n")
+                }
+                None => println!("\nThis is agy. /exit brings you back to xagy.\n"),
+            }
+            let opened = run_in_terminal(agy_program(), &args, &app.cwd).await;
+            println!("\nBack to xagy…");
+            app.reload_agy_settings();
+            reconnect(app, backend, backend_rx).await?;
+            opened?;
+        }
+        Job::Login => {
+            setup::login(&cfg).await?;
+            reconnect(app, backend, backend_rx).await?;
+            app.set_toast("Signed in");
+            prefetch_usage(app);
+        }
+        Job::Logout => {
+            backend.logout().await?;
+            app.usage_data = None;
+            app.ask_to_sign_in();
+        }
+        Job::Doctor => {
+            setup::doctor(&cfg).await;
+            println!("\nPress Enter to go back to xagy.");
+            let _ = io::stdin().read_line(&mut String::new());
+            if app.agent_lost.is_some() {
+                reconnect(app, backend, backend_rx).await?;
+            }
+        }
+        Job::UpdateAgy => {
+            run_in_terminal(agy_program(), &["update".to_string()], &app.cwd).await?;
+            reconnect(app, backend, backend_rx).await?;
+            app.set_toast("agy was updated and restarted");
+        }
+        Job::Edit(path) => {
+            open_editor(app, &path).await?;
+            app.reload_agy_settings();
+        }
+        Job::EditPrompt => {
+            let file = std::env::temp_dir().join(format!("xagy-prompt-{}.md", std::process::id()));
+            write_private(&file, &app.composer.text())?;
+            let edited = open_editor(app, &file).await;
+            let text = fs::read_to_string(&file);
+            let _ = fs::remove_file(&file);
+            edited?;
+            let text = text?.replace("\r\n", "\n");
+            if !app.config.ui.vim_mode {
+                vim::checkpoint(&mut app.composer, None);
+            }
+            app.composer.set_text(text.trim_end_matches('\n'));
+            editing::move_to_end(&mut app.composer);
+        }
+    }
+    Ok(())
+}
+
+/// Other users of this computer must not read the prompt.
+fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
+    let _ = fs::remove_file(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())?;
+    Ok(())
 }
 
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut AppState,
-    backend: &Arc<dyn AcpBackend>,
+    backend: &mut Arc<dyn AcpBackend>,
     backend_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
     files_rx: &mut mpsc::UnboundedReceiver<Vec<String>>,
     ui_rx: &mut mpsc::UnboundedReceiver<UiAsyncEvent>,
@@ -275,6 +674,7 @@ async fn run_event_loop(
     let mut last_kitty_keys: Vec<(u32, ratatui::layout::Rect)> = Vec::new();
     let mut kitty_resized = false;
     let mut last_cursor: Option<VimMode> = None;
+    let mut last_title = String::new();
 
     loop {
         if app.theme_watcher_dirty {
@@ -313,6 +713,16 @@ async fn run_event_loop(
                 let _ = execute!(io::stdout(), shape);
                 last_cursor = cursor;
             }
+            if app.session_title != last_title {
+                let title: String = app
+                    .session_title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(80)
+                    .collect();
+                let _ = execute!(io::stdout(), SetTitle(format!("{title} · xagy")));
+                last_title.clone_from(&app.session_title);
+            }
             let _ = io::stdout().write_all(b"\x1b[?2026l");
             let _ = io::stdout().flush();
             draw_res?;
@@ -321,6 +731,42 @@ async fn run_event_loop(
 
         if app.should_quit {
             break;
+        }
+
+        if let Some(job) = app.job.take() {
+            let needs_terminal = !matches!(job, Job::Reconnect | Job::Logout);
+            // Stop reading keys first, or the other program would miss some
+            drop(reader);
+            if needs_terminal {
+                restore_terminal(terminal)?;
+            } else {
+                app.set_toast("One moment…");
+                terminal.draw(|f| ui::draw(f, app))?;
+            }
+            // Ctrl+C belongs to the other program. Without this it would also end xagy.
+            let guard = tokio::spawn(async { while tokio::signal::ctrl_c().await.is_ok() {} });
+            let result = run_job(app, backend, backend_rx, job).await;
+            guard.abort();
+            if needs_terminal {
+                *terminal = setup_terminal()?;
+                last_cursor = None;
+                last_title.clear();
+                last_kitty_keys.clear();
+            }
+            reader = EventStream::new();
+            if let Err(e) = result {
+                let text = format!("{e:#}");
+                if is_sign_in_error(&text) {
+                    app.ask_to_sign_in();
+                } else {
+                    app.turns.push(Turn::Notice(text));
+                    app.conv_follow_tail = true;
+                }
+            }
+            app.focused = None;
+            app.render_dirty = true;
+            dirty = true;
+            continue;
         }
 
         let animating = app.is_animating();
@@ -338,6 +784,10 @@ async fn run_event_loop(
         tokio::select! {
             maybe_ev = reader.next() => {
                 match maybe_ev {
+                    // Windows also reports when a key is released
+                    Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Release => {}
+                    Some(Ok(Event::FocusGained)) => app.focused = Some(true),
+                    Some(Ok(Event::FocusLost)) => app.focused = Some(false),
                     Some(Ok(Event::Key(key))) => {
                         handle_key_event(app, backend, key).await;
                         dirty = true;
@@ -356,13 +806,19 @@ async fn run_event_loop(
                         dirty = true;
                     }
                     Some(Err(_)) | None => break,
-                    _ => {}
                 }
             }
             Some(bev) = backend_rx.recv() => {
                 app.handle_backend_event(bev);
                 while let Ok(more) = backend_rx.try_recv() {
                     app.handle_backend_event(more);
+                }
+                finish_btw(app, backend).await;
+                send_queued(app, backend).await;
+                if let Some(message) = app.notify.take() {
+                    // Bell, and a desktop notification in terminals that support it
+                    let _ = write!(io::stdout(), "\x07\x1b]9;xagy: {message}\x07");
+                    let _ = io::stdout().flush();
                 }
                 dirty = true;
             }
@@ -408,16 +864,19 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
         stdout,
         EnterAlternateScreen,
         EnableBracketedPaste,
-        EnableMouseCapture
+        EnableMouseCapture,
+        EnableFocusChange
     )?;
+    let _ = stdout.write_all(b"\x1b[22;0t"); // remember the window title
     let _ = execute!(
         stdout,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-    Ok(terminal)
+    // Not `terminal.clear()`: it asks for the cursor position, and after a dropped EventStream
+    // crossterm reports that as a timeout right away
+    execute!(io::stdout(), Clear(ClearType::All))?;
+    Ok(Terminal::new(backend)?)
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
@@ -427,10 +886,12 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
         PopKeyboardEnhancementFlags,
         SetCursorStyle::DefaultUserShape
     );
+    let _ = io::stdout().write_all(b"\x1b[23;0t");
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
+        DisableFocusChange,
         DisableBracketedPaste,
         DisableMouseCapture
     )?;
@@ -451,6 +912,7 @@ fn install_panic_hook() {
         let _ = execute!(
             io::stdout(),
             LeaveAlternateScreen,
+            DisableFocusChange,
             DisableBracketedPaste,
             DisableMouseCapture
         );

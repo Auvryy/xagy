@@ -4,17 +4,17 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 
 use crate::acp::AcpBackend;
 use crate::acp::protocol::{PermissionDecision, PromptImage};
-use crate::app::agy_data::{
-    fetch_agy_cli_list, fetch_agy_usage, load_agy_settings_from, mock_usage_data,
-    save_agy_settings_to,
-};
+use crate::app::agy_data::{fetch_agy_usage, mock_usage_data};
+use crate::app::agy_settings::{self, write_settings};
+use crate::app::commands::{self, split_command};
 use crate::app::editing;
 use crate::app::models::{
     ModelPickerFocus, load_last_model_from, resolve_orchestrator_model_id,
     save_agy_orchestrator_settings_to, save_last_model_to,
 };
+use crate::app::run_command;
 use crate::app::state::{
-    ActiveModal, AppState, Focus, PopupState, SidebarTab, TextSelection, ThemeCategory,
+    ActiveModal, AppState, Focus, Job, PopupState, SidebarTab, TextSelection, ThemeCategory,
     ThemePickerPane, UiAsyncEvent,
 };
 use crate::app::vim::{self, VimAction, VimMode};
@@ -23,8 +23,38 @@ use crate::ui::clipboard::{
 };
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
 
-/// Rows in the settings modal (see `render_settings_modal`).
-pub const SETTINGS_COUNT: usize = 13;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingRow {
+    Model,
+    /// Index into `AgySettings::specs`.
+    Agy(usize),
+    Theme,
+    Glass,
+    DiffStyle,
+    LineNumbers,
+    Vim,
+}
+
+/// The rows of `/settings`: what matters in xagy first, then what only changes agy's own screen.
+pub fn setting_rows(app: &AppState) -> Vec<SettingRow> {
+    let specs = &app.agy_settings.specs;
+    let agy = |screen_only: bool| {
+        (0..specs.len())
+            .filter(move |&i| specs[i].agy_screen_only() == screen_only)
+            .map(SettingRow::Agy)
+    };
+    let mut rows = vec![SettingRow::Model];
+    rows.extend(agy(false));
+    rows.extend([
+        SettingRow::Theme,
+        SettingRow::Glass,
+        SettingRow::DiffStyle,
+        SettingRow::LineNumbers,
+        SettingRow::Vim,
+    ]);
+    rows.extend(agy(true));
+    rows
+}
 
 /// Mouse entry point for the event loop: clicking a popup row also accepts it.
 pub async fn handle_mouse_input(
@@ -70,9 +100,26 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-    // 1. Permission modal has highest priority
-    if app.modal == ActiveModal::PermissionPrompt {
-        handle_permission_key(app, backend, key).await;
+    // 1. Requests from agy have highest priority
+    if matches!(
+        app.modal,
+        ActiveModal::PermissionPrompt | ActiveModal::Question
+    ) {
+        // Ctrl+C turns the request down and stops agy, so nobody is stuck here
+        let stop = ctrl && key.code == KeyCode::Char('c');
+        let key = if stop {
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        } else {
+            key
+        };
+        if app.modal == ActiveModal::PermissionPrompt {
+            handle_permission_key(app, backend, key).await;
+        } else {
+            handle_question_key(app, backend, key).await;
+        }
+        if stop && app.streaming {
+            interrupt(app, backend).await;
+        }
         return;
     }
 
@@ -142,6 +189,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             }
             KeyCode::Char('m') => {
                 app.open_model_picker("");
+                return;
+            }
+            KeyCode::Char('e') if app.modal == ActiveModal::None => {
+                app.job = Some(Job::EditPrompt);
                 return;
             }
             KeyCode::Char('u') => {
@@ -240,7 +291,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                     app.info_modal_scroll = app
                         .info_modal_scroll
                         .saturating_add(1)
-                        .min(app.info_modal_lines.len().saturating_sub(1));
+                        .min(app.info_modal_rows.saturating_sub(1));
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     app.info_modal_scroll = app.info_modal_scroll.saturating_sub(1);
@@ -249,7 +300,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                     app.info_modal_scroll = app
                         .info_modal_scroll
                         .saturating_add(12)
-                        .min(app.info_modal_lines.len().saturating_sub(1));
+                        .min(app.info_modal_rows.saturating_sub(1));
                 }
                 KeyCode::PageUp => {
                     app.info_modal_scroll = app.info_modal_scroll.saturating_sub(12);
@@ -258,7 +309,11 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             }
             return;
         }
-        ActiveModal::PermissionPrompt | ActiveModal::None => {}
+        ActiveModal::Confirm => {
+            handle_confirm_key(app, backend, key).await;
+            return;
+        }
+        ActiveModal::PermissionPrompt | ActiveModal::Question | ActiveModal::None => {}
     }
 
     // Esc interrupts agy while it works: once normally, twice in vim mode, where the first
@@ -471,7 +526,7 @@ async fn interrupt(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     }
 }
 
-fn open_help(app: &mut AppState) {
+pub(super) fn open_help(app: &mut AppState) {
     app.help_scroll = 0;
     app.modal = ActiveModal::Help;
 }
@@ -665,9 +720,12 @@ async fn handle_composer_key(
                     let name = picked.name.clone();
                     app.composer.cmd_popup.active = false;
                     app.composer.vim.drop_recording();
-                    if picked.is_local {
-                        app.composer.clear();
-                        execute_local_command(app, backend, &name, "").await;
+                    let command = commands::find(&name).filter(|_| picked.is_local);
+                    if let Some(command) =
+                        command.filter(|c| c.kind != commands::CommandKind::NeedsText)
+                    {
+                        clear_composer_text(app);
+                        run_command::execute(app, backend, command, "").await;
                         return;
                     }
                     if matches!(name.as_str(), "compact" | "learn") {
@@ -850,44 +908,41 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         return;
     }
 
-    if let Some(cmd) = trimmed.strip_prefix('/') {
-        let mut parts = cmd.splitn(2, char::is_whitespace);
-        let cmd_name = parts.next().unwrap_or("");
-        let rest = parts.next().unwrap_or("").trim();
-        if matches!(
-            cmd_name,
-            "resume"
-                | "sessions"
-                | "model"
-                | "mode"
-                | "usage"
-                | "settings"
-                | "config"
-                | "mcp"
-                | "plugins"
-                | "plugin"
-                | "theme"
-                | "glass"
-                | "vim"
-                | "new"
-                | "clear"
-                | "help"
-                | "quit"
-                | "exit"
-        ) {
-            if matches!(cmd_name, "new" | "clear" | "quit" | "exit") {
-                app.composer.clear();
-            } else {
-                app.composer.lines = vec![String::new()];
-                app.composer.row = 0;
-                app.composer.col = 0;
-                app.composer.cmd_popup.active = false;
-                app.composer.file_popup.active = false;
-                app.composer.vim.on_clear();
-            }
-            execute_local_command(app, backend, cmd_name, rest).await;
+    if let Some(command) = trimmed.strip_prefix('!').map(str::trim)
+        && !command.is_empty()
+    {
+        app.composer.history.push(trimmed.clone());
+        clear_composer_text(app);
+        run_command::run_bang(app, command);
+        return;
+    }
+
+    if let Some((name, arg)) = split_command(&trimmed) {
+        if let Some(command) = commands::find(name) {
+            clear_composer_text(app);
+            run_command::execute(app, backend, command, arg).await;
             return;
         }
+        let offered = app.available_commands.iter().any(|c| c.name == name);
+        if !offered && !app.available_commands.is_empty() {
+            run_command::confirm_unknown_command(app, name, trimmed.clone());
+            return;
+        }
+    }
+
+    if app.agent_lost.is_some() {
+        // The prompt stays in the editor until agy is back
+        app.job = Some(Job::Reconnect);
+        return;
+    }
+    if app.streaming
+        && app.composer.images.is_empty()
+        && app.agy_settings.text("queuedMessages") == "queue"
+    {
+        app.composer.history.push(trimmed.clone());
+        app.composer.clear();
+        app.queued.push(trimmed);
+        return;
     }
 
     let attached = std::mem::take(&mut app.composer.images);
@@ -906,7 +961,18 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     send_prompt_with_images(app, backend, trimmed, prompt_images, attached).await;
 }
 
-async fn send_prompt_text(app: &mut AppState, backend: &Arc<dyn AcpBackend>, text: String) {
+/// Empty the editor but keep attached images, which belong to the next prompt.
+fn clear_composer_text(app: &mut AppState) {
+    let images = std::mem::take(&mut app.composer.images);
+    app.composer.clear();
+    app.composer.images = images;
+}
+
+pub(super) async fn send_prompt_text(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    text: String,
+) {
     send_prompt_with_images(app, backend, text, Vec::new(), Vec::new()).await;
 }
 
@@ -918,81 +984,25 @@ async fn send_prompt_with_images(
     attachments: Vec<ImageAttachment>,
 ) {
     let Some(sid) = app.session_id.clone() else {
-        app.set_toast("No active ACP session");
+        app.job = Some(Job::Reconnect);
         return;
     };
+    let sent = std::mem::take(&mut app.shell_context) + &text;
 
     app.push_user_turn_with_images(text.clone(), attachments);
     app.begin_prompt();
 
-    if let Err(e) = backend.start_prompt(&sid, &text, &images).await {
+    if let Err(e) = backend.start_prompt(&sid, &sent, &images).await {
         app.end_prompt();
-        app.set_toast(format!("Send failed: {e}"));
+        run_command::report_error(app, "Send failed", &e);
     }
 }
 
-async fn execute_local_command(
+pub(super) async fn open_session_switcher(
     app: &mut AppState,
     backend: &Arc<dyn AcpBackend>,
-    name: &str,
-    arg: &str,
+    query: &str,
 ) {
-    match name {
-        "model" => {
-            app.open_model_picker(arg);
-        }
-        "mode" => {
-            app.picker_selected = app
-                .current_mode_id
-                .as_ref()
-                .and_then(|id| app.modes.iter().position(|m| &m.id == id))
-                .unwrap_or(0);
-            app.modal = ActiveModal::ModePicker;
-        }
-        "usage" => {
-            open_usage_modal(app);
-        }
-        "settings" | "config" => {
-            open_settings_modal(app);
-        }
-        "mcp" => {
-            open_info_modal(app, "MCP Servers", &["mcp", "list"]);
-        }
-        "plugins" | "plugin" => {
-            open_info_modal(app, "Installed Plugins", &["plugin", "list"]);
-        }
-        "theme" => {
-            app.open_theme_picker();
-        }
-        "glass" => {
-            app.toggle_glass();
-        }
-        "vim" => {
-            app.toggle_vim_mode();
-        }
-        "resume" | "sessions" => {
-            open_session_switcher(app, backend, arg).await;
-        }
-        "help" => {
-            open_help(app);
-        }
-        "quit" | "exit" => {
-            app.should_quit = true;
-        }
-        "new" | "clear" => match backend.new_session(&app.cwd).await {
-            Ok(init) => {
-                app.apply_session_init(init, true);
-                restore_last_model(app, backend).await;
-                app.session_title = "New Session".to_string();
-                app.set_toast("Started new session");
-            }
-            Err(e) => app.set_toast(format!("New session failed: {e}")),
-        },
-        _ => {}
-    }
-}
-
-async fn open_session_switcher(app: &mut AppState, backend: &Arc<dyn AcpBackend>, query: &str) {
     match backend.list_sessions(&app.cwd).await {
         Ok(list) => {
             app.session_list = list;
@@ -1001,7 +1011,7 @@ async fn open_session_switcher(app: &mut AppState, backend: &Arc<dyn AcpBackend>
             app.session_scroll = 0;
             app.modal = ActiveModal::SessionSwitcher;
         }
-        Err(e) => app.set_toast(format!("Failed to list sessions: {e}")),
+        Err(e) => run_command::report_error(app, "Could not list conversations", &e),
     }
 }
 
@@ -1044,15 +1054,7 @@ async fn handle_session_switcher_key(
                 app.modal = ActiveModal::None;
             }
         }
-        KeyCode::Char('n') if ctrl => match backend.new_session(&app.cwd).await {
-            Ok(init) => {
-                app.apply_session_init(init, true);
-                app.session_title = "New Session".to_string();
-                app.modal = ActiveModal::None;
-                app.set_toast("Started new session");
-            }
-            Err(e) => app.set_toast(format!("Failed: {e}")),
-        },
+        KeyCode::Char('n') if ctrl => run_command::start_new_session(app, backend).await,
         KeyCode::Up => {
             app.session_selected = app.session_selected.saturating_sub(1);
         }
@@ -1063,22 +1065,15 @@ async fn handle_session_switcher_key(
         }
         KeyCode::Enter => {
             if let Some((sid, sess_cwd, title)) = filtered.get(app.session_selected) {
-                app.turns.clear();
-                app.tool_calls.clear();
-                app.tool_index.clear();
-                app.changed_files.clear();
-                app.prompt_count = 0;
-                app.conv_scroll = 0;
-                app.conv_follow_tail = true;
-                app.diff_inspector_open = false;
                 match backend.load_session(sid, sess_cwd).await {
                     Ok(init) => {
-                        app.apply_session_init(init, false);
+                        // The history follows as events
+                        app.apply_session_init(init, true);
                         app.session_title = title.clone();
                         app.modal = ActiveModal::None;
                         app.set_toast(format!("Resumed: {title}"));
                     }
-                    Err(e) => app.set_toast(format!("Resume failed: {e}")),
+                    Err(e) => run_command::report_error(app, "Resume failed", &e),
                 }
             }
         }
@@ -1448,8 +1443,47 @@ async fn handle_permission_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>
 
     if let Some(dec) = decision {
         let _ = backend.respond_permission(&req, dec).await;
-        app.pending_permission = None;
+        app.request_answered();
+    }
+}
+
+async fn handle_question_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
+    let Some(question) = app.question.as_mut() else {
         app.modal = ActiveModal::None;
+        return;
+    };
+    if let Some(answer) = question.handle_key(key) {
+        let request = question.request.clone();
+        if let Err(e) = backend.respond_question(&request, answer).await {
+            run_command::report_error(app, "Answer failed", &e);
+        }
+        app.request_answered();
+    }
+}
+
+async fn handle_confirm_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
+    match key.code {
+        KeyCode::Enter | KeyCode::Char('y') => {
+            app.modal = ActiveModal::None;
+            if let Some(c) = app.confirm.take() {
+                if c.text.is_some() {
+                    clear_composer_text(app);
+                }
+                app.job = Some(c.job);
+            }
+        }
+        KeyCode::Char('s') if app.confirm.as_ref().is_some_and(|c| c.text.is_some()) => {
+            app.modal = ActiveModal::None;
+            if let Some(text) = app.confirm.take().and_then(|c| c.text) {
+                clear_composer_text(app);
+                send_prompt_text(app, backend, text).await;
+            }
+        }
+        KeyCode::Esc | KeyCode::Char('n' | 'q') => {
+            app.modal = ActiveModal::None;
+            app.confirm = None;
+        }
+        _ => {}
     }
 }
 
@@ -1470,7 +1504,8 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
             }
             ActiveModal::SettingsModal => {
-                app.settings_selected = scroll_by(app.settings_selected, step, SETTINGS_COUNT - 1);
+                let last = setting_rows(app).len() - 1;
+                app.settings_selected = scroll_by(app.settings_selected, step, last);
                 return;
             }
             ActiveModal::PermissionPrompt => {
@@ -1485,6 +1520,13 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 app.help_scroll = app.help_scroll.saturating_add_signed(step);
                 return;
             }
+            ActiveModal::Question => {
+                if let Some(q) = app.question.as_mut() {
+                    q.selected = scroll_by(q.selected, step, q.rows().saturating_sub(1));
+                }
+                return;
+            }
+            ActiveModal::Confirm => return,
             ActiveModal::UsageModal | ActiveModal::ImagePreview => return,
             _ => {}
         }
@@ -1558,7 +1600,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 app.info_modal_scroll = app
                     .info_modal_scroll
                     .saturating_add(3)
-                    .min(app.info_modal_lines.len().saturating_sub(1));
+                    .min(app.info_modal_rows.saturating_sub(1));
             }
             _ => {
                 app.selection = None;
@@ -1724,6 +1766,11 @@ pub fn handle_paste_event(app: &mut AppState, text: &str) {
             app.model_picker_family = 0;
             app.sync_model_filter_variant();
         }
+        ActiveModal::Question => {
+            if let Some(q) = app.question.as_mut() {
+                q.paste(text);
+            }
+        }
         ActiveModal::None => {
             app.focus = Focus::Composer;
             if app.config.ui.vim_mode {
@@ -1824,7 +1871,7 @@ pub fn prefetch_usage(app: &mut AppState) {
     }
 }
 
-fn open_usage_modal(app: &mut AppState) {
+pub(super) fn open_usage_modal(app: &mut AppState) {
     app.modal = ActiveModal::UsageModal;
     let is_stale = app.usage_data.is_none()
         || app
@@ -1852,31 +1899,8 @@ fn trigger_usage_fetch(app: &mut AppState) {
     }
 }
 
-fn open_info_modal(app: &mut AppState, title: &'static str, args: &[&'static str]) {
-    app.info_modal_title = title.to_string();
-    app.info_modal_lines = vec![format!("Loading `agy {}`...", args.join(" "))];
-    app.info_modal_scroll = 0;
-    app.modal = ActiveModal::InfoModal;
-    if let Some(tx) = app.ui_tx.clone() {
-        let is_demo = app.is_demo;
-        let owned_args: Vec<&'static str> = args.to_vec();
-        tokio::spawn(async move {
-            let content = match fetch_agy_cli_list(&owned_args, is_demo).await {
-                Ok(out) => out,
-                Err(e) => format!("Error: {e}"),
-            };
-            let _ = tx.send(UiAsyncEvent::InfoLoaded {
-                title: title.to_string(),
-                content,
-            });
-        });
-    }
-}
-
-fn open_settings_modal(app: &mut AppState) {
-    if let Some(ref p) = app.orch_settings_path {
-        app.agy_settings = load_agy_settings_from(p);
-    }
+pub(super) fn open_settings_modal(app: &mut AppState) {
+    app.reload_agy_settings();
     app.modal = ActiveModal::SettingsModal;
 }
 
@@ -1887,102 +1911,82 @@ fn handle_settings_modal_key(app: &mut AppState, key: KeyEvent) {
             app.settings_selected = app.settings_selected.saturating_sub(1);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            app.settings_selected = (app.settings_selected + 1).min(SETTINGS_COUNT - 1);
+            app.settings_selected = (app.settings_selected + 1).min(setting_rows(app).len() - 1);
         }
+        KeyCode::Char('e') => {
+            if let Some(path) = app.orch_settings_path.clone() {
+                app.job = Some(Job::Edit(path));
+            }
+        }
+        KeyCode::Char('r') => refresh_settings_list(app),
         KeyCode::Left | KeyCode::Char('h') => apply_setting_step(app, false),
         KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ' | 'l') => apply_setting_step(app, true),
         _ => {}
     }
 }
 
-fn cycle_str(cur: &str, opts: &[&str], forward: bool) -> String {
-    let idx = opts.iter().position(|&o| o == cur).unwrap_or(0);
-    let next = if forward {
-        (idx + 1) % opts.len()
-    } else {
-        (idx + opts.len() - 1) % opts.len()
+/// Download the list of settings Google publishes for agy.
+fn refresh_settings_list(app: &mut AppState) {
+    let (Some(tx), Some(path)) = (app.ui_tx.clone(), app.settings_schema_path.clone()) else {
+        return;
     };
-    opts[next].to_string()
+    app.set_toast("Asking Google for the current list…");
+    tokio::spawn(async move {
+        let res = async {
+            let out = tokio::process::Command::new("curl")
+                .args(["-fsSL", "--max-time", "20", agy_settings::SCHEMA_URL])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .await
+                .map_err(|_| "curl is not installed".to_string())?;
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if !out.status.success() || agy_settings::parse_schema(&raw).is_none() {
+                return Err("no usable answer from antigravity.google".to_string());
+            }
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&path, raw.as_bytes()).map_err(|e| e.to_string())
+        }
+        .await;
+        let _ = tx.send(UiAsyncEvent::SettingsListRefreshed(res));
+    });
 }
 
 fn apply_setting_step(app: &mut AppState, forward: bool) {
-    let mut agy_dirty = true;
-    match app.settings_selected {
-        0 => {
-            agy_dirty = false;
-            app.open_model_picker("");
-        }
-        1 => {
-            app.agy_settings.tool_permission = cycle_str(
-                &app.agy_settings.tool_permission,
-                &["ask", "always-proceed", "auto"],
-                forward,
-            );
-        }
-        2 => {
-            app.agy_settings.artifact_review_policy = cycle_str(
-                &app.agy_settings.artifact_review_policy,
-                &["ask", "always-proceed", "never"],
-                forward,
-            );
-        }
-        3 => {
-            app.agy_settings.allow_non_workspace_access =
-                !app.agy_settings.allow_non_workspace_access;
-        }
-        4 => {
-            app.agy_settings.notifications = !app.agy_settings.notifications;
-        }
-        5 => {
-            app.agy_settings.editor_mode =
-                cycle_str(&app.agy_settings.editor_mode, &["default", "vim"], forward);
-        }
-        6 => {
-            app.agy_settings.editor = cycle_str(
-                &app.agy_settings.editor,
-                &["vim", "nvim", "code", "nano"],
-                forward,
-            );
-        }
-        7 => {
-            app.agy_settings.queued_messages = cycle_str(
-                &app.agy_settings.queued_messages,
-                &["send-immediately", "queue"],
-                forward,
-            );
-        }
-        8 => {
-            agy_dirty = false;
-            app.toggle_glass();
-        }
-        9 => {
-            agy_dirty = false;
-            app.open_theme_picker();
-        }
-        10 => {
-            agy_dirty = false;
+    let rows = setting_rows(app);
+    match rows[app.settings_selected.min(rows.len() - 1)] {
+        SettingRow::Model => app.open_model_picker(""),
+        SettingRow::Agy(i) => step_agy_setting(app, i, forward),
+        SettingRow::Glass => app.toggle_glass(),
+        SettingRow::Theme => app.open_theme_picker(),
+        SettingRow::DiffStyle => {
             app.diff_style = app.diff_style.toggle();
             app.config.ui.diff_style = app.diff_style;
             app.save_config();
         }
-        11 => {
-            agy_dirty = false;
+        SettingRow::LineNumbers => {
             app.config.ui.show_line_numbers = !app.config.ui.show_line_numbers;
             app.save_config();
             app.render_dirty = true;
         }
-        12 => {
-            agy_dirty = false;
-            app.toggle_vim_mode();
-        }
-        _ => {
-            agy_dirty = false;
-        }
+        SettingRow::Vim => app.toggle_vim_mode(),
     }
+}
 
-    if agy_dirty && let Some(ref p) = app.orch_settings_path {
-        let _ = save_agy_settings_to(p, &app.agy_settings);
+fn step_agy_setting(app: &mut AppState, index: usize, forward: bool) {
+    let spec = app.agy_settings.specs[index].clone();
+    let Some(value) = app.agy_settings.stepped(&spec, forward) else {
+        app.set_toast("Press e to edit this one in settings.json");
+        return;
+    };
+    if let Some(path) = &app.orch_settings_path
+        && let Err(e) = write_settings(path, &[(&spec.key, value.clone())])
+    {
+        app.set_toast(format!("Not saved: {e}"));
+        return;
     }
+    app.agy_settings.values.insert(spec.key, value);
 }
 
 fn jump_prompt(app: &mut AppState, forward: bool) {
@@ -2021,7 +2025,7 @@ fn copy_latest_code_block(app: &mut AppState) {
     }
 }
 
-fn open_diff_inspector(app: &mut AppState) {
+pub(super) fn open_diff_inspector(app: &mut AppState) {
     if app.changed_files.is_empty() {
         app.set_toast("No file diffs in this session yet");
         return;

@@ -4,10 +4,10 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Clear;
 
-use crate::app::actions::SETTINGS_COUNT;
+use crate::app::actions::{SettingRow, setting_rows};
 use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
 use crate::app::models::{ModelPickerFocus, effort_description};
-use crate::app::state::{KittyImagePlacement, ThemeCategory, ThemePickerPane};
+use crate::app::state::{KittyImagePlacement, ThemeCategory, ThemePickerPane, wrap_line};
 use crate::app::{ActiveModal, AppState};
 use crate::config::ThemePreset;
 use crate::theme::ThemePalette;
@@ -29,6 +29,8 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ActiveModal::UsageModal => render_usage_modal(frame, area, app),
         ActiveModal::SettingsModal => render_settings_modal(frame, area, app),
         ActiveModal::InfoModal => render_info_modal(frame, area, app),
+        ActiveModal::Question => render_question_modal(frame, area, app),
+        ActiveModal::Confirm => render_confirm_modal(frame, area, app),
     }
 }
 
@@ -944,14 +946,24 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ("Ctrl+Y", "Copy latest code block (or mouse-drag to copy)"),
         ("Alt+T / /theme", "Theme presets & Matugen/Caelestia sync"),
         ("Alt+U / /usage", "View session tokens & agy account quota"),
-        (
-            "Alt+S / /settings",
-            "Edit agy settings.json & xagy UI options",
-        ),
+        ("Alt+S / /settings", "Edit all agy and xagy settings"),
         (
             "/mcp / /plugins",
-            "View configured MCP servers & installed plugins",
+            "MCP servers & plugins (/mcp enable <name>)",
         ),
+        (
+            "!command",
+            "Run a shell command and share the output with agy",
+        ),
+        (
+            "/btw <question>",
+            "Ask on the side, without changing the chat",
+        ),
+        ("/fork", "Continue in a copy of this conversation"),
+        ("/add-dir <folder>", "Add a folder to the workspace"),
+        ("Alt+E", "Write the prompt in your editor"),
+        ("/agy", "Open this conversation in agy itself"),
+        ("/login / /doctor", "Sign in / check for problems"),
         ("Ctrl+P / /resume", "Resume past conversation (Ctrl+N new)"),
         (
             "Alt+M / /model",
@@ -1348,7 +1360,7 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
 fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let p = &app.palette;
     let box_w = area.width.saturating_sub(4).clamp(54, 74);
-    let box_h = 18u16.min(area.height.saturating_sub(2));
+    let box_h = 26u16.min(area.height.saturating_sub(2));
     let popup = Rect {
         x: area.x + area.width.saturating_sub(box_w) / 2,
         y: area.y + area.height.saturating_sub(box_h) / 2,
@@ -1361,42 +1373,56 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     draw_cinema_modal_box(
         popup,
         buf,
-        " Settings (`agy` + `xagy`) · ↑↓ select · ←→/Enter toggle · Esc close ",
+        " Settings · ↑↓ select · ←→ change · Esc close ",
         p,
     );
     let scrim = p.bg_elevated;
     let mw = popup.width.saturating_sub(4);
 
     let on_off = |b: bool| if b { "on" } else { "off" }.to_string();
-    let items: [(&str, String); SETTINGS_COUNT] = [
-        ("agy Model (see Alt+M)", app.agy_settings.model.clone()),
-        ("Tool Permission", app.agy_settings.tool_permission.clone()),
-        (
-            "Artifact Review Policy",
-            app.agy_settings.artifact_review_policy.clone(),
-        ),
-        (
-            "Non-Workspace Access",
-            on_off(app.agy_settings.allow_non_workspace_access),
-        ),
-        ("Notifications", on_off(app.agy_settings.notifications)),
-        ("agy Editor Mode", app.agy_settings.editor_mode.clone()),
-        ("External Editor", app.agy_settings.editor.clone()),
-        ("Queued Messages", app.agy_settings.queued_messages.clone()),
-        ("xagy Glass Transparency", on_off(app.config.theme.glass)),
-        ("xagy Theme (see Alt+T)", app.config.theme.display_label()),
-        (
-            "xagy Diff Style",
-            app.config.ui.diff_style.label().to_string(),
-        ),
-        (
-            "xagy Code Line Numbers",
-            on_off(app.config.ui.show_line_numbers),
-        ),
-        ("xagy Vim Mode", on_off(app.config.ui.vim_mode)),
-    ];
+    let rows = setting_rows(app);
+    let ui = &app.config.ui;
+    let items: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| match row {
+            SettingRow::Model => ("Model (Alt+M)".to_string(), app.current_model_label()),
+            SettingRow::Agy(i) => {
+                let spec = &app.agy_settings.specs[*i];
+                (spec.label.clone(), app.agy_settings.display(spec))
+            }
+            SettingRow::Theme => (
+                "xagy theme (Alt+T)".to_string(),
+                app.config.theme.display_label(),
+            ),
+            SettingRow::Glass => (
+                "xagy transparent background".to_string(),
+                on_off(app.config.theme.glass),
+            ),
+            SettingRow::DiffStyle => (
+                "xagy diff style".to_string(),
+                ui.diff_style.label().to_string(),
+            ),
+            SettingRow::LineNumbers => (
+                "xagy code line numbers".to_string(),
+                on_off(ui.show_line_numbers),
+            ),
+            SettingRow::Vim => ("xagy vim mode".to_string(), on_off(ui.vim_mode)),
+        })
+        .collect();
+    let help = match rows[app.settings_selected.min(rows.len() - 1)] {
+        SettingRow::Agy(i) => {
+            let spec = &app.agy_settings.specs[i];
+            let note = if spec.agy_screen_only() && !spec.help.contains("agy") {
+                " (agy's own screen)"
+            } else {
+                ""
+            };
+            format!("{}{note}", spec.help)
+        }
+        _ => String::new(),
+    };
 
-    let max_rows = popup.height.saturating_sub(4).max(1) as usize;
+    let max_rows = popup.height.saturating_sub(6).max(1) as usize;
     let sel = app.settings_selected.min(items.len() - 1);
     let scroll = sel.saturating_sub(max_rows.saturating_sub(1));
 
@@ -1455,14 +1481,22 @@ fn render_settings_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     put_str(
         buf,
         popup.x + 2,
+        popup.y + popup.height.saturating_sub(3),
+        &help,
+        Style::default().fg(p.fg_secondary).bg(scrim),
+        mw,
+    );
+    put_str(
+        buf,
+        popup.x + 2,
         popup.y + popup.height.saturating_sub(2),
-        "Changes are saved immediately",
+        "Saved immediately · e edit settings.json · r refresh the list",
         Style::default().fg(p.fg_muted).bg(scrim),
         mw,
     );
 }
 
-fn render_info_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+fn render_info_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let p = &app.palette;
     let popup = centered_rect(76, 62, area);
     frame.render_widget(Clear, popup);
@@ -1473,17 +1507,18 @@ fn render_info_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     let scrim = p.bg_elevated;
     let mw = popup.width.saturating_sub(4);
     let max_rows = popup.height.saturating_sub(3).max(1) as usize;
-    let scroll = app
-        .info_modal_scroll
-        .min(app.info_modal_lines.len().saturating_sub(max_rows));
-
-    for (i, line) in app
+    let lines: Vec<String> = app
         .info_modal_lines
         .iter()
-        .skip(scroll)
-        .take(max_rows)
-        .enumerate()
-    {
+        .flat_map(|l| wrap_line(l, mw as usize))
+        .collect();
+    app.info_modal_rows = lines.len();
+    let scroll = app
+        .info_modal_scroll
+        .min(lines.len().saturating_sub(max_rows));
+    app.info_modal_scroll = scroll;
+
+    for (i, line) in lines.iter().skip(scroll).take(max_rows).enumerate() {
         put_str(
             buf,
             popup.x + 2,
@@ -1493,6 +1528,206 @@ fn render_info_modal(frame: &mut Frame, area: Rect, app: &AppState) {
             mw,
         );
     }
+}
+
+/// A box in the middle, just high enough for its content.
+fn dialog_rect(area: Rect, width: u16, rows: usize) -> Rect {
+    let w = width
+        .min(area.width.saturating_sub(2))
+        .max(20)
+        .min(area.width);
+    let h = (rows as u16 + 4).min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn render_confirm_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let Some(c) = &app.confirm else { return };
+    let p = &app.palette;
+    let inner = 70u16.min(area.width.saturating_sub(2)).saturating_sub(4);
+    let mut lines: Vec<String> = c
+        .lines
+        .iter()
+        .flat_map(|l| wrap_line(l, inner as usize))
+        .collect();
+    lines.push(String::new());
+    let popup = dialog_rect(area, 70, lines.len() + 1);
+    frame.render_widget(Clear, popup);
+    let buf = frame.buffer_mut();
+    draw_cinema_modal_box(popup, buf, &format!(" {} ", c.title), p);
+    let base = Style::default().bg(p.bg_elevated);
+    for (i, line) in lines.iter().enumerate() {
+        let y = popup.y + 2 + i as u16;
+        put_str(buf, popup.x + 2, y, line, base.fg(p.fg_primary), inner);
+    }
+    let send = if c.text.is_some() {
+        " · s send as a message"
+    } else {
+        ""
+    };
+    put_str(
+        buf,
+        popup.x + 2,
+        popup.y + popup.height.saturating_sub(2),
+        &format!("Enter {}{send} · Esc cancel", c.action),
+        base.fg(p.accent_primary).add_modifier(Modifier::BOLD),
+        inner,
+    );
+}
+
+fn render_question_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+    let Some(q) = &app.question else { return };
+    let p = &app.palette;
+    let base = Style::default().bg(p.bg_elevated);
+    let strong = base.fg(p.accent_primary).add_modifier(Modifier::BOLD);
+    let inner = 76u16.min(area.width.saturating_sub(2)).saturating_sub(4);
+    let wrap = |text: &str, indent: usize| -> Vec<String> {
+        text.lines()
+            .flat_map(|l| wrap_line(l, (inner as usize).saturating_sub(indent)))
+            .collect()
+    };
+
+    let mut lines: Vec<(String, Style)> = Vec::new();
+    let mut cursor_line = 0;
+    let Some(field) = q.field() else {
+        // A form without fields only needs a yes or no
+        lines.extend(
+            wrap(&q.request.message, 0)
+                .into_iter()
+                .map(|l| (l, base.fg(p.fg_primary))),
+        );
+        draw_question_box(
+            frame,
+            area,
+            p,
+            " agy asks ",
+            &lines,
+            0,
+            "Enter OK · Esc cancel",
+        );
+        return;
+    };
+    if q.request.message != "The agent has a question." {
+        lines.extend(
+            wrap(&q.request.message, 0)
+                .into_iter()
+                .map(|l| (l, base.fg(p.fg_secondary))),
+        );
+        lines.push((String::new(), base));
+    }
+    lines.extend(
+        wrap(&field.title, 0)
+            .into_iter()
+            .map(|l| (l, base.fg(p.fg_primary).add_modifier(Modifier::BOLD))),
+    );
+    lines.push((String::new(), base));
+
+    let typed = format!("{}▏", q.text);
+    for (i, (_, label)) in field.choices.iter().enumerate() {
+        let here = i == q.selected;
+        let mark = match (field.multiple, q.checked.get(i)) {
+            (true, Some(true)) => "[x] ",
+            (true, _) => "[ ] ",
+            _ => "",
+        };
+        if here {
+            cursor_line = lines.len();
+        }
+        let style = if here { strong } else { base.fg(p.fg_primary) };
+        for (n, part) in wrap(label, 10).into_iter().enumerate() {
+            let head = if n == 0 {
+                format!("{} {}. {mark}", if here { "▸" } else { " " }, i + 1)
+            } else {
+                " ".repeat(5 + mark.len())
+            };
+            lines.push((format!("{head}{part}"), style));
+        }
+    }
+    if field.choices.is_empty() {
+        cursor_line = lines.len();
+        lines.extend(
+            wrap(&typed, 2)
+                .into_iter()
+                .map(|l| (format!("▸ {l}"), strong)),
+        );
+    } else if field.other_key.is_some() {
+        let here = q.on_other();
+        if here {
+            cursor_line = lines.len();
+        }
+        let text = match (here, q.text.is_empty()) {
+            (true, _) => typed,
+            (false, true) => "type your own answer".to_string(),
+            (false, false) => q.text.clone(),
+        };
+        let style = if here { strong } else { base.fg(p.fg_muted) };
+        for (n, part) in wrap(&text, 12).into_iter().enumerate() {
+            let head = match (n, here) {
+                (0, true) => "▸ Other: ",
+                (0, false) => "  Other: ",
+                _ => "         ",
+            };
+            lines.push((format!("{head}{part}"), style));
+        }
+    }
+    if let Some(problem) = &q.problem {
+        lines.push((String::new(), base));
+        lines.push((problem.clone(), base.fg(p.error)));
+    }
+    let total = q.request.fields.len();
+    let title = if total > 1 {
+        format!(" agy asks · {} of {total} ", q.step + 1)
+    } else {
+        " agy asks ".to_string()
+    };
+    let hint = match (field.choices.is_empty(), field.multiple) {
+        (true, _) => "Enter answer · Esc skip",
+        (_, true) => "↑↓ move · Space select · Enter answer · Esc skip",
+        _ => "↑↓ move · Enter answer · Esc skip",
+    };
+    draw_question_box(frame, area, p, &title, &lines, cursor_line, hint);
+}
+
+fn draw_question_box(
+    frame: &mut Frame,
+    area: Rect,
+    p: &ThemePalette,
+    title: &str,
+    lines: &[(String, Style)],
+    cursor_line: usize,
+    hint: &str,
+) {
+    let popup = dialog_rect(area, 76, lines.len() + 2);
+    frame.render_widget(Clear, popup);
+    let buf = frame.buffer_mut();
+    draw_cinema_modal_box(popup, buf, title, p);
+    let inner = popup.width.saturating_sub(4);
+    let view = popup.height.saturating_sub(5).max(1) as usize;
+    let scroll = (cursor_line + 2)
+        .saturating_sub(view)
+        .min(lines.len().saturating_sub(view));
+    for (i, (line, style)) in lines.iter().skip(scroll).take(view).enumerate() {
+        put_str(
+            buf,
+            popup.x + 2,
+            popup.y + 2 + i as u16,
+            line,
+            *style,
+            inner,
+        );
+    }
+    put_str(
+        buf,
+        popup.x + 2,
+        popup.y + popup.height.saturating_sub(2),
+        hint,
+        Style::default().fg(p.fg_muted).bg(p.bg_elevated),
+        inner,
+    );
 }
 
 fn compact_display_path(path: &std::path::Path, max_chars: usize) -> String {

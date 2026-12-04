@@ -7,11 +7,13 @@ use tokio::sync::mpsc;
 
 use xagy::acp::protocol::{SessionUpdate, ToolCallData, ToolContentBlock};
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
+use xagy::app::actions::{SettingRow, setting_rows};
 use xagy::app::actions::{
     handle_key_event, handle_mouse_event, handle_mouse_input, handle_paste_event,
 };
+use xagy::app::agy_settings::AgySettings;
 use xagy::app::models::ModelPickerFocus;
-use xagy::app::state::{ActiveModal, AppState, Focus, SidebarTab, ThemePickerPane, Turn};
+use xagy::app::state::{ActiveModal, AppState, Focus, Job, SidebarTab, ThemePickerPane, Turn};
 use xagy::app::vim::VimMode;
 use xagy::config::{Config, DiffStyle, ThemeMode, ThemePreset, WatcherSource};
 use xagy::ui;
@@ -33,6 +35,7 @@ async fn setup_demo_app() -> (
     let mut app = AppState::new(Config::default(), "/tmp".to_string());
     app.is_demo = true;
     app.orch_settings_path = None;
+    app.agy_settings = AgySettings::load(None, None);
     app.last_model_path = None;
     app.config_save_path = None;
     app.apply_session_init(sess, false);
@@ -1010,7 +1013,7 @@ async fn usage_and_settings_modals_render_and_persist_agy_settings() {
     let settings_path = dir.join("settings.json");
     std::fs::write(
         &settings_path,
-        r#"{"toolPermission":"ask","customKeep":"yes"}"#,
+        r#"{"toolPermission":"request-review","customKeep":"yes"}"#,
     )
     .unwrap();
     app.orch_settings_path = Some(settings_path.clone());
@@ -1038,7 +1041,7 @@ async fn usage_and_settings_modals_render_and_persist_agy_settings() {
     )
     .await;
 
-    // Open /settings via Alt+S, move down to Tool Permission, press Right -> saves "always-proceed"
+    // Open /settings via Alt+S, move down to Tool Permission, press Right -> saves "proceed-in-sandbox"
     handle_key_event(
         &mut app,
         &backend,
@@ -1055,15 +1058,26 @@ async fn usage_and_settings_modals_render_and_persist_agy_settings() {
     handle_key_event(
         &mut app,
         &backend,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &backend,
         KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
     )
     .await;
-    assert_eq!(app.agy_settings.tool_permission, "always-proceed");
+    assert_eq!(
+        app.agy_settings.text("toolPermission"),
+        "proceed-in-sandbox"
+    );
 
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(saved["customKeep"], "yes");
-    assert_eq!(saved["toolPermission"], "always-proceed");
+    assert_eq!(saved["toolPermission"], "proceed-in-sandbox");
+    // Nothing else may be written: agy's other defaults stay agy's own business
+    assert_eq!(saved.as_object().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1723,7 +1737,10 @@ async fn vim_mode_is_off_by_default_and_toggles_persistently() {
 
     // Off again from the settings modal
     app.modal = ActiveModal::SettingsModal;
-    app.settings_selected = 12;
+    app.settings_selected = setting_rows(&app)
+        .iter()
+        .position(|r| *r == SettingRow::Vim)
+        .unwrap();
     press(&mut app, &backend, KeyCode::Enter).await;
     assert!(!app.config.ui.vim_mode);
     assert!(!Config::load_from(&path).unwrap().ui.vim_mode);
@@ -2087,4 +2104,232 @@ async fn command_line_flags_are_never_saved_to_the_config_file() {
     assert_eq!(saved.backend.command, "agy");
     assert!(app.config.backend.dangerously_skip_permissions);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn draw(app: &mut AppState) -> String {
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    buffer_to_string(&term)
+}
+
+async fn command(app: &mut AppState, backend: &Arc<dyn AcpBackend>, text: &str) {
+    app.focus = Focus::Composer;
+    app.composer.clear();
+    app.composer.insert_str(text);
+    press(app, backend, KeyCode::Enter).await;
+}
+
+fn permission(id: u64) -> BackendEvent {
+    BackendEvent::PermissionRequested(xagy::acp::protocol::PermissionRequest {
+        rpc_id: serde_json::json!(id),
+        session_id: "demo-session-001".into(),
+        tool_call: None,
+        options: vec![xagy::acp::protocol::PermissionOption {
+            option_id: "ok".into(),
+            name: format!("Allow {id}"),
+            kind: "allow_once".into(),
+        }],
+    })
+}
+
+#[tokio::test]
+async fn requests_from_agy_wait_in_line_and_questions_are_answered() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mock = Arc::new(MockAcpBackend::new(tx));
+    let backend: Arc<dyn AcpBackend> = mock.clone();
+    let (mut app, _, _rx2) = setup_demo_app().await;
+
+    let question = xagy::acp::protocol::QuestionRequest::parse(
+        serde_json::json!("7"),
+        &serde_json::json!({ "sessionId": "demo-session-001",
+            "message": "The agent has a question.",
+            "requestedSchema": { "properties": {
+                "q1": { "type": "string", "title": "Tea or coffee?", "oneOf": [
+                    { "const": "1", "title": "Tea" }, { "const": "2", "title": "Coffee" }] },
+                "q1_other": { "type": "string" } } } }),
+    )
+    .unwrap();
+    app.handle_backend_event(permission(1));
+    app.handle_backend_event(permission(2));
+    app.handle_backend_event(BackendEvent::QuestionAsked(question));
+
+    assert!(draw(&mut app).contains("Allow 1"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(draw(&mut app).contains("Allow 2"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    let screen = draw(&mut app);
+    assert!(screen.contains("Tea or coffee?") && screen.contains("Other:"));
+    press(&mut app, &backend, KeyCode::Down).await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.modal, ActiveModal::None);
+    let answers = mock.answers.lock().await;
+    let want = serde_json::json!({ "q1": "2" })
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        *answers,
+        [xagy::acp::protocol::QuestionAnswer::Accept(want)]
+    );
+}
+
+#[tokio::test]
+async fn agy_only_and_unknown_commands_never_cost_a_prompt() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let turns = app.turns.len();
+
+    command(&mut app, &backend, "/permissions").await;
+    assert_eq!(app.modal, ActiveModal::Confirm);
+    assert!(draw(&mut app).contains("Type /permissions in agy"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(
+        app.job.take(),
+        Some(Job::OpenAgy(Some("permissions".into())))
+    );
+
+    // Something a later agy might add
+    command(&mut app, &backend, "/hologram now").await;
+    assert_eq!(app.modal, ActiveModal::Confirm);
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.composer.text(), "/hologram now");
+    assert!(app.job.is_none());
+    assert_eq!(app.turns.len(), turns);
+
+    // The user can still send it, and paths are ordinary text
+    press(&mut app, &backend, KeyCode::Enter).await;
+    press(&mut app, &backend, KeyCode::Char('s')).await;
+    assert_eq!(app.turns.len(), turns + 1);
+    app.streaming = false;
+    command(&mut app, &backend, "/etc/hosts looks wrong").await;
+    assert_eq!(app.turns.len(), turns + 2);
+}
+
+#[tokio::test]
+async fn every_listed_command_does_something() {
+    for c in xagy::app::commands::COMMANDS {
+        let (mut app, backend, _rx) = setup_demo_app().await;
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        app.ui_tx = Some(ui_tx);
+        let before = (
+            format!("{:?}", app.config),
+            app.turns.len(),
+            app.session_id.clone(),
+        );
+        command(&mut app, &backend, &format!("/{}", c.name)).await;
+        let changed = app.modal != ActiveModal::None
+            || app.job.is_some()
+            || app.should_quit
+            || app.toast.is_some()
+            || app.diff_inspector_open
+            || (
+                format!("{:?}", app.config),
+                app.turns.len(),
+                app.session_id.clone(),
+            ) != before;
+        assert!(changed, "/{} did nothing", c.name);
+        draw(&mut app);
+    }
+}
+
+#[tokio::test]
+async fn messages_are_held_while_agy_works_if_agy_is_set_to_queue() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.begin_prompt();
+    let turns = app.turns.len();
+    command(&mut app, &backend, "also fix the docs").await;
+    assert_eq!(app.queued, ["also fix the docs"]);
+    assert_eq!(app.turns.len(), turns);
+    assert!(draw(&mut app).contains("1 queued"));
+
+    // An interrupt gives it back instead of starting agy again
+    let finish = |reason: &str| BackendEvent::PromptFinished {
+        session_id: "demo-session-001".into(),
+        result: Ok(xagy::acp::protocol::PromptResult {
+            stop_reason: Some(reason.into()),
+            usage: None,
+        }),
+    };
+    app.handle_backend_event(finish("cancelled"));
+    assert!(app.queued.is_empty());
+    assert_eq!(app.composer.text(), "also fix the docs");
+
+    app.begin_prompt();
+    press(&mut app, &backend, KeyCode::Enter).await;
+    app.handle_backend_event(finish("end_turn"));
+    xagy::app::run_command::send_queued(&mut app, &backend).await;
+    assert!(app.queued.is_empty() && app.streaming);
+
+    app.agy_settings
+        .values
+        .insert("queuedMessages".into(), "send-immediately".into());
+    let turns = app.turns.len();
+    command(&mut app, &backend, "now").await;
+    assert_eq!(app.turns.len(), turns + 1);
+}
+
+#[tokio::test]
+async fn shell_output_is_shared_with_the_next_prompt() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mock = Arc::new(MockAcpBackend::new(tx));
+    let backend: Arc<dyn AcpBackend> = mock.clone();
+    let (mut app, _, _rx2) = setup_demo_app().await;
+    app.cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    app.ui_tx = Some(ui_tx);
+
+    command(&mut app, &backend, "!echo from-the-shell").await;
+    assert!(draw(&mut app).contains("running…"));
+    app.handle_ui_async_event(ui_rx.recv().await.unwrap());
+    assert!(draw(&mut app).contains("    from-the-shell"));
+    command(&mut app, &backend, "what was that?").await;
+    let sent = mock.last_prompt.lock().await.clone();
+    assert!(sent.contains("from-the-shell") && sent.ends_with("what was that?"));
+    assert!(app.shell_context.is_empty());
+}
+
+#[tokio::test]
+async fn side_questions_stay_out_of_the_chat() {
+    let (mut app, backend, mut rx) = setup_demo_app().await;
+    let turns = app.turns.len();
+    command(&mut app, &backend, "/btw what is ACP?").await;
+    assert_eq!(app.modal, ActiveModal::InfoModal);
+    while !app.btw.as_ref().unwrap().done {
+        app.handle_backend_event(rx.recv().await.unwrap());
+    }
+    assert!(!app.streaming);
+    assert_eq!(app.turns.len(), turns);
+    assert!(app.btw.as_ref().unwrap().answer.contains("what is ACP?"));
+    assert!(draw(&mut app).contains("Received your prompt"));
+    xagy::app::run_command::finish_btw(&mut app, &backend).await;
+    assert!(app.finished_btw.is_none());
+}
+
+#[tokio::test]
+async fn a_crash_of_agy_keeps_the_prompt_and_offers_a_restart() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.begin_prompt();
+    app.handle_backend_event(permission(1));
+    app.handle_backend_event(BackendEvent::StderrLine("error: out of memory".into()));
+    app.handle_backend_event(BackendEvent::Disconnected("agy stopped".into()));
+    assert!(!app.streaming);
+    assert_eq!(app.modal, ActiveModal::None);
+    let screen = draw(&mut app);
+    assert!(screen.contains("agy stopped") && screen.contains("out of memory"));
+
+    command(&mut app, &backend, "try again").await;
+    assert_eq!(app.job, Some(Job::Reconnect));
+    assert_eq!(app.composer.text(), "try again");
+}
+
+#[tokio::test]
+async fn signed_out_errors_offer_to_sign_in() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.begin_prompt();
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: "demo-session-001".into(),
+        result: Err("Authentication required".into()),
+    });
+    assert!(draw(&mut app).contains("Enter sign in"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.job, Some(Job::Login));
 }

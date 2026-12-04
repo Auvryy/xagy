@@ -1,9 +1,9 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 
 use crate::acp::protocol::{
     InitializeResult, PermissionDecision, PermissionRequest, PromptImage, PromptResult,
-    SessionStateInit, SessionSummary, SessionUpdate,
+    QuestionAnswer, QuestionRequest, SessionStateInit, SessionSummary, SessionUpdate,
 };
 
 #[derive(Debug, Clone)]
@@ -13,6 +13,7 @@ pub enum BackendEvent {
         update: SessionUpdate,
     },
     PermissionRequested(PermissionRequest),
+    QuestionAsked(QuestionRequest),
     PromptFinished {
         session_id: String,
         result: Result<PromptResult, String>,
@@ -56,4 +57,33 @@ pub trait AcpBackend: Send + Sync {
         request: &PermissionRequest,
         decision: PermissionDecision,
     ) -> Result<()>;
+
+    async fn respond_question(
+        &self,
+        _request: &QuestionRequest,
+        _answer: QuestionAnswer,
+    ) -> Result<()> {
+        bail!("this agent does not ask questions")
+    }
+
+    /// Extra workspace folders, sent with every session that is opened afterwards.
+    async fn set_extra_dirs(&self, _dirs: Vec<String>) {}
+
+    /// Copy a conversation into a new session.
+    async fn fork_session(&self, _session_id: &str, _cwd: &str) -> Result<SessionStateInit> {
+        bail!("this agent cannot fork conversations")
+    }
+
+    /// Reopen a session without replaying its history.
+    async fn resume_session(&self, _session_id: &str, _cwd: &str) -> Result<SessionStateInit> {
+        bail!("this agent cannot resume conversations")
+    }
+
+    async fn authenticate(&self, _method_id: &str) -> Result<()> {
+        bail!("this agent has no sign-in")
+    }
+
+    async fn logout(&self) -> Result<()> {
+        bail!("this agent has no sign-out")
+    }
 }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -13,8 +13,10 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use crate::acp::backend::{AcpBackend, BackendEvent};
 use crate::acp::protocol::{
     InitializeResult, PermissionDecision, PermissionRequest, PermissionRequestParams, PromptImage,
-    PromptResult, SessionListResult, SessionStateInit, SessionSummary, SessionUpdateNotification,
+    PromptResult, QuestionAnswer, QuestionRequest, SessionListResult, SessionStateInit,
+    SessionSummary, SessionUpdateNotification,
 };
+use crate::app::agy_data::resolve_command;
 use crate::config::BackendConfig;
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -22,6 +24,9 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>
 pub struct StdioAcpBackend {
     writer_tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
+    /// Set once the process is gone, so later requests fail instead of waiting forever.
+    closed: Arc<AtomicBool>,
+    extra_dirs: Mutex<Vec<String>>,
     next_id: AtomicU64,
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     _child: Arc<Mutex<Child>>,
@@ -32,7 +37,7 @@ impl StdioAcpBackend {
         cfg: &BackendConfig,
         event_tx: mpsc::UnboundedSender<BackendEvent>,
     ) -> Result<Self> {
-        let mut cmd = Command::new(&cfg.command);
+        let mut cmd = Command::new(resolve_command(&cfg.command));
         cmd.args(&cfg.args);
         if cfg.dangerously_skip_permissions
             && !cfg
@@ -61,6 +66,7 @@ impl StdioAcpBackend {
 
         let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
 
         // Writer task
         tokio::spawn(async move {
@@ -92,6 +98,8 @@ impl StdioAcpBackend {
 
         // Stdout JSON-RPC reader task
         let pending_reader = Arc::clone(&pending);
+        let closed_reader = Arc::clone(&closed);
+        let reply_tx = writer_tx.clone();
         let ev_tx = event_tx.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -108,18 +116,36 @@ impl StdioAcpBackend {
                 let has_id = val.get("id").is_some() && !val["id"].is_null();
 
                 if has_method && has_id {
-                    // Server-to-client JSON-RPC request
-                    if val["method"].as_str() == Some("session/request_permission")
-                        && let Some(params) = val.get("params").cloned()
-                        && let Ok(parsed) =
+                    let params = val.get("params").cloned().unwrap_or(Value::Null);
+                    let event = match val["method"].as_str() {
+                        Some("session/request_permission") => {
                             serde_json::from_value::<PermissionRequestParams>(params)
-                    {
-                        let _ = ev_tx.send(BackendEvent::PermissionRequested(PermissionRequest {
-                            rpc_id: val["id"].clone(),
-                            session_id: parsed.session_id,
-                            tool_call: parsed.tool_call,
-                            options: parsed.options,
-                        }));
+                                .ok()
+                                .map(|parsed| {
+                                    BackendEvent::PermissionRequested(PermissionRequest {
+                                        rpc_id: val["id"].clone(),
+                                        session_id: parsed.session_id,
+                                        tool_call: parsed.tool_call,
+                                        options: parsed.options,
+                                    })
+                                })
+                        }
+                        Some("elicitation/create") => {
+                            QuestionRequest::parse(val["id"].clone(), &params)
+                                .map(BackendEvent::QuestionAsked)
+                        }
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        let _ = ev_tx.send(event);
+                    } else {
+                        // Answer anyway: agy would wait for a reply that never comes
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": val["id"],
+                            "error": { "code": -32601, "message": "Not supported by xagy" }
+                        });
+                        let _ = reply_tx.send(reply.to_string());
                     }
                     continue;
                 }
@@ -158,27 +184,60 @@ impl StdioAcpBackend {
 
             // Fail any remaining pending calls
             let mut map = pending_reader.lock().await;
+            closed_reader.store(true, Ordering::SeqCst);
             for (_, tx) in map.drain() {
-                let _ = tx.send(Err("ACP backend process disconnected".to_string()));
+                let _ = tx.send(Err("agy is not running".to_string()));
             }
-            let _ = ev_tx.send(BackendEvent::Disconnected(
-                "ACP backend process exited".to_string(),
-            ));
+            let _ = ev_tx.send(BackendEvent::Disconnected("agy stopped".to_string()));
         });
 
         Ok(Self {
             writer_tx,
             pending,
+            closed,
+            extra_dirs: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
             event_tx,
             _child: Arc::new(Mutex::new(child)),
         })
     }
 
-    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+    /// Register a request and get the channel its answer arrives on.
+    async fn expect_response(&self) -> Result<(u64, oneshot::Receiver<Result<Value, String>>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        let mut map = self.pending.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(anyhow!("agy is not running"));
+        }
+        map.insert(id, tx);
+        Ok((id, rx))
+    }
+
+    async fn open_session(
+        &self,
+        method: &str,
+        session_id: Option<&str>,
+        cwd: &str,
+    ) -> Result<SessionStateInit> {
+        let mut params = json!({ "cwd": cwd, "mcpServers": [] });
+        if let Some(id) = session_id {
+            params["sessionId"] = json!(id);
+        }
+        let dirs = self.extra_dirs.lock().await.clone();
+        if !dirs.is_empty() {
+            params["additionalDirectories"] = json!(dirs);
+        }
+        let mut res = self.request(method, params).await?;
+        // `session/resume` and `session/load` may leave the id out
+        if let (Some(id), Some(obj)) = (session_id, res.as_object_mut()) {
+            obj.entry("sessionId").or_insert_with(|| json!(id));
+        }
+        Ok(serde_json::from_value(res)?)
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let (id, rx) = self.expect_response().await?;
 
         let payload = json!({
             "jsonrpc": "2.0",
@@ -216,7 +275,9 @@ impl AcpBackend for StdioAcpBackend {
                     "protocolVersion": 1,
                     "clientCapabilities": {
                         "fs": { "readTextFile": false, "writeTextFile": false },
-                        "terminal": false
+                        "terminal": false,
+                        "auth": { "terminal": true },
+                        "elicitation": { "form": {} }
                     },
                     "clientInfo": {
                         "name": "xagy",
@@ -235,20 +296,12 @@ impl AcpBackend for StdioAcpBackend {
     }
 
     async fn new_session(&self, cwd: &str) -> Result<SessionStateInit> {
-        let res = self
-            .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
-            .await?;
-        Ok(serde_json::from_value(res)?)
+        self.open_session("session/new", None, cwd).await
     }
 
     async fn load_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
-        let res = self
-            .request(
-                "session/load",
-                json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] }),
-            )
-            .await?;
-        Ok(serde_json::from_value(res)?)
+        self.open_session("session/load", Some(session_id), cwd)
+            .await
     }
 
     async fn close_session(&self, session_id: &str) -> Result<()> {
@@ -264,9 +317,7 @@ impl AcpBackend for StdioAcpBackend {
         text: &str,
         images: &[PromptImage],
     ) -> Result<()> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        let (id, rx) = self.expect_response().await?;
 
         let mut blocks: Vec<Value> = images
             .iter()
@@ -374,5 +425,46 @@ impl AcpBackend for StdioAcpBackend {
             "id": request.rpc_id,
             "result": { "outcome": outcome }
         }))
+    }
+
+    async fn respond_question(
+        &self,
+        request: &QuestionRequest,
+        answer: QuestionAnswer,
+    ) -> Result<()> {
+        let result = match answer {
+            QuestionAnswer::Accept(content) => json!({ "action": "accept", "content": content }),
+            QuestionAnswer::Cancel => json!({ "action": "cancel" }),
+        };
+        self.send_raw(json!({ "jsonrpc": "2.0", "id": request.rpc_id, "result": result }))
+    }
+
+    async fn set_extra_dirs(&self, dirs: Vec<String>) {
+        *self.extra_dirs.lock().await = dirs;
+    }
+
+    async fn fork_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
+        let res = self
+            .request(
+                "session/fork",
+                json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] }),
+            )
+            .await?;
+        Ok(serde_json::from_value(res)?)
+    }
+
+    async fn resume_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
+        self.open_session("session/resume", Some(session_id), cwd)
+            .await
+    }
+
+    async fn authenticate(&self, method_id: &str) -> Result<()> {
+        self.request("authenticate", json!({ "methodId": method_id }))
+            .await
+            .map(drop)
+    }
+
+    async fn logout(&self) -> Result<()> {
+        self.request("logout", json!({})).await.map(drop)
     }
 }

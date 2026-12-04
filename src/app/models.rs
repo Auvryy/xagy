@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::acp::protocol::ModelInfo;
+use crate::app::agy_settings::write_settings;
 use crate::app::files::fuzzy_score;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,23 +60,7 @@ pub fn save_last_model_to(
         }
     }
     if let Some(sp) = settings_path {
-        let mut root: serde_json::Value = if let Ok(raw) = std::fs::read_to_string(sp) {
-            serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
-        } else {
-            serde_json::json!({})
-        };
-        if !root.is_object() {
-            root = serde_json::json!({});
-        }
-        if let Some(obj) = root.as_object_mut() {
-            obj.insert("model".to_string(), serde_json::json!(model_name));
-        }
-        if let Some(parent) = sp.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(&root) {
-            let _ = std::fs::write(sp, text);
-        }
+        let _ = write_settings(sp, &[("model", serde_json::json!(model_name))]);
     }
 }
 
@@ -115,8 +100,8 @@ pub fn load_last_model_from(
     None
 }
 
-pub fn load_agy_orchestrator_settings() -> OrchestratorConfig {
-    let Some(path) = agy_settings_path() else {
+pub fn load_agy_orchestrator_settings(path: Option<&std::path::Path>) -> OrchestratorConfig {
+    let Some(path) = path else {
         return OrchestratorConfig::default();
     };
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -141,41 +126,14 @@ pub fn load_agy_orchestrator_settings() -> OrchestratorConfig {
     cfg
 }
 
-pub fn save_agy_orchestrator_settings(cfg: &OrchestratorConfig) -> std::io::Result<()> {
-    let Some(path) = agy_settings_path() else {
-        return Ok(());
-    };
-    save_agy_orchestrator_settings_to(&path, cfg)
-}
-
 pub fn save_agy_orchestrator_settings_to(
     path: &std::path::Path,
     cfg: &OrchestratorConfig,
 ) -> std::io::Result<()> {
-    let mut root: serde_json::Value = if let Ok(raw) = std::fs::read_to_string(path) {
-        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-    if !root.is_object() {
-        root = serde_json::json!({});
-    }
-    let planner_str = format!("{} ({})", cfg.planner_family, cfg.planner_effort);
-    let executor_str = format!("{} ({})", cfg.executor_family, cfg.executor_effort);
-    if let Some(obj) = root.as_object_mut() {
-        obj.insert(
-            "orchestrator".to_string(),
-            serde_json::json!({
-                "planner": planner_str,
-                "executor": executor_str,
-            }),
-        );
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let formatted = serde_json::to_string_pretty(&root).map_err(std::io::Error::other)?;
-    std::fs::write(path, formatted)
+    let planner = format!("{} ({})", cfg.planner_family, cfg.planner_effort);
+    let executor = format!("{} ({})", cfg.executor_family, cfg.executor_effort);
+    let value = serde_json::json!({ "planner": planner, "executor": executor });
+    write_settings(path, &[("orchestrator", value)])
 }
 
 pub fn resolve_orchestrator_model_id(orch_family: &ModelFamily, planner_family: &str) -> String {

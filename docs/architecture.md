@@ -34,11 +34,16 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/acp/stdio.rs` | Real backend: child process and JSON-RPC |
 | `src/acp/mock.rs` | Scripted offline backend |
 | `src/app/state.rs` | `AppState`, the composer buffer, backend events, slash command list, conversation cache |
-| `src/app/actions.rs` | Key, mouse and paste handling, sending prompts, local commands |
+| `src/app/actions.rs` | Key, mouse and paste handling, sending prompts, settings |
+| `src/app/commands.rs` | List of slash commands |
+| `src/app/run_command.rs` | What the slash commands do, `!command`, held messages, `/btw` |
+| `src/app/question.rs` | Answering questions from agy |
+| `src/app/agy_settings.rs` | List of agy settings, reading and writing `settings.json` |
+| `src/setup.rs` | Connecting, `doctor`, `login` and `logout` |
 | `src/app/editing.rs` | Common editing keys, such as `Ctrl+Backspace`, for the composer and the filter boxes |
 | `src/app/vim.rs` | Vim editing for the composer, and the undo history for both modes |
 | `src/app/models.rs` | Model grouping and filtering, last used model, orchestrator settings |
-| `src/app/agy_data.rs` | `agy usage`, `agy mcp list`, `agy plugin list`, agy's `settings.json` |
+| `src/app/agy_data.rs` | Finding and running `agy`, `agy usage`, shell commands |
 | `src/app/files.rs` | Workspace file index and fuzzy matching |
 | `src/markdown/parser.rs` | Markdown to styled lines, code boxes, tables |
 | `src/markdown/highlight.rs` | Syntax highlighting with syntect |
@@ -68,7 +73,7 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `BackendEvent` | The backend. Everything already queued is handled before the next draw. |
 | Workspace file list | One background scan at startup, for the `@` menu |
 | Theme file changed | `AccentWatcher` |
-| `UiAsyncEvent` | Background `agy usage`, `agy mcp list` and `agy plugin list` calls |
+| `UiAsyncEvent` | Background `agy` and shell commands |
 | Timer | See below |
 
 **Redraw.** Each input that can change the screen sets `dirty`. The next pass of the loop draws one frame and clears it. Theme changes only count in watcher mode.
@@ -89,26 +94,28 @@ A timer tick sets `dirty` only while animating or when a toast has expired, so a
 
 **Waiting in handlers.** Key handlers are async and the loop waits for them. `start_prompt` and `cancel` return at once, but `session/list`, `session/load`, `session/new`, `session/set_model` and `session/set_mode` block the interface until agy answers. Run slow work in a task and report through `ui_tx`, as `trigger_usage_fetch` does.
 
+**Jobs.** Work that needs the normal terminal, such as opening agy or an editor, or a new connection, is put in `AppState::job`. The loop then drops the `EventStream`, restores the terminal, runs `run_job` and sets everything up again. Do not call `Terminal::clear` after that: it asks for the cursor position, which fails right after an `EventStream` was dropped.
+
 **Cleanup.** `restore_terminal` and the panic hook both undo the terminal setup. Change them together with `setup_terminal`.
 
 ## From prompt to answer
 
 1. `handle_key_event` passes `Enter` to `handle_composer_key`, which calls `submit_composer`.
-2. Local commands such as `/model` go to `execute_local_command`. Everything else is a prompt.
+2. Commands in `commands.rs` go to `run_command::execute`. Unknown commands open a dialog. Everything else is a prompt, or is held if agy is working and its `queuedMessages` setting says so.
 3. `send_prompt_with_images` adds a `Turn::User`, calls `begin_prompt` and then `backend.start_prompt`.
 4. `StdioAcpBackend` writes the request and returns. A task waits for the response.
 5. agy streams `session/update` messages. The stdout reader turns them into `BackendEvent::SessionUpdate`.
 6. The loop calls `AppState::handle_backend_event`, then `apply_session_update`. Text goes into the last `Turn::Assistant`, which is created when needed. Tool calls go through `upsert_tool_call`, which also updates `changed_files`.
 7. The response becomes `PromptFinished`. It calls `end_prompt`, closes the open turns, adds token counts and, after an interrupt, adds `Turn::Interrupted`.
 
-A permission request opens the permission dialog. It comes first in `handle_key_event`, so it gets every key until it is answered.
+A permission request or a question opens a dialog. It comes first in `handle_key_event`, so it gets every key until it is answered.
 
 ### Order of key handling
 
 `handle_key_event` checks in this order:
 
 1. Vim spellings of common keys (`translate_vim_key`)
-2. Permission dialog
+2. Permission or question dialog
 3. Global `Ctrl` and `Alt` shortcuts
 4. The open dialog
 5. `Esc` to interrupt, then `Shift+Tab`
@@ -204,12 +211,11 @@ With `glass` on, backgrounds are `Color::Reset`, so a transparent terminal shows
 
 | Change | Places |
 | :--- | :--- |
-| Local slash command | `all_slash_commands` in `src/app/state.rs` (menu and highlighting); the `matches!` list in `submit_composer` and the `match` in `execute_local_command`, both in `src/app/actions.rs`; the rows in `render_help_modal` in `src/ui/modals.rs` |
-| Alias for a command | The same two places in `src/app/actions.rs`, and the extra names in `known_slash_command_names` in `src/app/state.rs` |
+| Slash command | `COMMANDS` in `src/app/commands.rs` (menu, highlighting and aliases); `execute` in `src/app/run_command.rs`; optionally a row in `render_help_modal` in `src/ui/modals.rs`. A test checks that every command does something. |
 | xagy config option | The struct, its `Default` and `default_toml` in `src/config/mod.rs`; the code that reads it; optionally a flag in `Cli` in `src/main.rs` |
-| Row in `/settings` | `SETTINGS_COUNT` and `apply_setting_step` in `src/app/actions.rs`; `items` in `render_settings_modal` in `src/ui/modals.rs`. Rows are matched by position, so keep the order the same. |
+| xagy row in `/settings` | `SettingRow`, `setting_rows` and `apply_setting_step` in `src/app/actions.rs`; `items` in `render_settings_modal` in `src/ui/modals.rs` |
 | Saving an xagy row | Call `save_config` after the change. It is not automatic for xagy rows. It writes the whole `Config`, except values set by command line flags (`config_to_save`). A new flag that overrides a config value must be handled there too. |
-| agy setting | `AgySettingsState`, its `Default`, `load_agy_settings_from`, `save_agy_settings_to` and the test value in `src/app/agy_data.rs`; then a row in `/settings` as above |
+| agy setting | `assets/agy-settings.json`. If it only changes agy's own screen, also `AGY_SCREEN_ONLY` in `src/app/agy_settings.rs`. |
 | Theme preset | `ThemePreset` (variant, `ALL` and its length, `label`, `tagline`) and the comment in `default_toml` in `src/config/mod.rs`; `preset_accents` in `src/theme/palette.rs`. The picker reads `ALL`, but check that the list still fits in `render_theme_picker`. A test checks the contrast. |
 | Theme sync source | `WatcherSource` in `src/config/mod.rs`; `extract_accents` in `src/theme/palette.rs`; `ThemeCategory` and `open_theme_picker` in `src/app/state.rs`; the category rows and titles in `render_theme_picker` in `src/ui/modals.rs`; the category numbers in `handle_theme_picker_key` in `src/app/actions.rs` |
 | Keybinding | The right step of `handle_key_event` in `src/app/actions.rs`; `render_help_modal` in `src/ui/modals.rs`; the bottom hints in `render_composer` in `src/ui/composer.rs` if it is important |
@@ -241,11 +247,13 @@ cargo run -- --smoke-test                        # handshake with the real agy, 
 
 - `--snapshot` draws the welcome screen of an empty session, without colors.
 - `--smoke-test` needs an installed, signed-in `agy`. It opens and closes a session.
-- `--demo` does not start agy, but it uses your real config. Choosing a model or changing settings in the demo writes to your real files, including agy's `settings.json`.
+- `--demo` does not start agy. It reads your xagy config but writes nothing.
 
 ### CI and releases
 
-`.github/workflows/ci.yml` runs the three checks on pushes and pull requests to `main`.
+`.github/workflows/ci.yml` runs the three checks on Linux, macOS and Windows for pushes and pull requests to `main`. It also runs the install scripts.
+
+`.github/workflows/agy-changes.yml` runs every Monday. It compares Google's published settings and commands with xagy and opens an issue if something is new. Run it yourself with `python3 .github/agy-changes.py`. After checking a new agy version by hand, raise `TESTED_AGY` in `src/setup.rs`.
 
 `.github/workflows/release.yml` runs when a tag starting with `v` is pushed. It does not run the tests, so wait for CI first. To release:
 
@@ -253,7 +261,7 @@ cargo run -- --smoke-test                        # handshake with the real agy, 
 2. Merge to `main` and wait for CI.
 3. Push the tag, for example `git tag v0.2.0 && git push origin v0.2.0`.
 
-The workflow builds for Linux x86_64 (musl) and macOS arm64. It attaches a `.tar.gz` and a `.sha256` file for each to the GitHub release.
+The workflow builds for Linux (x86_64 and arm64, musl), macOS (Apple silicon and Intel) and Windows x86_64. It attaches an archive and a `.sha256` file for each to the GitHub release. The install scripts use them when they are not run from a clone.
 
 ### Arch package
 

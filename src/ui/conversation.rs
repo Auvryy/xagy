@@ -72,8 +72,12 @@ fn render_working_line(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         " · Esc to interrupt"
     };
+    let queued = match app.queued.len() {
+        0 => String::new(),
+        n => format!(" · {n} queued"),
+    };
     spans.push(Span::styled(
-        format!("  {time}{hint}"),
+        format!("  {time}{hint}{queued}"),
         Style::default().fg(p.fg_muted).bg(p.bg_base),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);

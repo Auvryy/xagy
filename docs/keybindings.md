@@ -17,7 +17,7 @@ Type `/help` in the app for a short version.
 
 ## Everywhere
 
-These work in the prompt, the chat, the side panels and the diff view. A permission request blocks them until you answer it.
+These work in the prompt, the chat, the side panels and the diff view. A permission request or a question from agy blocks them until you answer it. `Ctrl+C` declines it and interrupts agy.
 
 | Key | Action |
 | :--- | :--- |
@@ -28,6 +28,7 @@ These work in the prompt, the chat, the side panels and the diff view. A permiss
 | `Alt+T` | Choose the theme |
 | `Alt+U` | Show token usage and account quota |
 | `Alt+S` | Open settings |
+| `Alt+E` | Write the prompt in your editor (agy's "External editor" setting, then `$VISUAL`, `$EDITOR`) |
 | `Alt+1` | Show or hide Thinking |
 | `Alt+2` | Show or hide Live Activity |
 | `Ctrl+T` | Open the Thinking panel, and expand or collapse the latest thinking block in the chat |
@@ -46,7 +47,7 @@ The side panels need a terminal at least 96 columns wide.
 
 `Esc` closes or cancels the first of these that applies:
 
-1. A permission request (this declines it) or an open dialog. In the session and model pickers, `Esc` clears the filter text first.
+1. A permission request or a question from agy (this declines it), or an open dialog. In the session and model pickers, `Esc` clears the filter text first.
 2. The `/` or `@` menu.
 3. The diff view, if it has focus.
 4. agy, if it is working. Press `Esc` once normally, or twice within 2 seconds in vim mode.
@@ -178,6 +179,25 @@ The other [chat](#chat) keys work here too. `PageUp`, `PageDown`, `Home` and `En
 | `1` to `9` | Choose that option at once |
 | `n` or `Esc` | Decline |
 
+### Question from agy
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` | Select |
+| `1` to `9` | Choose that answer |
+| `Space` | Check or uncheck, if several answers are allowed |
+| Any text on "Other" | Type your own answer |
+| `Enter` | Answer |
+| `Esc` | Skip the question |
+
+### Open in agy, sign in
+
+| Key | Action |
+| :--- | :--- |
+| `Enter` or `y` | Do it |
+| `s` | Send the text as a normal message, if offered |
+| `Esc`, `n` or `q` | Cancel. The text stays in the prompt |
+
 ### Sessions (`Ctrl+P`)
 
 | Key | Action |
@@ -239,6 +259,8 @@ Themes are previewed as you move.
 | `↑` / `↓` or `k` / `j` | Select |
 | `→`, `l`, `Enter` or `Space` | Next value |
 | `←` or `h` | Previous value |
+| `e` | Open agy's `settings.json` in your editor |
+| `r` | Load Google's current list of agy settings |
 | `q` or `Esc` | Close |
 
 ### Image preview (`Alt+P`)
@@ -254,8 +276,8 @@ Themes are previewed as you move.
 | Dialog | Key | Action |
 | :--- | :--- | :--- |
 | Usage | `r` | Refresh |
-| Help, `/mcp`, `/plugins` | `↑` / `↓` or `k` / `j` | Scroll |
-| `/mcp`, `/plugins` | `PageUp` / `PageDown` | Scroll 12 lines |
+| Help and lists | `↑` / `↓` or `k` / `j` | Scroll |
+| Lists | `PageUp` / `PageDown` | Scroll 12 lines |
 | Help | `?` | Close |
 | All of them | `q` or `Esc` | Close |
 
@@ -266,7 +288,7 @@ Themes are previewed as you move.
 | Wheel over the chat or diff | Scroll it |
 | Wheel over the side panels | Scroll the open tab |
 | Wheel in a menu, picker or settings | Move the selection |
-| Wheel in help, `/mcp` or `/plugins` | Scroll |
+| Wheel in help or lists | Scroll |
 | Drag over text | Copy it when you release the button |
 | Click a row in the `/` or `@` menu | Choose it, like `Enter` |
 | Click Thinking, Tools or Files | Open that tab |
@@ -285,23 +307,39 @@ These are handled by `xagy`:
 
 | Command | Action |
 | :--- | :--- |
-| `/new` or `/clear` | Start a new session |
-| `/resume [text]` or `/sessions [text]` | Resume a past conversation, filtered by `text` |
+| `/new` or `/clear` | Start a new conversation |
+| `/resume [text]` | Resume a past conversation, filtered by `text` |
+| `/fork` or `/branch` | Continue in a copy of this conversation |
+| `/btw <question>` | Ask a side question without changing this conversation |
 | `/model [text]` | Choose the model, filtered by `text` |
-| `/mode` | Choose the agent mode |
-| `/usage` | Show token usage and account quota |
-| `/settings` or `/config` | Open settings |
-| `/mcp` | List MCP servers |
-| `/plugins` or `/plugin` | List installed plugins |
-| `/theme` | Choose the theme |
-| `/glass` | Switch between a transparent and a solid background |
-| `/vim` | Turn vim mode on or off |
-| `/help` | Show help |
-| `/quit` or `/exit` | Quit |
-
-`/sessions`, `/config`, `/plugin` and `/exit` are not listed in the menu, but you can type them.
+| `/effort <level>` | Set the thinking level |
+| `/mode [mode]` | Choose the agent mode |
+| `/add-dir <folder>` | Add a folder to the workspace |
+| `/copy [n]` | Copy the last answer, or the `n`th from the end |
+| `/diff` | Show changed files, or `git diff` if agy changed nothing |
+| `/context` | Show how full the context window is |
+| `/thinking` | Expand or collapse all thinking in the chat |
+| `/open <file>` | Open a file in your editor |
+| `/usage` or `/quota` | Show token usage and account quota |
+| `/settings` or `/config` | Edit agy and xagy settings |
+| `/mcp [arguments]` | List MCP servers, or run `agy mcp` with the arguments |
+| `/plugins [arguments]` | List plugins, or run `agy plugin` with the arguments |
+| `/skills`, `/agents`, `/changelog` | Show the list from agy |
+| `/theme`, `/glass`, `/vim` | Change how xagy looks and works |
+| `/login`, `/logout` | Sign in or out |
+| `/doctor` | Check for problems and how to fix them |
+| `/reconnect` | Restart agy and reopen the conversation |
+| `/update` | Update agy |
+| `/agy` | Open this conversation in agy itself |
+| `/help`, `/quit` | Show help, quit |
 
 The menu also lists the commands that agy provides. Those are sent to agy. If both have a command with the same name, `xagy` uses its own.
+
+At the end of the menu are commands that only work on agy's own screen, such as `/permissions`. They open the conversation in agy. See [agy features in xagy](agy-features.md).
+
+If nothing knows a command, xagy asks before it sends it, so a typo does not use up a prompt. Text that starts with a path, such as `/etc/hosts`, is sent normally.
+
+`!command` runs a shell command in the project folder. The output is shown in the chat and added to your next message.
 
 ## Vim mode
 

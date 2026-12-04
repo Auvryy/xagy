@@ -1,8 +1,12 @@
 pub mod actions;
 pub mod agy_data;
+pub mod agy_settings;
+pub mod commands;
 pub mod editing;
 pub mod files;
 pub mod models;
+pub mod question;
+pub mod run_command;
 pub mod state;
 pub mod vim;
 

@@ -10,14 +10,16 @@ use crate::acp::backend::{AcpBackend, BackendEvent};
 use crate::acp::protocol::{
     AgentInfo, AvailableCommand, ConfigOption, ConfigOptionChoice, InitializeResult, ModeInfo,
     ModelInfo, ModelsState, ModesState, PermissionDecision, PermissionOption, PermissionRequest,
-    PromptImage, PromptResult, SessionStateInit, SessionSummary, SessionUpdate, TextChunk,
-    TokenUsage, ToolCallData, ToolContentBlock, ToolLocation,
+    PromptImage, PromptResult, QuestionAnswer, QuestionRequest, SessionStateInit, SessionSummary,
+    SessionUpdate, TextChunk, TokenUsage, ToolCallData, ToolContentBlock, ToolLocation,
 };
 
 pub struct MockAcpBackend {
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     cancelled: Arc<Mutex<bool>>,
     pub last_sent_images: Arc<Mutex<Vec<PromptImage>>>,
+    pub last_prompt: Arc<Mutex<String>>,
+    pub answers: Arc<Mutex<Vec<QuestionAnswer>>>,
 }
 
 impl MockAcpBackend {
@@ -26,6 +28,8 @@ impl MockAcpBackend {
             event_tx,
             cancelled: Arc::new(Mutex::new(false)),
             last_sent_images: Arc::new(Mutex::new(Vec::new())),
+            last_prompt: Arc::default(),
+            answers: Arc::default(),
         }
     }
 
@@ -341,6 +345,7 @@ impl AcpBackend for MockAcpBackend {
     ) -> Result<()> {
         *self.cancelled.lock().await = false;
         *self.last_sent_images.lock().await = images.to_vec();
+        *self.last_prompt.lock().await = text.to_string();
         let img_count = images.len();
         let tx = self.event_tx.clone();
         let sid = session_id.to_string();
@@ -514,5 +519,26 @@ impl AcpBackend for MockAcpBackend {
         _decision: PermissionDecision,
     ) -> Result<()> {
         Ok(())
+    }
+
+    async fn respond_question(
+        &self,
+        _request: &QuestionRequest,
+        answer: QuestionAnswer,
+    ) -> Result<()> {
+        self.answers.lock().await.push(answer);
+        Ok(())
+    }
+
+    async fn fork_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
+        let mut init = self.new_session(cwd).await?;
+        init.session_id = format!("{session_id}-fork");
+        Ok(init)
+    }
+
+    async fn resume_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
+        let mut init = self.new_session(cwd).await?;
+        init.session_id = session_id.to_string();
+        Ok(init)
     }
 }
