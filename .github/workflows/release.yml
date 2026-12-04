@@ -1,9 +1,13 @@
 name: Release
 
+# A tag publishes a release. Changes to this file only build, to check that it still works.
 on:
   push:
     tags:
       - "v*"
+    branches: [main]
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -38,6 +42,10 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Try it
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: target/${{ matrix.target }}/release/xagy --snapshot > /dev/null
       - name: Package
         if: runner.os != 'Windows'
         run: |
@@ -52,6 +60,12 @@ jobs:
           $zip = "${{ matrix.name }}.zip"
           Compress-Archive -Path target/${{ matrix.target }}/release/xagy.exe, README.md, LICENSE-MIT, LICENSE-APACHE -DestinationPath $zip
           "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $zip" | Out-File -Encoding ascii "$zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.*
+          if-no-files-found: error
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           files: ${{ matrix.name }}.*

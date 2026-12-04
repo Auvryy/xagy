@@ -255,7 +255,7 @@ cargo run -- --smoke-test                        # handshake with the real agy, 
 
 `.github/workflows/agy-changes.yml` runs every Monday. It compares Google's published settings and commands with xagy and opens an issue if something is new. Run it yourself with `python3 .github/agy-changes.py`. After checking a new agy version by hand, raise `TESTED_AGY` in `src/setup.rs`.
 
-`.github/workflows/release.yml` runs when a tag starting with `v` is pushed. It does not run the tests, so wait for CI first. To release:
+`.github/workflows/release.yml` publishes a release when a tag starting with `v` is pushed. Changes to the file itself, or starting it by hand, only build the archives. It does not run the tests, so wait for CI first. To release:
 
 1. Set the new version in `Cargo.toml`, and `pkgver` in `packaging/arch/PKGBUILD`.
 2. Merge to `main` and wait for CI.
