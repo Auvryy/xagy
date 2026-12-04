@@ -1,11 +1,11 @@
 # `xagy`
 
 ```text
-░██  ░██   █████    ██████   ██    ██
- ░██░██   ██   ██  ██         ██  ██
-  ░███    ███████  ██   ███    ████
- ░██░██   ██   ██  ██    ██     ██
-░██  ░██  ██   ██   ██████      ██
+██   ██   █████    ██████   ██    ██
+ ██ ██   ██   ██  ██         ██  ██
+  ███    ███████  ██   ███    ████
+ ██ ██   ██   ██  ██    ██     ██
+██   ██  ██   ██   ██████      ██
 ```
 
 [![CI](https://github.com/Auvryy/xagy/actions/workflows/ci.yml/badge.svg)](https://github.com/Auvryy/xagy/actions/workflows/ci.yml)

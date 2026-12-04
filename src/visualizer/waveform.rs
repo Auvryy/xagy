@@ -8,8 +8,7 @@ use crate::visualizer::engine::VisualizerEngine;
 
 // Block letters, two shaded pixels per cell. The A keeps its flat top and crossbar on purpose:
 // it must not resemble the arch of Google's Antigravity logo.
-/// `▒` marks the faint trail that makes the X look like it slides to the right.
-const LOGO_X: [&str; 5] = ["▒██  ▒██", " ▒██▒██ ", "  ▒███  ", " ▒██▒██ ", "▒██  ▒██"];
+const LOGO_X: [&str; 5] = ["██   ██", " ██ ██ ", "  ███  ", " ██ ██ ", "██   ██"];
 const LOGO_AGY: [&str; 5] = [
     " █████    ██████   ██    ██",
     "██   ██  ██         ██  ██ ",
@@ -17,11 +16,10 @@ const LOGO_AGY: [&str; 5] = [
     "██   ██  ██    ██     ██   ",
     "██   ██   ██████      ██   ",
 ];
-const LOGO_X_W: u16 = 8;
+const LOGO_X_W: u16 = 7;
 const LOGO_GAP: u16 = 2;
-const LOGO_W: u16 = 37;
+const LOGO_W: u16 = 36;
 const LOGO_H: u16 = 5;
-const TRAIL_SHADE: f32 = 0.42;
 const LOGO_LAST_PY: f32 = 9.0;
 
 /// Colours down the left and right edge of the X; cells in between are blended.
@@ -153,13 +151,7 @@ pub fn render_welcome_canvas(
         for (i, (x_row, agy_row)) in LOGO_X.iter().zip(LOGO_AGY).enumerate() {
             let y = top + i as u16;
             for (col, ch) in x_row.chars().enumerate() {
-                let trail = ch == '▒';
-                let ch = if trail { '█' } else { ch };
-                let color = |py| match x_pixel(palette, col, py) {
-                    Color::Rgb(r, g, b) if trail => shade((r, g, b), TRAIL_SHADE),
-                    _ if trail => palette.fg_dim,
-                    full => full,
-                };
+                let color = |py| x_pixel(palette, col, py);
                 put_pixels(x + col as u16, y, ch, i, color, bg, buf);
             }
             let agy_x = x + LOGO_X_W + LOGO_GAP;
