@@ -12,6 +12,7 @@ use crate::acp::{AcpBackend, StdioAcpBackend};
 use crate::app::agy_data::{find_on_path, resolve_command};
 use crate::app::agy_settings::read_settings;
 use crate::app::models::agy_settings_path;
+use crate::app::run_command::delete_unused_sessions;
 use crate::config::{BackendConfig, Config};
 use crate::ui::clipboard::supports_kitty_graphics;
 
@@ -81,7 +82,8 @@ async fn signed_in(backend: &StdioAcpBackend) -> Result<()> {
     let session = tokio::time::timeout(START_TIMEOUT, backend.new_session(&cwd.to_string_lossy()))
         .await
         .map_err(|_| anyhow!("agy does not answer"))??;
-    let _ = backend.close_session(&session.session_id).await;
+    drop(session);
+    delete_unused_sessions(backend, None).await;
     Ok(())
 }
 

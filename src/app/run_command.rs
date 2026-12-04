@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::acp::AcpBackend;
 use crate::acp::protocol::is_sign_in_error;
@@ -9,7 +10,7 @@ use crate::app::actions::{
     open_diff_inspector, open_help, open_session_switcher, open_settings_modal, open_usage_modal,
     restore_last_model, send_prompt_text,
 };
-use crate::app::agy_data::{run_agy, run_shell};
+use crate::app::agy_data::{delete_in_background, run_agy, run_shell};
 use crate::app::commands::{CommandKind, LocalCommand, split_args};
 use crate::app::state::{
     ActiveModal, AppState, Btw, Confirm, Job, Turn, UiAsyncEvent, display_path,
@@ -543,11 +544,18 @@ pub async fn finish_btw(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         return;
     };
     let _ = backend.close_session(&id).await;
-    // Without an ID the command would match every conversation
-    if !app.is_demo && !id.trim().is_empty() && !id.starts_with('-') {
-        tokio::spawn(async move {
-            let args = ["conversations", "clean", "--yes", &id].map(str::to_string);
-            let _ = run_agy(&args, false).await;
-        });
+    if !app.is_demo {
+        delete_in_background(&[id]);
     }
+}
+
+/// agy saves a conversation as soon as it is opened. Delete those xagy opened but nobody used,
+/// except the one on screen.
+pub async fn delete_unused_sessions(backend: &dyn AcpBackend, keep: Option<&str>) {
+    let unused = backend.take_unused_sessions(keep).await;
+    for id in &unused {
+        let close = backend.close_session(id);
+        let _ = tokio::time::timeout(Duration::from_secs(2), close).await;
+    }
+    delete_in_background(&unused);
 }

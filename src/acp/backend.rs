@@ -36,6 +36,12 @@ pub trait AcpBackend: Send + Sync {
 
     async fn close_session(&self, session_id: &str) -> Result<()>;
 
+    /// Sessions this connection created and never sent a prompt to, except `keep`. agy keeps them
+    /// on disk although they are empty. Each one is returned once.
+    async fn take_unused_sessions(&self, _keep: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
+
     async fn start_prompt(
         &self,
         session_id: &str,

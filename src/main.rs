@@ -31,7 +31,9 @@ use xagy::app::agy_data::{agy_program, remember_agy, resolve_command};
 use xagy::app::agy_settings::AgySettings;
 use xagy::app::commands::split_args;
 use xagy::app::editing;
-use xagy::app::run_command::{apply_start_mode, finish_btw, follow_cd, send_queued, set_effort};
+use xagy::app::run_command::{
+    apply_start_mode, delete_unused_sessions, finish_btw, follow_cd, send_queued, set_effort,
+};
 use xagy::app::state::{AppState, Job, Turn, UiAsyncEvent};
 use xagy::app::vim::{self, VimMode};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
@@ -256,6 +258,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         let sessions = backend.list_sessions(&cwd_str).await?;
         let new_s = backend.new_session(&cwd_str).await?;
         backend.close_session(&new_s.session_id).await?;
+        delete_unused_sessions(&backend, None).await;
         println!(
             "SMOKE_TEST_OK agent={} proto={} sessions={} new_session={}",
             init.agent_info
@@ -340,7 +343,11 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         if is_new {
             restore_last_model(&mut app, &backend).await;
         }
-        apply_start_options(&mut app, &backend, cli.model, cli.effort, is_new).await?;
+        let options = apply_start_options(&mut app, &backend, cli.model, cli.effort, is_new).await;
+        if options.is_err() {
+            delete_unused_sessions(backend.as_ref(), None).await;
+        }
+        options?;
     }
 
     if !cli.snapshot {
@@ -388,6 +395,8 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     )
     .await;
 
+    // Before anything that can fail: the terminal may be gone
+    delete_unused_sessions(backend.as_ref(), None).await;
     restore_terminal(&mut terminal)?;
     res?;
     if !app.is_demo
@@ -498,6 +507,7 @@ async fn reconnect(
         Some(id) => conn.backend.load_session(&id, &app.cwd).await?,
         None => conn.backend.new_session(&app.cwd).await?,
     };
+    delete_unused_sessions(backend.as_ref(), None).await;
     *backend = conn.backend;
     *backend_rx = conn.events;
     app.agent_lost = None;
@@ -664,6 +674,8 @@ async fn run_event_loop(
     let mut kitty_resized = false;
     let mut last_cursor: Option<VimMode> = None;
     let mut last_title = String::new();
+    let closing = terminal_closed();
+    tokio::pin!(closing);
 
     loop {
         if app.theme_watcher_dirty {
@@ -721,6 +733,7 @@ async fn run_event_loop(
         if app.should_quit {
             break;
         }
+        delete_unused_sessions(backend.as_ref(), app.session_id.as_deref()).await;
 
         if let Some(job) = app.job.take() {
             let needs_terminal = !matches!(job, Job::Reconnect | Job::Logout);
@@ -811,6 +824,7 @@ async fn run_event_loop(
                 }
                 dirty = true;
             }
+            () = &mut closing => app.should_quit = true,
             Some(()) = theme_rx.recv() => {
                 while theme_rx.try_recv().is_ok() {}
                 if app.config.theme.mode == ThemeMode::Watcher {
@@ -842,6 +856,30 @@ async fn run_event_loop(
     }
 
     Ok(())
+}
+
+/// Ends when the terminal window is closed or the system asks xagy to stop.
+async fn terminal_closed() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut hangup), Ok(mut terminate)) = (
+            signal(SignalKind::hangup()),
+            signal(SignalKind::terminate()),
+        ) {
+            tokio::select! {
+                _ = hangup.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(mut close) = tokio::signal::windows::ctrl_close() {
+        close.recv().await;
+        return;
+    }
+    std::future::pending().await
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {

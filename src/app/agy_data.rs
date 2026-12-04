@@ -326,6 +326,27 @@ pub async fn deletion_size(ids: &[String], is_demo: bool) -> Option<String> {
     parse_size(&clean_conversations("--dry-run", ids).await.ok()?)
 }
 
+/// Delete conversations in a process of its own, which also finishes when xagy ends.
+pub fn delete_in_background(ids: &[String]) {
+    if checked_ids(ids).is_err() {
+        return;
+    }
+    // One each: agy deletes nothing if one of several is gone
+    for id in ids {
+        let mut command = std::process::Command::new(agy_program());
+        command
+            .args(["conversations", "clean", "--yes", id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        if let Ok(mut child) = command.spawn() {
+            std::thread::spawn(move || child.wait());
+        }
+    }
+}
+
 /// Delete conversations for good.
 pub async fn delete_conversations(ids: &[String], is_demo: bool) -> Result<(), String> {
     if is_demo {

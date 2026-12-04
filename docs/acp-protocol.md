@@ -263,6 +263,7 @@ Some features bypass the protocol (`src/app/agy_data.rs`, `src/app/models.rs`):
 - `/mcp`, `/plugins`, `/agents` and `/changelog` run the `agy` command with that name.
 - `/agy` and commands that only agy's own screen has run `agy --conversation <id>` in the terminal.
 - Deleting in the session list runs `agy conversations clean`. If one ID is unknown, agy deletes none, so xagy leaves that one out and tries again. A running `agy acp` keeps listing deleted sessions it had open, so xagy hides them.
+- agy saves a session as soon as it is opened. xagy deletes the ones it opened but never sent a message to, when it leaves them and when it ends, also if the terminal window is closed.
 - After `/btw`, `agy conversations clean --yes <id>` removes the copy that was made for it.
 - `/settings` and the model picker read and write `~/.gemini/antigravity-cli/settings.json`.
 

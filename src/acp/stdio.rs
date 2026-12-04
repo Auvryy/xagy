@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +27,7 @@ pub struct StdioAcpBackend {
     /// Set once the process is gone, so later requests fail instead of waiting forever.
     closed: Arc<AtomicBool>,
     extra_dirs: Mutex<Vec<String>>,
+    unused: Mutex<HashSet<String>>,
     next_id: AtomicU64,
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     _child: Arc<Mutex<Child>>,
@@ -196,6 +197,7 @@ impl StdioAcpBackend {
             pending,
             closed,
             extra_dirs: Mutex::new(Vec::new()),
+            unused: Mutex::default(),
             next_id: AtomicU64::new(1),
             event_tx,
             _child: Arc::new(Mutex::new(child)),
@@ -296,12 +298,25 @@ impl AcpBackend for StdioAcpBackend {
     }
 
     async fn new_session(&self, cwd: &str) -> Result<SessionStateInit> {
-        self.open_session("session/new", None, cwd).await
+        let opened = self.open_session("session/new", None, cwd).await?;
+        self.unused.lock().await.insert(opened.session_id.clone());
+        Ok(opened)
     }
 
     async fn load_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
         self.open_session("session/load", Some(session_id), cwd)
             .await
+    }
+
+    async fn take_unused_sessions(&self, keep: Option<&str>) -> Vec<String> {
+        let mut unused = self.unused.lock().await;
+        let taken: Vec<String> = unused
+            .iter()
+            .filter(|id| Some(id.as_str()) != keep)
+            .cloned()
+            .collect();
+        unused.retain(|id| Some(id.as_str()) == keep);
+        taken
     }
 
     async fn close_session(&self, session_id: &str) -> Result<()> {
@@ -317,6 +332,7 @@ impl AcpBackend for StdioAcpBackend {
         text: &str,
         images: &[PromptImage],
     ) -> Result<()> {
+        self.unused.lock().await.remove(session_id);
         let (id, rx) = self.expect_response().await?;
 
         let mut blocks: Vec<Value> = images
