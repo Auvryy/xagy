@@ -60,7 +60,7 @@ If it happens again, run `agy update`, then look at the newest `acp-*.log` file 
 ## Something broke after an agy update
 
 1. Update xagy (see the [README](../README.md#install)).
-2. If that does not help, type `/agy` to keep working in agy, and [open an issue](https://github.com/Auvryy/xagy/issues) with the output of `xagy doctor`.
+2. If that does not help, type `/agy` to keep working in agy for now, and [open an issue](https://github.com/Auvryy/xagy/issues) with the output of `xagy doctor`.
 
 ## The config cannot be read
 
@@ -78,6 +78,12 @@ xagy never overwrites an agy `settings.json` that it cannot read. Fix that file 
 | Wrong or missing colors | Try `xagy --theme ansi`, or `--solid` if the background is hard to read. |
 | `Ctrl+V` attaches nothing on Linux | Install `wl-clipboard` (Wayland) or `xclip` (X11). |
 | The terminal is garbled after a crash | Type `reset` and press `Enter`. |
+
+## Voice input
+
+agy finds and opens the microphone, so `agy` must run on the computer that has it. If nothing is heard, check the microphone in your system's sound settings.
+
+Over SSH, set `ANTIGRAVITY_MIC` to the `host:port` of a computer that offers its microphone, as described in [agy's documentation](https://antigravity.google/docs/cli/commands/voice).
 
 ## Windows
 

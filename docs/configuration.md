@@ -18,6 +18,7 @@ This page covers the config file, themes, command-line flags, and the files xagy
 | :--- | :--- |
 | Linux | `~/.config/xagy/config.toml`, or `$XDG_CONFIG_HOME/xagy/config.toml` if that variable is set |
 | macOS | `~/Library/Application Support/xagy/config.toml` |
+| Windows | `%APPDATA%\xagy\config.toml` |
 
 The file is optional. Without it, xagy uses the defaults below.
 
@@ -36,7 +37,7 @@ How the file is read:
 - Unknown keys are ignored, so check your spelling if a setting does nothing.
 - Invalid TOML, or a value that is not allowed, stops xagy at startup with an error.
 
-Some actions inside the app [rewrite this file](#settings-changed-inside-the-app). A rewrite removes your comments.
+Some actions inside the app [change this file](#settings-changed-inside-the-app). They only write the value you changed and keep your comments.
 
 ## Full example
 
@@ -64,6 +65,13 @@ diff_style = "unified"        # "unified" or "split"
 show_line_numbers = true
 syntax_theme = "base16-ocean.dark"
 vim_mode = false
+status_line = ["model", "mode", "context", "speed"]
+window_title = ["conversation", "app"]
+status_command = ""
+title_command = ""
+
+[keys]                        # only the shortcuts you change
+# model = "f3"
 ```
 
 ## Reference
@@ -102,6 +110,10 @@ The last two only pass a flag to the agent. xagy does not approve tools or creat
 | `show_line_numbers` | boolean | `true` | `true`, `false` | Line numbers in chat code blocks. Diffs always show them. |
 | `syntax_theme` | string | `"base16-ocean.dark"` | See below | Colors for code blocks in the chat. |
 | `vim_mode` | boolean | `false` | `true`, `false` | Vim keys in the prompt and chat. |
+| `status_line` | list of strings | `["model", "mode", "context", "speed"]` | `model`, `mode`, `context`, `speed`, `folder`, `branch`, `conversation`, `quota`, `tasks`, `script` | Parts of the top line. `/statusline` changes it. |
+| `window_title` | list of strings | `["conversation", "app"]` | `state`, `conversation`, `folder`, `branch`, `model`, `app`, `script` | Parts of the window title. `/title` changes it. An empty list leaves the title alone. |
+| `status_command` | string | `""` | A shell command | Prints the `script` part of the top line. See [below](#your-own-command). |
+| `title_command` | string | `""` | A shell command | Prints the `script` part of the window title. |
 
 Values for `syntax_theme`:
 
@@ -115,7 +127,32 @@ Values for `syntax_theme`:
 
 Names are case-sensitive. An unknown name falls back to `base16-ocean.dark`. xagy lightens colors that would be hard to read on a dark background, so the light themes look different here. In `ansi` mode, code colors are mapped to the nearest terminal color.
 
-Older config files may contain `visualizer`. It is still accepted but has no effect.
+### `[keys]`
+
+Shortcuts that differ from the built-in ones. `/keybindings` lists the names and changes them for you.
+
+```toml
+[keys]
+model = "f3"
+background = "none"   # no shortcut
+```
+
+A shortcut is `ctrl` or `alt` with a letter, or an F key. Keys that edit text, such as `ctrl+w`, cannot be used.
+
+### Your own command
+
+`/statusline` and `/title` can show the first line that a command of yours prints. Press `c` there and type it.
+
+xagy runs it with `sh -c` (`cmd /C` on Windows) when something changes, at most every 0.3 seconds. It is stopped after 5 seconds. After 30 failures in a row it is not run again until you change it or restart xagy.
+
+The command gets JSON on stdin. The names are those of [agy's status line](https://antigravity.google/docs/cli/statusline): `cwd`, `workspace`, `conversation_id`, `session_id`, `conversation_title`, `model`, `context_window`, `agent_state`, `cycle_mode`, `pending_input_count`, `tool_confirmation_pending`, `task_count`, `terminal_width`, `vim`, `version` and `product`. xagy does not send the others.
+
+```bash
+#!/bin/sh
+jq -r '"\(.agent_state) in \(.cwd)"'
+```
+
+If you set no command here, `script` uses the one from `statusLine` or `title` in agy's `settings.json`. Colors are removed.
 
 ## Themes
 
@@ -221,6 +258,7 @@ Some features are specific to agy:
 
 - `/usage`, `/mcp` and `/plugins` always run `agy` from your `PATH`. xagy also runs `agy usage --json` at startup and after prompts. Without `agy`, these features show an error. Chat still works.
 - The agy rows in Settings edit agy's settings file, not your agent's.
+- `/rename`, `/rewind`, `/artifact`, `/projects` and voice input need agy's local server.
 - Choosing a model also writes its name to agy's settings file.
 
 ## Command-line flags
@@ -273,16 +311,14 @@ Press `Alt+S` or type `/settings`. Use `Up` and `Down` to select, and `Left`, `R
 | Diff style with `s` in the diff view | No | This run only |
 | Side panels (`Tab`, `Alt+1`, `Alt+2`) | No | This run only |
 | Agent mode (`Shift+Tab`, `/mode`) | Not by xagy | Sent to the agent for the current session |
+| Status line, window title and shortcuts | Yes | `config.toml` |
 | Model (`Alt+M`, `/model`) | Yes | `last_model.json` and agy's `settings.json` |
 | Orchestrator planner and executor | Yes | agy's `settings.json` |
 | All other agy settings | Yes | agy's `settings.json` |
 
-The rows come from a list in xagy. `r` replaces it with the current list published by Google, so settings of a newer agy appear too. The last rows only change agy's own screen.
+The rows come from a list in xagy. `r` replaces it with the current list published by Google, so settings of a newer agy appear too. Settings that only change agy's own screen are not shown.
 
-Each save replaces the whole `config.toml`:
-
-- Comments and unknown keys are removed.
-- Edits you made to the file while xagy was running are lost. Quit xagy before editing.
+Each save writes only the values you changed. Comments, other edits and changes from another xagy window stay. If the file has a mistake, xagy does not touch it and says so.
 
 The saved model is used for new sessions at startup and with `/new`. It is not applied to sessions you resume.
 
@@ -301,7 +337,9 @@ Paths are for Linux. On macOS, the first three files are in `~/Library/Applicati
 | `~/.cache/xagy/agy-settings-schema.json` | In Settings | By `r` in Settings | List of agy settings from Google |
 | caelestia, matugen or pywal color file | In `watcher` mode and in the theme picker | Never | Accent colors |
 | `~/.config/matugen/config.toml` | When looking for the matugen file | Never | Finds template output paths |
-| Files in the working folder | File names only, at startup | Never | The `@` file picker |
+| `~/.gemini/config/config.json` | By `/permissions` and "Always allow" | When you change a rule | Permission rules for all projects |
+| `~/.gemini/config/hooks.json`, `.agents/hooks.json` | By `/hooks` | When you turn a hook on or off | Hooks |
+| Files in the working folder | File names for `@`, contents for `/codesearch` | Never | The `@` file picker and the search |
 
 In agy's `settings.json`, xagy changes only the setting you change and keeps the rest. If the file is not valid JSON, xagy leaves it alone and says so.
 

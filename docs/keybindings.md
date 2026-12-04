@@ -21,13 +21,14 @@ These work in the prompt, the chat, the side panels and the diff view. A permiss
 
 | Key | Action |
 | :--- | :--- |
-| `Ctrl+C` | Interrupt agy. If agy is idle, quit at once |
+| `Ctrl+C` | Stop agy. When it is idle, empty the prompt. On an empty prompt, press it twice to quit |
 | `Shift+Tab` | Switch to the next agent mode |
 | `Ctrl+P` | Resume a past conversation |
 | `Alt+M` | Choose the model |
 | `Alt+T` | Choose the theme |
 | `Alt+U` | Show token usage and account quota |
 | `Alt+S` | Open settings |
+| `Alt+V` | Talk instead of typing. Press it again to stop |
 | `Alt+E` | Write the prompt in your editor (agy's "External editor" setting, then `$VISUAL`, `$EDITOR`) |
 | `Alt+1` | Show or hide Thinking |
 | `Alt+2` | Show or hide Live Activity |
@@ -42,6 +43,8 @@ These work in the prompt, the chat, the side panels and the diff view. A permiss
 | `Alt+Shift+X` | Remove all attached images |
 
 The side panels need a terminal at least 96 columns wide.
+
+Most of these can be changed with `/keybindings`, or under `[keys]` in the [config file](configuration.md#keys).
 
 ## What Esc does
 
@@ -128,7 +131,7 @@ Press `Esc` in the prompt to get here.
 | Key | Action |
 | :--- | :--- |
 | `j` / `k` or `↓` / `↑` | Scroll one line |
-| `PageDown` / `PageUp` | Scroll 18 lines |
+| `PageDown` / `PageUp` | Scroll one page |
 | `Home` | Go to the top |
 | `G` or `End` | Go to the bottom and follow new output |
 | `[` / `]` | Previous / next prompt |
@@ -157,14 +160,14 @@ Press `l` or `→` in the chat to move to the top panel.
 | `d` or `Enter` | Open the diff of the selected tool or file |
 | `i` or `Esc` | Back to the prompt |
 
-The other [chat](#chat) keys work here too. `PageUp`, `PageDown`, `Home` and `End` still scroll the chat.
+The other [chat](#chat) keys work here too. `PageUp`, `PageDown`, `Home` and `End` move in the open tab.
 
 ## Diff view
 
 | Key | Action |
 | :--- | :--- |
 | `j` / `k` or `↓` / `↑` | Scroll one line |
-| `PageDown` / `PageUp` | Scroll 16 lines |
+| `PageDown` / `PageUp` | Scroll one page |
 | `n` / `p` | Next / previous file |
 | `s` | Switch between unified and side by side |
 | `q` or `Esc` | Close |
@@ -176,7 +179,9 @@ The other [chat](#chat) keys work here too. `PageUp`, `PageDown`, `Home` and `En
 | Key | Action |
 | :--- | :--- |
 | `↑` / `↓` or `k` / `j` | Select an option |
-| `Enter` or `y` | Confirm the selected option |
+| `Enter` | Confirm the selected option |
+| `y` | Allow once |
+| `PageUp` / `PageDown` | Scroll a long command |
 | `1` to `9` | Choose that option at once |
 | `n` or `Esc` | Decline |
 
@@ -188,10 +193,11 @@ The other [chat](#chat) keys work here too. `PageUp`, `PageDown`, `Home` and `En
 | `1` to `9` | Choose that answer |
 | `Space` | Check or uncheck, if several answers are allowed |
 | Any text on "Other" | Type your own answer |
+| `PageUp` / `PageDown` | Scroll a long question |
 | `Enter` | Answer |
 | `Esc` | Skip the question |
 
-### Open in agy, sign in
+### Yes or no
 
 | Key | Action |
 | :--- | :--- |
@@ -212,7 +218,8 @@ Favorites (★) are on top, then the newest conversations.
 | `Ctrl+D` or `Delete` | Delete the conversation, or all selected ones |
 | `Tab` | Select several for deleting |
 | `Ctrl+A` | Select all in the list, or none |
-| `Ctrl+N` | Start a new session |
+| `Ctrl+R` | Rename the conversation |
+| `Ctrl+N` | Start a new conversation |
 | `Esc` | Unselect, clear the filter, or close |
 
 In vim mode the list opens with the filter, and `Ctrl+J` / `Ctrl+K` move. `Esc` switches to the list:
@@ -222,6 +229,7 @@ In vim mode the list opens with the filter, and `Ctrl+J` / `Ctrl+K` move. `Esc` 
 | `j` / `k`, `gg` / `G`, `Ctrl+D` / `Ctrl+U` | Move |
 | `Ctrl+Space` or `Space` | Add or remove a favorite |
 | `d` or `Delete` | Delete the conversation, or all selected ones |
+| `r` | Rename the conversation |
 | `/` or `i` | Back to the filter |
 | `Enter` | Resume the conversation |
 | `Esc` or `q` | Close |
@@ -288,11 +296,24 @@ Themes are previewed as you move.
 | Key | Action |
 | :--- | :--- |
 | `↑` / `↓` or `k` / `j` | Select |
-| `→`, `l`, `Enter` or `Space` | Next value |
+| `→`, `l`, `Enter` or `Space` | Next value. `Enter` on a text or number lets you type it |
 | `←` or `h` | Previous value |
+| `/` | Search |
 | `e` | Open agy's `settings.json` in your editor |
 | `r` | Load Google's current list of agy settings |
 | `q` or `Esc` | Close |
+
+### Panels of commands
+
+`/tasks`, `/permissions`, `/rewind`, `/projects` and the others show their keys in the last line. Click a key there to use it.
+
+| Key | Action |
+| :--- | :--- |
+| `↑` / `↓` or `k` / `j` | Select |
+| `PageUp` / `PageDown`, `gg` or `Home`, `G` or `End` | Move further |
+| `/` | Filter. While you type a filter, letters are text and not shortcuts |
+| `Enter` | Open or choose |
+| `Esc` or `q` | Close |
 
 ### Image preview (`Alt+P`)
 
@@ -308,7 +329,7 @@ Themes are previewed as you move.
 | :--- | :--- | :--- |
 | Usage | `r` | Refresh |
 | Help and lists | `↑` / `↓` or `k` / `j` | Scroll |
-| Lists | `PageUp` / `PageDown` | Scroll 12 lines |
+| Help and lists | `PageUp` / `PageDown` | Scroll 12 lines |
 | Help | `?` | Close |
 | All of them | `q` or `Esc` | Close |
 
@@ -318,6 +339,7 @@ Themes are previewed as you move.
 | :--- | :--- |
 | Wheel over the chat or diff | Scroll it |
 | Wheel over the side panels | Scroll the open tab |
+| Click a row in a panel | Select it. Click it again to open it |
 | Wheel in a menu, picker or settings | Move the selection |
 | Wheel in help or lists | Scroll |
 | Click "Jump to bottom" | Go to the end of the chat |
@@ -335,8 +357,6 @@ Themes are previewed as you move.
 | Click in the theme picker | Preview that theme. Click it again in the right box to save |
 | Click outside the theme picker | Cancel |
 
-Clicks do nothing in the other dialogs. Use the keyboard there.
-
 ## Slash commands
 
 These are handled by `xagy`:
@@ -348,6 +368,7 @@ These are handled by `xagy`:
 | `/fork` or `/branch` | Continue in a copy of this conversation |
 | `/btw <question>` | Ask a side question without changing this conversation |
 | `/model [text]` | Choose the model, filtered by `text` |
+| `/model <name> <prompt>` | Send one prompt to another model |
 | `/effort <level>` | Set the thinking level |
 | `/mode [mode]` | Choose the agent mode |
 | `/add-dir <folder>` | Add a folder to the workspace |
@@ -361,6 +382,20 @@ These are handled by `xagy`:
 | `/mcp [arguments]` | List MCP servers, or run `agy mcp` with the arguments |
 | `/plugins [arguments]` | List plugins, or run `agy plugin` with the arguments |
 | `/skills`, `/agents`, `/changelog` | Show the list from agy |
+| `/rename [name]` | Rename this conversation |
+| `/rewind` or `/undo` | Go back to an earlier message |
+| `/artifact` or `/plans` | Read and answer plans agy wrote |
+| `/tasks` or `/ps` | Show and stop running commands |
+| `/codesearch [text]` or `/cs` | Search code in the workspace |
+| `/permissions` | Choose what agy may do without asking |
+| `/hooks` | Turn hooks on or off |
+| `/projects` | Work in another folder or project |
+| `/credits` | Show AI credits |
+| `/voice` or `/record` | Talk instead of typing |
+| `/remote-control` | Use agy on this computer from another device |
+| `/keybindings` or `/keys` | Change shortcuts |
+| `/statusline`, `/title` | Choose what the top line and the window title show |
+| `/feedback` or `/bug` | Report a problem |
 | `/theme`, `/glass`, `/vim` | Change how xagy looks and works |
 | `/login`, `/logout` | Sign in or out |
 | `/doctor` | Check for problems and how to fix them |
@@ -370,8 +405,6 @@ These are handled by `xagy`:
 | `/help`, `/quit` | Show help, quit |
 
 The menu also lists the commands that agy provides. Those are sent to agy. If both have a command with the same name, `xagy` uses its own.
-
-At the end of the menu are commands that only work on agy's own screen, such as `/permissions`. They open the conversation in agy. See [agy features in xagy](agy-features.md).
 
 If nothing knows a command, xagy asks before it sends it, so a typo does not use up a prompt. Text that starts with a path, such as `/etc/hosts`, is sent normally.
 
@@ -387,7 +420,7 @@ The line above the prompt shows the folder it runs in. It is hidden while you wr
 Vim mode is off by default. Turn it on or off in one of these ways:
 
 - Type `/vim`.
-- Change **xagy Vim Mode** in settings (`Alt+S`).
+- Change **Vim mode** in settings (`Alt+S`).
 - Set it in the [config file](configuration.md):
 
   ```toml
@@ -417,7 +450,7 @@ Pasting text in any mode switches to INSERT.
 
 ### Motions
 
-Put a number first to repeat a motion, such as `3w`. `5G` and `5gg` go to line 5.
+Put a number first to repeat a motion, such as `3w`, or typed text, such as `3ix` and `Esc`. `5G` and `5gg` go to line 5.
 
 | Key | Moves to |
 | :--- | :--- |
@@ -543,4 +576,4 @@ These work in the chat, the side panels and the diff view. The normal keys for e
 - Indent and case operators: `>`, `<`, `=`, `gu`, `gU`, `g~`
 - `g` commands other than `gg`
 - Sentence, paragraph and tag text objects: `is`, `ip`, `it`
-- Custom key mappings
+- Custom mappings for vim keys. `/keybindings` changes only the other shortcuts

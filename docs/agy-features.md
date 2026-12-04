@@ -2,7 +2,7 @@
 
 xagy runs your installed `agy`, so models, tools, MCP servers, plugins, skills, hooks, rules, permissions and chat history are the same in both. This page lists what `agy` offers and where to find it in xagy. It was written for agy 1.5.23.
 
-Some features exist only on agy's own screen. For those, xagy opens the current conversation in `agy`. Type `/exit` there to come back, and xagy shows the updated conversation.
+Everything below works inside xagy. `/agy` opens the same conversation in `agy` if you want to see it there. Type `/exit` to come back.
 
 ## Commands
 
@@ -27,8 +27,21 @@ Some features exist only on agy's own screen. For those, xagy opens the current 
 | `/logout` | Same. `/login` signs in again. |
 | `/help`, `/exit`, `/quit` | Same |
 | `/goal`, `/compact`, `/plan`, `/schedule`, `/browser`, `/grill-me`, `/teamwork`, `/learn`, `/boost`, `/swarm` and your skills | Run by agy itself. They are in the `/` menu. |
-| `/artifact`, `/codesearch`, `/credits`, `/feedback`, `/hooks`, `/keybindings`, `/permissions`, `/projects`, `/remote-control`, `/rename`, `/rewind`, `/statusline`, `/tasks`, `/title`, `/voice` | Opens the conversation in agy. Type the command there. |
-| `/model <model> <prompt>` (one prompt on another model) | Not available. Use `/model`, then switch back. |
+| `/model <model> <prompt>` | Same. Sends one prompt to another model, then switches back. |
+| `/artifact` | Read the plans agy wrote, comment on lines, approve |
+| `/codesearch [text]` | Search the workspace. `Enter` adds the place to the prompt. |
+| `/credits` | Show AI credits, and turn their use on or off |
+| `/feedback` | Opens a GitHub issue page for xagy or agy |
+| `/hooks` | Turn hooks on or off, or edit the file |
+| `/keybindings` | Change xagy's shortcuts |
+| `/permissions` | Choose what agy may do without asking, everywhere or in one project |
+| `/projects` | Create, rename, archive or delete projects, and start conversations in them |
+| `/remote-control` | Use agy on this computer from another device. It covers the whole computer, not only this conversation. |
+| `/rename [name]` | Rename the conversation |
+| `/rewind` | Go back to an earlier message, with or without the files |
+| `/statusline`, `/title` | Choose what the top line and the window title show. They can also show the output of your own command. |
+| `/tasks` | Running commands of you and agy, with their output. `x` stops one. |
+| `/voice` | Talk instead of typing. Also `Alt+V`. agy turns it into text, which you can change before you send it. |
 
 `/agy` opens the conversation in agy at any time.
 
@@ -36,7 +49,7 @@ Some features exist only on agy's own screen. For those, xagy opens the current 
 
 | agy | In xagy |
 | :--- | :--- |
-| Permission requests | Dialog with the same options |
+| Permission requests | Dialog with the same options, and "Always allow" for that command or file |
 | Questions from agy | Dialog with the choices, and "Other" to type an answer |
 | Interrupt | `Esc` or `Ctrl+C` |
 | Sending more messages | Follows the setting "Messages while agy works": held until agy is done, or sent at once |
@@ -51,16 +64,18 @@ Some features exist only on agy's own screen. For those, xagy opens the current 
 | Paste images | `Ctrl+V` |
 | Write the prompt in an editor | `Alt+E` |
 | Vim keys | `/vim` |
-| Voice input | Only in agy |
+| Voice input | `Alt+V`. There is no spoken conversation. |
 
 ## Settings
 
-`/settings` shows all 26 simple agy settings, saved in the same file that agy uses. xagy only writes the one you change.
+`/settings` shows the agy settings that matter in xagy, saved in the same file that agy uses. xagy only writes the one you change.
 
 - **Used by both:** agent mode at start, tool permission, plan review, files outside the workspace, terminal sandbox, AI credits, messages while agy works, notifications, external editor, model provider.
-- **Only change agy's own screen:** rendering mode, clear scrollback on resize, color scheme, copy on select, plain slash text with `-p`, prompt keys, vim starts in INSERT, hide active tasks, prompt history size, conversation list, animation speed, feedback survey, show thinking, tips, terminal cursor, verbosity.
+- **Not shown, because they only change agy's own screen:** rendering mode, clear scrollback on resize, color scheme, copy on select, plain slash text with `-p`, prompt keys, vim starts in INSERT, hide active tasks, prompt history size, conversation list, animation speed, feedback survey, show thinking, tips, terminal cursor, verbosity.
 
-Press `e` there to open `settings.json` in your editor. Lists such as permission rules and trusted folders are edited that way.
+Press `e` there to open `settings.json` in your editor.
+
+Over the connection that xagy uses, agy ignores the permission rules in `settings.json`. Use `/permissions` instead. Those rules count in both.
 
 ## Command line
 
@@ -83,7 +98,9 @@ Press `e` there to open `settings.json` in your editor. Lists such as permission
 | Skill, or a command agy offers to other programs | Appears in the `/` menu by itself |
 | Setting | Press `r` in `/settings` to load Google's current list |
 | Way to sign in | Appears in `xagy login` by itself |
-| Command on agy's own screen | Type it. xagy does not know it and offers to open agy. |
+| Command on agy's own screen | Not in xagy until it is added. `/agy` opens agy for it. |
 | New kind of message | Ignored until xagy supports it. The rest keeps working. |
 
 A weekly job in this repository compares xagy with Google's published settings and commands, and opens an issue if something is new.
+
+Renaming, rewinding, plans, projects, background tasks and voice input use a local server that agy starts. Google does not document it, so a new agy can change it. If one of them stops working, update xagy. Chat does not depend on it.

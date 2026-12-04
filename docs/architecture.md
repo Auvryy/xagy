@@ -33,10 +33,20 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/acp/protocol.rs` | Types for ACP messages |
 | `src/acp/stdio.rs` | Real backend: child process and JSON-RPC |
 | `src/acp/mock.rs` | Scripted offline backend |
-| `src/app/state.rs` | `AppState`, the composer buffer, backend events, slash command list, conversation cache |
-| `src/app/actions.rs` | Key, mouse and paste handling, sending prompts, settings |
+| `src/acp/agy_api.rs` | Calls to the local server that agy starts |
+| `src/app/state.rs` | `AppState`, the composer buffer, backend events, slash command list |
+| `src/app/transcript.rs` | The chat as rows, cached for each turn |
+| `src/app/actions.rs` | Key, mouse and paste handling |
+| `src/app/send.rs` | Sending and holding prompts, opening and leaving conversations |
+| `src/app/requests.rs` | Permission requests and questions from agy |
+| `src/app/panel.rs` | The list dialog that most commands use: selection, filter, text field, keys |
+| `src/app/tools/` | One file for each command with a panel, such as `/rewind`, `/tasks` and `/settings` |
+| `src/app/keymap.rs` | Shortcuts the user can change |
+| `src/app/shell.rs` | Running and stopping `!command` |
+| `src/app/status.rs`, `status_script.rs` | Parts of the top line and window title, and the user's own command for them |
+| `src/app/speed.rs` | Tokens per second |
 | `src/app/commands.rs` | List of slash commands |
-| `src/app/run_command.rs` | What the slash commands do, `!command`, held messages, `/btw` |
+| `src/app/run_command.rs` | What the slash commands do, `/btw` |
 | `src/app/session_list.rs` | Favorites and times in the session list |
 | `src/app/delete_sessions.rs` | Deleting conversations from the session list |
 | `src/app/question.rs` | Answering questions from agy |
@@ -45,7 +55,7 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/app/editing.rs` | Common editing keys, such as `Ctrl+Backspace`, for the composer and the filter boxes |
 | `src/app/vim.rs` | Vim editing for the composer, and the undo history for both modes |
 | `src/app/models.rs` | Model grouping and filtering, last used model, orchestrator settings |
-| `src/app/agy_data.rs` | Finding and running `agy`, `agy usage`, shell commands |
+| `src/app/agy_data.rs` | Finding and running `agy`, `agy usage`, deleting conversations |
 | `src/app/files.rs` | Workspace file index and fuzzy matching |
 | `src/markdown/parser.rs` | Markdown to styled lines, code boxes, tables |
 | `src/markdown/highlight.rs` | Syntax highlighting with syntect |
@@ -59,10 +69,11 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/ui/composer.rs` | Prompt input, attachments, `/` and `@` menus, bottom hints |
 | `src/ui/sidebar.rs` | Thinking, Tools and Files tabs, Live Activity |
 | `src/ui/diff_inspector.rs` | Diff view |
-| `src/ui/modals.rs` | All dialogs |
+| `src/ui/panel.rs` | Drawing the panels of `src/app/tools/` |
+| `src/ui/requests.rs` | Permission dialog |
+| `src/ui/modals.rs` | The other dialogs |
+| `src/ui/welcome.rs` | Welcome screen with the logo |
 | `src/ui/clipboard.rs` | Clipboard, image decoding, Kitty graphics output |
-| `src/visualizer/waveform.rs` | Welcome screen with the logo |
-| `src/visualizer/engine.rs` | Token speed shown in the header and Live Activity. The rest of its animation state is not drawn. |
 | `tests/tui_tests.rs` | Interface tests |
 
 ## Event loop
@@ -103,7 +114,7 @@ A timer tick sets `dirty` only while animating or when a toast has expired, so a
 
 1. `handle_key_event` passes `Enter` to `handle_composer_key`, which calls `submit_composer`.
 2. Commands in `commands.rs` go to `run_command::execute`. Unknown commands open a dialog. Everything else is a prompt, or is held if agy is working and its `queuedMessages` setting says so.
-3. `send_prompt_with_images` adds a `Turn::User`, calls `begin_prompt` and then `backend.start_prompt`.
+3. `send.rs` adds a `Turn::User`, calls `begin_prompt` and then `backend.start_prompt`.
 4. `StdioAcpBackend` writes the request and returns. A task waits for the response.
 5. agy streams `session/update` messages. The stdout reader turns them into `BackendEvent::SessionUpdate`.
 6. The loop calls `AppState::handle_backend_event`, then `apply_session_update`. Text goes into the last `Turn::Assistant`, which is created when needed. Tool calls go through `upsert_tool_call`, which also updates `changed_files`.
@@ -133,15 +144,11 @@ Drawing takes `&mut AppState`. It clamps scroll positions and stores the rectang
 
 ### Conversation cache
 
-Markdown and syntax highlighting are too slow to repeat on every frame. `rebuild_conversation_cache` turns all turns into `rendered_lines` and skips the work if `render_dirty` is false and the width is unchanged. The text is at most 98 columns wide.
+Markdown and syntax highlighting are too slow to repeat on every frame. `AppState::update_transcript` in `src/app/transcript.rs` renders each turn into a `Part` and keeps it. The key is a hash of everything that changes how the turn looks, so while agy writes, only the last turn is rendered again. Only the visible rows are drawn. The text is at most 98 columns wide.
 
-It also fills:
+`Transcript` also knows where the prompts, images and code blocks are, for jumping, drawing and `Ctrl+Y`. Each row says how it joins the next one, so copied text has the line breaks of the original.
 
-- `prompt_line_offsets`, for jumping between prompts
-- `code_blocks`, for `Ctrl+Y`
-- `conv_image_slots`, the places reserved for images
-
-**Set `render_dirty = true` after changing anything the chat shows**, such as turns, colors or line numbers. The rebuild covers the whole conversation, not just the last turn.
+**Set `render_dirty = true` after changing anything the chat shows**, such as turns, colors or line numbers.
 
 An unfinished code block is closed temporarily (`balance_streaming_fences`), so it is highlighted while it streams.
 
@@ -212,15 +219,15 @@ With `glass` on, backgrounds are `Color::Reset`, so a transparent terminal shows
 
 | Change | Places |
 | :--- | :--- |
-| Slash command | `COMMANDS` in `src/app/commands.rs` (menu, highlighting and aliases); `execute` in `src/app/run_command.rs`; optionally a row in `render_help_modal` in `src/ui/modals.rs`. A test checks that every command does something. |
+| Slash command | `COMMANDS` in `src/app/commands.rs` (menu, highlighting and aliases); `execute` in `src/app/run_command.rs`; for a panel also a file in `src/app/tools/` and a variant of `Tool`. The help dialog lists all commands by itself. A test checks that every command does something. |
 | xagy config option | The struct, its `Default` and `default_toml` in `src/config/mod.rs`; the code that reads it; optionally a flag in `Cli` in `src/main.rs` |
-| xagy row in `/settings` | `SettingRow`, `setting_rows` and `apply_setting_step` in `src/app/actions.rs`; `items` in `render_settings_modal` in `src/ui/modals.rs` |
-| Saving an xagy row | Call `save_config` after the change. It is not automatic for xagy rows. It writes the whole `Config`, except values set by command line flags (`config_to_save`). A new flag that overrides a config value must be handled there too. |
+| xagy row in `/settings` | `panel` and `handle_key` in `src/app/tools/settings.rs` |
+| Saving an xagy row | Call `save_config` after the change. It writes only the values that differ from the last save, except those set by command line flags. A new flag that overrides a config value must be handled there too. |
 | agy setting | `assets/agy-settings.json`. If it only changes agy's own screen, also `AGY_SCREEN_ONLY` in `src/app/agy_settings.rs`. |
-| Theme preset | `ThemePreset` (variant, `ALL` and its length, `label`, `tagline`) and the comment in `default_toml` in `src/config/mod.rs`; `preset_accents` in `src/theme/palette.rs`. The picker reads `ALL`, but check that the list still fits in `render_theme_picker`. A test checks the contrast. |
+| Theme preset | `ThemePreset` (variant, `ALL` and its length, `label`, `tagline`) and the comment in `default_toml` in `src/config/mod.rs`; `preset_accents` in `src/theme/palette.rs`. A test checks the contrast. |
 | Theme sync source | `WatcherSource` in `src/config/mod.rs`; `extract_accents` in `src/theme/palette.rs`; `ThemeCategory` and `open_theme_picker` in `src/app/state.rs`; the category rows and titles in `render_theme_picker` in `src/ui/modals.rs`; the category numbers in `handle_theme_picker_key` in `src/app/actions.rs` |
-| Keybinding | The right step of `handle_key_event` in `src/app/actions.rs`; `render_help_modal` in `src/ui/modals.rs`; the bottom hints in `render_composer` in `src/ui/composer.rs` if it is important |
-| Vim key | `normal_key`, `visual_key` or `motion` in `src/app/vim.rs`, and its tests; the vim rows in `render_help_modal`. |
+| Keybinding | The right step of `handle_key_event` in `src/app/actions.rs`; `ACTIONS` in `src/app/keymap.rs`, so it can be changed; `HELP` in `src/ui/modals.rs`; the bottom hints in `render_composer` in `src/ui/composer.rs` if it is important |
+| Vim key | `normal_key`, `visual_key` or `motion` in `src/app/vim.rs`, and its tests; `VIM_HELP` in `src/ui/modals.rs`. |
 | Editing key | `handle_key` in `src/app/editing.rs`, and its tests. The normal prompt, vim insert mode and `.` all use it. |
 | Dialog | `ActiveModal` in `src/app/state.rs`; `render_modal` in `src/ui/modals.rs`; the dialog step of `handle_key_event` and the wheel and click code in `handle_mouse_event` in `src/app/actions.rs` |
 | ACP update | `SessionUpdate` in `src/acp/protocol.rs`; `apply_session_update` in `src/app/state.rs` |

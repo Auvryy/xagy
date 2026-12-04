@@ -440,6 +440,16 @@ show_line_numbers = true
 syntax_theme = "base16-ocean.dark"
 # Vim keybindings in the prompt and chat (/vim toggles)
 vim_mode = false
+# Parts of the top line and the window title (/statusline and /title change them)
+status_line = ["model", "mode", "context", "speed"]
+window_title = ["conversation", "app"]
+# Commands that print the "script" part of the two
+# status_command = "~/bin/status.sh"
+# title_command = "~/bin/title.sh"
+
+# Shortcuts that differ from the built-in ones (/keybindings changes them)
+# [keys]
+# model = "f3"
 "#
         .to_string()
     }
