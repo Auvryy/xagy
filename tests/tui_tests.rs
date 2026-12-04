@@ -321,7 +321,10 @@ async fn empty_session_renders_minimal_welcome_across_sizes() {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let screen = buffer_to_string(&term);
-        assert!(screen.contains("▀█▄  ▄█▀"), "logo missing on {w}x{h}");
+        assert!(
+            screen.contains("██╗  ██╗ █████╗  ██████╗ ██╗   ██╗"),
+            "logo missing on {w}x{h}"
+        );
         assert!(screen.contains("the lighter way to use agy"));
         let buf = term.backend().buffer();
         for y in 0..buf.area.height {

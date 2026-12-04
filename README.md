@@ -1,11 +1,12 @@
 # `xagy`
 
 ```text
-▀█▄  ▄█▀
-  ▀██▀      ▄██▄    ▄█▀▀▀▀█▄  ██    ██
-  ▄██▄    ▄█▀  ▀█▄  ██         ▀█▄▄█▀
-▄█▀  ▀█▄  ██▄▄▄▄██  ██  ▀▀██     ██
-  ▄▄▄▄    ██    ██  ▀█▄▄▄▄█▀     ██
+██╗  ██╗ █████╗  ██████╗ ██╗   ██╗
+╚██╗██╔╝██╔══██╗██╔════╝ ╚██╗ ██╔╝
+ ╚███╔╝ ███████║██║  ███╗ ╚████╔╝
+ ██╔██╗ ██╔══██║██║   ██║  ╚██╔╝
+██╔╝ ██╗██║  ██║╚██████╔╝   ██║
+╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝    ╚═╝
 ```
 
 [![CI](https://github.com/Auvryy/xagy/actions/workflows/ci.yml/badge.svg)](https://github.com/Auvryy/xagy/actions/workflows/ci.yml)
@@ -141,6 +142,10 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## Disclaimer
+
+`xagy` is an independent, unofficial client. It is not affiliated with, endorsed by or sponsored by Google. Google and Antigravity are trademarks of Google LLC.
 
 ## License
 

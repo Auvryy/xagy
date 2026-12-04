@@ -3,20 +3,74 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::theme::ThemePalette;
+use crate::theme::contrast::lerp_rgb;
 use crate::visualizer::engine::VisualizerEngine;
 
-/// The X has escaped gravity: it floats one row above AGY and leaves a shadow on the ground.
-const LOGO_X: [&str; 4] = ["▀█▄  ▄█▀", "  ▀██▀  ", "  ▄██▄  ", "▄█▀  ▀█▄"];
-const LOGO_SHADOW: &str = "  ▄▄▄▄  ";
-const LOGO_AGY: [&str; 4] = [
-    "  ▄██▄    ▄█▀▀▀▀█▄  ██    ██",
-    "▄█▀  ▀█▄  ██         ▀█▄▄█▀ ",
-    "██▄▄▄▄██  ██  ▀▀██     ██   ",
-    "██    ██  ▀█▄▄▄▄█▀     ██   ",
+const LOGO_X: [&str; 6] = [
+    "██╗  ██╗",
+    "╚██╗██╔╝",
+    " ╚███╔╝ ",
+    " ██╔██╗ ",
+    "██╔╝ ██╗",
+    "╚═╝  ╚═╝",
 ];
-const LOGO_W: u16 = 38;
-const LOGO_H: u16 = 5;
+const LOGO_AGY: [&str; 6] = [
+    " █████╗  ██████╗ ██╗   ██╗",
+    "██╔══██╗██╔════╝ ╚██╗ ██╔╝",
+    "███████║██║  ███╗ ╚████╔╝ ",
+    "██╔══██║██║   ██║  ╚██╔╝  ",
+    "██║  ██║╚██████╔╝   ██║   ",
+    "╚═╝  ╚═╝ ╚═════╝    ╚═╝   ",
+];
+const LOGO_X_W: u16 = 8;
+const LOGO_W: u16 = 34;
+const LOGO_H: u16 = 6;
+
+/// Colours down the left and right edge of the X; cells in between are blended.
+const X_LEFT: [(u8, u8, u8); 6] = [
+    (252, 176, 44),
+    (190, 196, 58),
+    (112, 196, 82),
+    (70, 186, 140),
+    (74, 178, 214),
+    (104, 184, 252),
+];
+const X_RIGHT: [(u8, u8, u8); 6] = [
+    (246, 92, 56),
+    (232, 84, 88),
+    (192, 88, 140),
+    (140, 100, 196),
+    (92, 118, 238),
+    (62, 132, 255),
+];
+/// Same sweep for terminal palettes, one colour per row.
+const X_ANSI: [Color; 6] = [
+    Color::LightRed,
+    Color::Yellow,
+    Color::Green,
+    Color::Cyan,
+    Color::LightBlue,
+    Color::Blue,
+];
+
 const TAGLINE: &str = "the lighter way to use agy";
+
+/// Blending opposite hues gives grey; restore brightness and saturation, keeping the hue.
+fn vivid((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
+    const MIN_VALUE: f32 = 235.0;
+    const MIN_SATURATION: f32 = 0.62;
+    let c = [r, g, b].map(f32::from);
+    let max = c.iter().copied().fold(1.0, f32::max);
+    let min = c.iter().copied().fold(255.0, f32::min);
+    let sat = (max - min) / max;
+    if sat < 0.02 {
+        return (r, g, b);
+    }
+    let stretch = (MIN_SATURATION / sat).max(1.0);
+    let value = max.max(MIN_VALUE);
+    let [r, g, b] = c.map(|x| ((1.0 - (max - x) / max * stretch) * value).round() as u8);
+    (r, g, b)
+}
 
 /// Opening screen: logo, tagline and a few shortcuts, centred over transparent glass.
 pub fn render_welcome_canvas(
@@ -36,15 +90,22 @@ pub fn render_welcome_canvas(
         // Logo, gap, tagline, gap, three shortcut lines
         let top = area.y + (area.height - (LOGO_H + 6)) / 2;
         let x = centered(LOGO_W);
-        for (i, row) in LOGO_X.iter().enumerate() {
+        for (i, (x_row, agy_row)) in LOGO_X.iter().zip(LOGO_AGY).enumerate() {
             let y = top + i as u16;
-            put_str(x, y, row, palette.accent_primary, bg, false, 8, buf);
-        }
-        let ground = top + LOGO_H - 1;
-        put_str(x, ground, LOGO_SHADOW, palette.divider, bg, false, 8, buf);
-        for (i, row) in LOGO_AGY.iter().enumerate() {
-            let y = top + 1 + i as u16;
-            put_str(x + 10, y, row, palette.fg_primary, bg, false, 28, buf);
+            for (col, ch) in x_row.chars().enumerate() {
+                let fg = if palette.is_ansi {
+                    X_ANSI[i]
+                } else {
+                    let t = col as f32 / (LOGO_X_W - 1) as f32;
+                    let (r, g, b) = vivid(lerp_rgb(X_LEFT[i], X_RIGHT[i], t));
+                    Color::Rgb(r, g, b)
+                };
+                if let Some(c) = buf.cell_mut((x + col as u16, y)) {
+                    c.set_char(ch).set_style(Style::default().fg(fg).bg(bg));
+                }
+            }
+            let agy_x = x + LOGO_X_W;
+            put_str(agy_x, y, agy_row, palette.fg_primary, bg, false, 26, buf);
         }
         top + LOGO_H + 1
     } else {
