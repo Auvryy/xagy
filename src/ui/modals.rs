@@ -33,7 +33,7 @@ pub fn render_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             render_delete_dialog(frame, area, app);
         }
         ActiveModal::Panel => crate::ui::panel::render_panel(frame, area, app),
-        ActiveModal::PermissionPrompt => render_permission_modal(frame, area, app),
+        ActiveModal::PermissionPrompt => crate::ui::requests::render_permission(frame, area, app),
         ActiveModal::ModelPicker => render_model_picker(frame, area, app),
         ActiveModal::ModePicker => render_mode_picker(frame, area, app),
         ActiveModal::ThemePicker => render_theme_picker(frame, area, app),
@@ -498,76 +498,6 @@ fn render_delete_dialog(frame: &mut Frame, area: Rect, app: &mut AppState) {
         app.key_buttons
             .push((rect, KeyEvent::new(code, KeyModifiers::NONE)));
         bx += w + 2;
-    }
-}
-
-fn render_permission_modal(frame: &mut Frame, area: Rect, app: &AppState) {
-    let p = &app.palette;
-    let Some(req) = &app.pending_permission else {
-        return;
-    };
-    let popup = centered_rect(58, 40, area);
-    frame.render_widget(Clear, popup);
-    let buf = frame.buffer_mut();
-
-    draw_cinema_modal_box(popup, buf, " PERMISSION REQUIRED [Y / N / ESC] ", p);
-
-    let scrim = p.bg_elevated;
-    let inv_fg = if p.is_ansi {
-        Color::Black
-    } else {
-        Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
-    };
-    let mw = popup.width.saturating_sub(2);
-    let tool_name = req
-        .tool_call
-        .as_ref()
-        .and_then(|t| t.name.as_deref())
-        .unwrap_or("tool");
-    let tool_title = req
-        .tool_call
-        .as_ref()
-        .and_then(|t| t.title.as_deref())
-        .unwrap_or("");
-
-    put_str(
-        buf,
-        popup.x + 2,
-        popup.y + 2,
-        &format!("TOOL: {tool_name}"),
-        Style::default()
-            .fg(p.accent_primary)
-            .bg(scrim)
-            .add_modifier(Modifier::BOLD),
-        mw.saturating_sub(2),
-    );
-    put_str(
-        buf,
-        popup.x + 2,
-        popup.y + 3,
-        tool_title,
-        Style::default().fg(p.fg_secondary).bg(scrim),
-        mw.saturating_sub(2),
-    );
-
-    for (i, opt) in req.options.iter().enumerate() {
-        let sel = i == app.picker_selected;
-        let st = if sel {
-            Style::default()
-                .fg(inv_fg)
-                .bg(p.accent_primary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(p.fg_primary).bg(scrim)
-        };
-        put_str(
-            buf,
-            popup.x + 1,
-            popup.y + 5 + i as u16,
-            &format!("{} [{}] {}", if sel { "▶" } else { " " }, i + 1, opt.name),
-            st,
-            mw,
-        );
     }
 }
 
@@ -1763,7 +1693,7 @@ fn render_info_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
 }
 
 /// A box in the middle, just high enough for its content.
-fn dialog_rect(area: Rect, width: u16, rows: usize) -> Rect {
+pub fn dialog_rect(area: Rect, width: u16, rows: usize) -> Rect {
     let w = width
         .min(area.width.saturating_sub(2))
         .max(20)
@@ -1796,16 +1726,16 @@ fn render_confirm_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         let y = popup.y + 2 + i as u16;
         put_str(buf, popup.x + 2, y, line, base.fg(p.fg_primary), inner);
     }
-    let send = if c.text.is_some() {
-        " · s send as a message"
+    let hint = if c.job.is_some() {
+        format!("Enter {} · Esc cancel", c.action)
     } else {
-        ""
+        "Enter go back · s send it to agy as a message".to_string()
     };
     put_str(
         buf,
         popup.x + 2,
         popup.y + popup.height.saturating_sub(2),
-        &format!("Enter {}{send} · Esc cancel", c.action),
+        &hint,
         base.fg(p.accent_primary).add_modifier(Modifier::BOLD),
         inner,
     );

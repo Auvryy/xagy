@@ -8,16 +8,18 @@ use crate::acp::AcpBackend;
 use crate::acp::protocol::is_sign_in_error;
 use crate::app::actions::{
     open_diff_inspector, open_help, open_session_switcher, open_settings_modal, open_usage_modal,
-    restore_last_model, send_prompt_text,
+    restore_last_model,
 };
 use crate::app::agy_data::{delete_in_background, run_agy};
-use crate::app::commands::{CommandKind, LocalCommand, split_args};
+use crate::app::commands::{CommandKind, LocalCommand, closest, split_args};
+use crate::app::send::{Open, Prompt, job_or_ask, open_or_ask, send_or_hold, split_model};
 use crate::app::shell::run_shell;
 use crate::app::state::{
     ActiveModal, AppState, Btw, Confirm, Job, Turn, UiAsyncEvent, display_path,
 };
 use crate::app::tools::{
-    Tool, artifacts, code_search, keybindings, rename, rewind, status_items, tasks,
+    Tool, artifacts, code_search, credits, feedback, hooks, keybindings, permissions, projects,
+    remote, rename, rewind, status_items, tasks, voice,
 };
 use crate::ui::clipboard::copy_to_clipboard;
 
@@ -27,10 +29,6 @@ pub async fn execute(
     command: &LocalCommand,
     arg: &str,
 ) {
-    if command.kind == CommandKind::InAgy {
-        confirm_open_in_agy(app, command.name, command.help);
-        return;
-    }
     if command.kind == CommandKind::NeedsText && arg.is_empty() && command.name != "btw" {
         app.set_toast(format!("Type it like this: /{} <text>", command.name));
         return;
@@ -39,10 +37,21 @@ pub async fn execute(
         "usage" => open_usage_modal(app),
         "settings" => open_settings_modal(app),
         "resume" => open_session_switcher(app, backend, arg).await,
-        "model" => app.open_model_picker(arg),
+        "voice" => voice::toggle(app, backend).await,
+        "model" => match split_model(app, arg) {
+            Some((model, text)) => {
+                let prompt = Prompt {
+                    text,
+                    images: std::mem::take(&mut app.composer.images),
+                    model: Some(model),
+                };
+                send_or_hold(app, backend, prompt).await;
+            }
+            None => app.open_model_picker(arg),
+        },
         "effort" => set_effort(app, backend, arg).await,
         "mode" => open_mode(app, backend, arg).await,
-        "new" => new_session(app, backend).await,
+        "new" => open_or_ask(app, backend, Open::New).await,
         "fork" => fork(app, backend).await,
         "btw" => btw(app, backend, arg).await,
         "add-dir" => add_dir(app, backend, arg).await,
@@ -67,57 +76,50 @@ pub async fn execute(
         "rename" => rename::current(app, backend, arg).await,
         "rewind" => rewind::open(app, backend).await,
         "artifact" => artifacts::open(app, backend).await,
+        "credits" => credits::open(app),
+        "feedback" => feedback::open(app, arg),
+        "hooks" => hooks::open(app),
+        "permissions" => permissions::open(app, backend).await,
+        "projects" => projects::open(app, backend).await,
+        "remote-control" => remote::open(app),
         "keybindings" => keybindings::open(app),
         "statusline" => status_items::open(app, Tool::StatusLine),
         "title" => status_items::open(app, Tool::WindowTitle),
         "theme" => app.open_theme_picker(),
         "glass" => app.toggle_glass(),
         "vim" => app.toggle_vim_mode(),
-        "login" => app.job = Some(Job::Login),
+        "login" => job_or_ask(app, Job::Login),
         "logout" => app.ask(Confirm {
             title: "Sign out?".to_string(),
             lines: vec!["This signs out agy on this computer too.".to_string()],
             action: "sign out".to_string(),
-            job: Job::Logout,
+            job: Some(Job::Logout),
             text: None,
         }),
         "doctor" => app.job = Some(Job::Doctor),
-        "reconnect" => app.job = Some(Job::Reconnect),
-        "update" => app.job = Some(Job::UpdateAgy),
-        "agy" => app.job = Some(Job::OpenAgy(None)),
+        "reconnect" => job_or_ask(app, Job::Reconnect),
+        "update" => job_or_ask(app, Job::UpdateAgy),
+        "agy" => job_or_ask(app, Job::OpenAgy),
         "help" => open_help(app),
         "quit" => app.should_quit = true,
         _ => {}
     }
 }
 
-/// For features that only exist on agy's own screen.
-pub fn confirm_open_in_agy(app: &mut AppState, name: &str, help: &str) {
-    app.ask(Confirm {
-        title: format!("/{name}"),
-        lines: vec![
-            help.to_string(),
-            String::new(),
-            "This one only works on agy's own screen. xagy opens this conversation there."
-                .to_string(),
-            format!("Type /{name} in agy, then /exit to come back."),
-        ],
-        action: "open agy".to_string(),
-        job: Job::OpenAgy(Some(name.to_string())),
-        text: None,
-    });
-}
-
 /// `/something` that neither xagy nor agy's command list knows. Sending it would waste a prompt.
 pub fn confirm_unknown_command(app: &mut AppState, name: &str, text: String) {
+    let mut lines = Vec::new();
+    let known = app.all_slash_commands();
+    let names: Vec<String> = known.into_iter().map(|c| c.name).collect();
+    if let Some(close) = closest(name, &names) {
+        lines.push(format!("Did you mean /{close}?"));
+    }
+    lines.push("Esc goes back to your text. Type / to see all commands.".to_string());
     app.ask(Confirm {
-        title: format!("/{name} is not known here"),
-        lines: vec![
-            "If it is a command of a newer agy, open agy and type it there.".to_string(),
-            "Type /exit in agy to come back.".to_string(),
-        ],
-        action: "open agy".to_string(),
-        job: Job::OpenAgy(Some(name.to_string())),
+        title: format!("There is no /{name}"),
+        lines,
+        action: String::new(),
+        job: None,
         text: Some(text),
     });
 }
@@ -132,7 +134,7 @@ pub fn report_error(app: &mut AppState, what: &str, error: &anyhow::Error) {
     }
 }
 
-async fn new_session(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+pub async fn new_session(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     // Where the user went with `!cd`
     let cwd = app.shell_cwd.clone();
     match backend.new_session(&cwd).await {
@@ -147,10 +149,6 @@ async fn new_session(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         }
         Err(e) => report_error(app, "New session failed", &e),
     }
-}
-
-pub async fn start_new_session(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
-    new_session(app, backend).await;
 }
 
 /// agy always starts in its default mode over ACP, so apply the mode from its settings here. Only
@@ -515,15 +513,6 @@ impl AppState {
             set_mode(self, backend, &mode).await;
         }
     }
-}
-
-/// Send the prompts that were held while agy worked.
-pub async fn send_queued(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
-    if app.streaming || app.agent_lost.is_some() || app.queued.is_empty() {
-        return;
-    }
-    let text = std::mem::take(&mut app.queued).join("\n\n");
-    send_prompt_text(app, backend, text).await;
 }
 
 /// A side question is answered: close its session and take it out of the conversation list.

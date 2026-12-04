@@ -236,13 +236,13 @@ impl AppState {
         }
         panel.settle();
         self.panel = Some(panel);
-        self.modal = ActiveModal::Panel;
+        self.show_modal(ActiveModal::Panel);
     }
 
     /// Replace the open tool's content, but only if it is still open.
     pub fn refresh_panel(&mut self, panel: Panel) {
         let open = self.panel.as_ref().filter(|p| p.tool == panel.tool);
-        if self.modal == ActiveModal::Panel
+        if [self.modal, self.modal_behind].contains(&ActiveModal::Panel)
             && let Some(old) = open
         {
             let input = old.input.clone();
@@ -253,9 +253,16 @@ impl AppState {
         }
     }
 
+    /// Close this tool if it is open, also behind a request.
+    pub fn close_tool(&mut self, tool: Tool) {
+        if self.panel.as_ref().is_some_and(|p| p.tool == tool) {
+            self.close_panel();
+        }
+    }
+
     pub fn close_panel(&mut self) {
         self.panel = None;
-        self.modal = ActiveModal::None;
+        self.show_modal(ActiveModal::None);
     }
 }
 

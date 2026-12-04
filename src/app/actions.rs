@@ -3,7 +3,6 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::acp::AcpBackend;
-use crate::acp::protocol::{PermissionDecision, PromptImage};
 use crate::app::agy_data::{fetch_agy_usage, mock_usage_data};
 use crate::app::agy_settings::{self, write_settings};
 use crate::app::commands::{self, split_command};
@@ -13,17 +12,16 @@ use crate::app::models::{
     save_agy_orchestrator_settings_to, save_last_model_to,
 };
 use crate::app::run_command;
+use crate::app::send::{Open, Prompt, open_or_ask, send_or_hold};
 use crate::app::session_list::{load_favorites, unix_seconds};
 use crate::app::state::{
     ActiveModal, AppState, Focus, Job, PopupState, SidebarTab, TextSelection, ThemeCategory,
     ThemePickerPane, UiAsyncEvent,
 };
-use crate::app::tools::{keybindings, rename};
+use crate::app::tools::{keybindings, rename, voice};
 use crate::app::vim::{self, VimAction, VimMode};
-use crate::app::{delete_sessions, keymap, panel};
-use crate::ui::clipboard::{
-    ImageAttachment, copy_to_clipboard, read_clipboard_image, read_clipboard_text,
-};
+use crate::app::{delete_sessions, keymap, panel, requests};
+use crate::ui::clipboard::{copy_to_clipboard, read_clipboard_image, read_clipboard_text};
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
 
 const ENTER: KeyEvent = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -119,33 +117,17 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         app.modal,
         ActiveModal::PermissionPrompt | ActiveModal::Question
     ) {
-        // Ctrl+C turns the request down and stops agy, so nobody is stuck here
-        let stop = ctrl && key.code == KeyCode::Char('c');
-        let key = if stop {
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
-        } else {
-            key
-        };
-        if app.modal == ActiveModal::PermissionPrompt {
-            handle_permission_key(app, backend, key).await;
-        } else {
-            handle_question_key(app, backend, key).await;
-        }
-        if stop && app.streaming {
-            interrupt(app, backend).await;
-        }
+        requests::handle_key(app, backend, key).await;
         return;
     }
+    let typed = app.modal == ActiveModal::None && app.focus == Focus::Composer;
+    app.request_guard.last_key = Some((std::time::Instant::now(), typed));
 
     // 2. Global shortcuts (available regardless of focus)
     if ctrl {
         match key.code {
             KeyCode::Char('c') => {
-                if app.streaming {
-                    interrupt(app, backend).await;
-                } else {
-                    app.should_quit = true;
-                }
+                stop_or_quit(app, backend).await;
                 return;
             }
             KeyCode::Char('p') => {
@@ -199,6 +181,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             }
             KeyCode::Char(']') => {
                 jump_prompt(app, true);
+                return;
+            }
+            KeyCode::Char('v') => {
+                voice::toggle(app, backend).await;
                 return;
             }
             KeyCode::Char('m') => {
@@ -555,10 +541,44 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     }
 }
 
+/// Ctrl+C: stop what runs, else empty the prompt, else quit the second time.
+async fn stop_or_quit(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+    let armed = app
+        .quit_armed_at
+        .take()
+        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+    if app.streaming {
+        interrupt(app, backend).await;
+    } else if armed {
+        app.should_quit = true;
+    } else if app.modal == ActiveModal::None && app.composer.has_text() {
+        vim::checkpoint(&mut app.composer, None);
+        app.composer.set_text("");
+        app.composer.cmd_popup.active = false;
+        app.composer.file_popup.active = false;
+        app.quit_armed_at = Some(std::time::Instant::now());
+        app.set_toast(if app.config.ui.vim_mode {
+            "Emptied · u brings it back · Ctrl+C again quits"
+        } else {
+            "Emptied · Ctrl+Z brings it back · Ctrl+C again quits"
+        });
+    } else {
+        app.quit_armed_at = Some(std::time::Instant::now());
+        app.set_toast(
+            match app.shells.iter().filter(|t| t.took.is_none()).count() {
+                0 => "Press Ctrl+C again to quit",
+                _ => "Press Ctrl+C again to quit and stop your commands · /tasks stops one",
+            },
+        );
+    }
+}
+
 pub async fn interrupt(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     let Some(sid) = app.session_id.clone() else {
         return;
     };
+    let waiting = app.drop_requests(Some(&sid));
+    requests::decline(backend, waiting).await;
     match backend.cancel(&sid).await {
         Ok(()) => app.cancelling = true,
         Err(e) => app.set_toast(format!("Interrupt failed: {e}")),
@@ -708,6 +728,8 @@ async fn handle_composer_key(
                 }
                 return;
             }
+            // Nothing fits, so this is just text
+            KeyCode::Enter if matches.is_empty() => app.composer.file_popup.active = false,
             KeyCode::Tab | KeyCode::Enter => {
                 if let Some(&picked) = matches.get(app.composer.file_popup.selected) {
                     let replacement = format!("@{picked} ");
@@ -763,13 +785,13 @@ async fn handle_composer_key(
                     if let Some(command) =
                         command.filter(|c| c.kind != commands::CommandKind::NeedsText)
                     {
-                        clear_composer_text(app);
+                        remove_typed_command(app);
                         run_command::execute(app, backend, command, "").await;
                         return;
                     }
                     if matches!(name.as_str(), "compact" | "learn") {
-                        app.composer.clear();
-                        send_prompt_text(app, backend, format!("/{name}")).await;
+                        remove_typed_command(app);
+                        send_or_hold(app, backend, format!("/{name}").into()).await;
                         return;
                     }
                     let row = app.composer.cmd_popup.trigger_row;
@@ -864,7 +886,10 @@ async fn handle_composer_key(
         KeyCode::Char(ch) if !ctrl && !alt => {
             checkpoint_unless_vim(app, Some(ch));
             app.composer.insert_char(ch);
-            if ch == '@' {
+            let c = &app.composer;
+            let before = c.lines[c.row].chars().nth(c.col.wrapping_sub(2));
+            // Not in an address such as name@example.com
+            if ch == '@' && before.is_none_or(|b| b.is_whitespace() || "([{\"'".contains(b)) {
                 app.composer.file_popup = PopupState {
                     active: true,
                     trigger_row: app.composer.row,
@@ -944,6 +969,9 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     let raw = app.composer.text();
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() && app.composer.images.is_empty() {
+        if app.agent_lost.is_some() {
+            app.job = Some(Job::Reconnect);
+        }
         return;
     }
 
@@ -969,35 +997,32 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         }
     }
 
-    if app.agent_lost.is_some() {
+    if app.agent_lost.is_some() || app.session_id.is_none() {
         // The prompt stays in the editor until agy is back
         app.job = Some(Job::Reconnect);
         return;
     }
-    if app.streaming
-        && app.composer.images.is_empty()
-        && app.agy_settings.text("queuedMessages") == "queue"
-    {
-        app.composer.history.push(trimmed.clone());
-        app.composer.clear();
-        app.queued.push(trimmed);
-        return;
-    }
-
-    let attached = std::mem::take(&mut app.composer.images);
-    let prompt_images: Vec<PromptImage> = attached
-        .iter()
-        .map(|img| PromptImage {
-            mime_type: img.mime_type.clone(),
-            data_base64: img.data_base64.clone(),
-        })
-        .collect();
-
+    let images = std::mem::take(&mut app.composer.images);
     if !trimmed.is_empty() {
         app.composer.history.push(trimmed.clone());
     }
     app.composer.clear();
-    send_prompt_with_images(app, backend, trimmed, prompt_images, attached).await;
+    let prompt = Prompt {
+        text: trimmed,
+        images,
+        model: None,
+    };
+    send_or_hold(app, backend, prompt).await;
+}
+
+/// Take the `/word` of the menu out of the editor. Other text stays.
+fn remove_typed_command(app: &mut AppState) {
+    let (row, col) = (
+        app.composer.cmd_popup.trigger_row,
+        app.composer.cmd_popup.trigger_col,
+    );
+    checkpoint_unless_vim(app, None);
+    app.composer.replace_trigger_span(row, col, "");
 }
 
 /// Empty the editor but keep attached images, which belong to the next prompt.
@@ -1005,36 +1030,6 @@ fn clear_composer_text(app: &mut AppState) {
     let images = std::mem::take(&mut app.composer.images);
     app.composer.clear();
     app.composer.images = images;
-}
-
-pub(super) async fn send_prompt_text(
-    app: &mut AppState,
-    backend: &Arc<dyn AcpBackend>,
-    text: String,
-) {
-    send_prompt_with_images(app, backend, text, Vec::new(), Vec::new()).await;
-}
-
-async fn send_prompt_with_images(
-    app: &mut AppState,
-    backend: &Arc<dyn AcpBackend>,
-    text: String,
-    images: Vec<PromptImage>,
-    attachments: Vec<ImageAttachment>,
-) {
-    let Some(sid) = app.session_id.clone() else {
-        app.job = Some(Job::Reconnect);
-        return;
-    };
-    let sent = std::mem::take(&mut app.shell_context) + &text;
-
-    app.push_user_turn_with_images(text.clone(), attachments);
-    app.begin_prompt();
-
-    if let Err(e) = backend.start_prompt(&sid, &sent, &images).await {
-        app.end_prompt();
-        run_command::report_error(app, "Send failed", &e);
-    }
 }
 
 pub(super) async fn open_session_switcher(
@@ -1169,7 +1164,7 @@ async fn handle_session_switcher_key(
                 app.modal = ActiveModal::None;
             }
         }
-        KeyCode::Char('n') if ctrl => run_command::start_new_session(app, backend).await,
+        KeyCode::Char('n') if ctrl => open_or_ask(app, backend, Open::New).await,
         KeyCode::Up => {
             app.session_selected = app.session_selected.saturating_sub(1);
         }
@@ -1180,19 +1175,12 @@ async fn handle_session_switcher_key(
         }
         KeyCode::Enter => {
             if let Some((sid, sess_cwd, title)) = filtered.get(app.session_selected) {
-                match backend.load_session(sid, sess_cwd).await {
-                    Ok(init) => {
-                        // The history follows as events
-                        app.apply_session_init(init, true);
-                        app.session_title = title.clone();
-                        if std::path::Path::new(sess_cwd).is_dir() {
-                            app.set_workspace(sess_cwd.clone());
-                        }
-                        app.modal = ActiveModal::None;
-                        app.set_toast(format!("Resumed: {title}"));
-                    }
-                    Err(e) => run_command::report_error(app, "Resume failed", &e),
-                }
+                let open = Open::Session {
+                    id: sid.clone(),
+                    cwd: sess_cwd.clone(),
+                    title: title.clone(),
+                };
+                open_or_ask(app, backend, open).await;
             }
         }
         KeyCode::Char(c) if !ctrl => {
@@ -1463,6 +1451,8 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
                         }
                     } else {
                         app.current_model_id = Some(target_id.clone());
+                        app.start_model = None;
+                        app.model_back = None;
                         save_last_model_to(
                             app.last_model_path.as_deref(),
                             app.orch_settings_path.as_deref(),
@@ -1478,6 +1468,8 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
                         match backend.set_model(&sid, &variant.model_id).await {
                             Ok(()) => {
                                 app.current_model_id = Some(variant.model_id.clone());
+                                app.start_model = None;
+                                app.model_back = None;
                                 save_last_model_to(
                                     app.last_model_path.as_deref(),
                                     app.orch_settings_path.as_deref(),
@@ -1527,77 +1519,22 @@ async fn handle_mode_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBackend
     }
 }
 
-async fn handle_permission_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
-    let Some(req) = app.pending_permission.clone() else {
-        app.modal = ActiveModal::None;
-        return;
-    };
-
-    let decision = match key.code {
-        KeyCode::Esc | KeyCode::Char('n') => Some(PermissionDecision::Cancelled),
-        KeyCode::Char('y') | KeyCode::Enter => req
-            .options
-            .get(app.picker_selected)
-            .or_else(|| req.options.first())
-            .map(|o| PermissionDecision::Selected(o.option_id.clone())),
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.picker_selected = app.picker_selected.saturating_sub(1);
-            None
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if !req.options.is_empty() {
-                app.picker_selected = (app.picker_selected + 1).min(req.options.len() - 1);
-            }
-            None
-        }
-        KeyCode::Char(d) if ('1'..='9').contains(&d) => {
-            let idx = (d as usize) - ('1' as usize);
-            req.options
-                .get(idx)
-                .map(|o| PermissionDecision::Selected(o.option_id.clone()))
-        }
-        _ => None,
-    };
-
-    if let Some(dec) = decision {
-        let _ = backend.respond_permission(&req, dec).await;
-        app.request_answered();
-    }
-}
-
-async fn handle_question_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
-    let Some(question) = app.question.as_mut() else {
-        app.modal = ActiveModal::None;
-        return;
-    };
-    if let Some(answer) = question.handle_key(key) {
-        let request = question.request.clone();
-        if let Err(e) = backend.respond_question(&request, answer).await {
-            run_command::report_error(app, "Answer failed", &e);
-        }
-        app.request_answered();
-    }
-}
-
 async fn handle_confirm_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: KeyEvent) {
+    let can_send = app.confirm.as_ref().is_some_and(|c| c.text.is_some());
+    let has_job = app.confirm.as_ref().is_some_and(|c| c.job.is_some());
     match key.code {
-        KeyCode::Enter | KeyCode::Char('y') => {
+        KeyCode::Enter | KeyCode::Char('y') if has_job => {
             app.modal = ActiveModal::None;
-            if let Some(c) = app.confirm.take() {
-                if c.text.is_some() {
-                    clear_composer_text(app);
-                }
-                app.job = Some(c.job);
-            }
+            app.job = app.confirm.take().and_then(|c| c.job);
         }
-        KeyCode::Char('s') if app.confirm.as_ref().is_some_and(|c| c.text.is_some()) => {
+        KeyCode::Char('s') if can_send => {
             app.modal = ActiveModal::None;
             if let Some(text) = app.confirm.take().and_then(|c| c.text) {
                 clear_composer_text(app);
-                send_prompt_text(app, backend, text).await;
+                send_or_hold(app, backend, text.into()).await;
             }
         }
-        KeyCode::Esc | KeyCode::Char('n' | 'q') => {
+        KeyCode::Enter | KeyCode::Esc | KeyCode::Char('n' | 'q') => {
             app.modal = ActiveModal::None;
             app.confirm = None;
         }
@@ -1627,11 +1564,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 return;
             }
             ActiveModal::PermissionPrompt => {
-                let total = app
-                    .pending_permission
-                    .as_ref()
-                    .map_or(0, |r| r.options.len());
-                app.picker_selected = scroll_by(app.picker_selected, step, total.saturating_sub(1));
+                app.request_scroll = app.request_scroll.saturating_add_signed(step * 3);
                 return;
             }
             ActiveModal::Help => {
@@ -1790,7 +1723,10 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             }
             if matches!(
                 app.modal,
-                ActiveModal::SessionSwitcher | ActiveModal::DeleteSessions | ActiveModal::Panel
+                ActiveModal::SessionSwitcher
+                    | ActiveModal::DeleteSessions
+                    | ActiveModal::Panel
+                    | ActiveModal::PermissionPrompt
             ) && let Some(&(_, key)) = app.key_buttons.iter().find(|(r, _)| hit(*r))
             {
                 app.clicked_key = Some(key);
@@ -2008,12 +1944,16 @@ fn handle_image_preview_key(app: &mut AppState, key: KeyEvent) {
     }
 }
 
+/// Use the model of this run, or the one that was chosen last.
 pub async fn restore_last_model(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
-    let Some(saved_id) = load_last_model_from(
-        app.last_model_path.as_deref(),
-        app.orch_settings_path.as_deref(),
-        &app.models,
-    ) else {
+    let last = || {
+        load_last_model_from(
+            app.last_model_path.as_deref(),
+            app.orch_settings_path.as_deref(),
+            &app.models,
+        )
+    };
+    let Some(saved_id) = app.start_model.clone().or_else(last) else {
         return;
     };
     if app.current_model_id.as_deref() == Some(saved_id.as_str()) {

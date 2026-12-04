@@ -7,7 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::acp::AcpBackend;
 use crate::app::agy_data::{delete_conversations, deletion_size};
-use crate::app::run_command::{report_error, start_new_session};
+use crate::app::run_command::report_error;
+use crate::app::send::{Open, open_now};
 use crate::app::session_list::{time_ago, unix_now, unix_seconds};
 use crate::app::state::{ActiveModal, AppState, UiAsyncEvent};
 
@@ -171,7 +172,7 @@ async fn delete(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     if request.has_current {
         // agy must not write to a conversation that is being deleted
         let old = app.session_id.clone();
-        start_new_session(app, backend).await;
+        open_now(app, backend, Open::New).await;
         app.modal = ActiveModal::SessionSwitcher;
         if app.session_id == old && !app.is_demo {
             return; // the reason is on screen
@@ -182,6 +183,10 @@ async fn delete(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
             report_error(app, "Not deleted", &e);
             return;
         }
+    }
+    // Others may still be open from before. agy says no if they are not.
+    for id in ids.iter().filter(|id| app.opened_sessions.remove(*id)) {
+        let _ = backend.close_session(id).await;
     }
     // Hidden from now on: agy keeps listing conversations it had open after they are deleted
     app.deleted_sessions.extend(ids.iter().cloned());

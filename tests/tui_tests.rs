@@ -2175,18 +2175,16 @@ async fn requests_from_agy_wait_in_line_and_questions_are_answered() {
 }
 
 #[tokio::test]
-async fn agy_only_and_unknown_commands_never_cost_a_prompt() {
+async fn unknown_commands_never_cost_a_prompt() {
     let (mut app, backend, _rx) = setup_demo_app().await;
     let turns = app.turns.len();
 
-    command(&mut app, &backend, "/permissions").await;
-    assert_eq!(app.modal, ActiveModal::Confirm);
-    assert!(draw(&mut app).contains("Type /permissions in agy"));
+    // A typo
+    command(&mut app, &backend, "/permisions").await;
+    assert!(draw(&mut app).contains("Did you mean /permissions?"));
     press(&mut app, &backend, KeyCode::Enter).await;
-    assert_eq!(
-        app.job.take(),
-        Some(Job::OpenAgy(Some("permissions".into())))
-    );
+    assert_eq!(app.composer.text(), "/permisions");
+    app.composer.clear();
 
     // Something a later agy might add
     command(&mut app, &backend, "/hologram now").await;
@@ -2238,7 +2236,7 @@ async fn messages_are_held_while_agy_works_if_agy_is_set_to_queue() {
     app.begin_prompt();
     let turns = app.turns.len();
     command(&mut app, &backend, "also fix the docs").await;
-    assert_eq!(app.queued, ["also fix the docs"]);
+    assert_eq!(app.queued[0].text, "also fix the docs");
     assert_eq!(app.turns.len(), turns);
     assert!(draw(&mut app).contains("1 queued"));
 
@@ -2257,7 +2255,7 @@ async fn messages_are_held_while_agy_works_if_agy_is_set_to_queue() {
     app.begin_prompt();
     press(&mut app, &backend, KeyCode::Enter).await;
     app.handle_backend_event(finish("end_turn"));
-    xagy::app::run_command::send_queued(&mut app, &backend).await;
+    xagy::app::send::send_queued(&mut app, &backend).await;
     assert!(app.queued.is_empty() && app.streaming);
 
     app.agy_settings
@@ -2279,7 +2277,7 @@ async fn shell_output_is_shared_with_the_next_prompt() {
     app.ui_tx = Some(ui_tx);
 
     command(&mut app, &backend, "!echo from-the-shell").await;
-    assert!(draw(&mut app).contains("running…"));
+    assert!(draw(&mut app).contains("running for"));
     app.handle_ui_async_event(ui_rx.recv().await.unwrap());
     assert!(draw(&mut app).contains("  from-the-shell"));
     command(&mut app, &backend, "what was that?").await;
@@ -2701,4 +2699,139 @@ async fn the_top_line_and_title_show_what_the_user_chose() {
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         press(&mut app, &backend, KeyCode::Esc).await;
     }
+}
+
+fn run_request(command: &str) -> BackendEvent {
+    let option = |id: &str, kind: &str| xagy::acp::protocol::PermissionOption {
+        option_id: id.into(),
+        name: id.into(),
+        kind: kind.into(),
+    };
+    let call = serde_json::json!({ "toolCallId": "t", "name": "run_command", "kind": "execute",
+        "title": command, "rawInput": { "CommandLine": command } });
+    BackendEvent::PermissionRequested(xagy::acp::protocol::PermissionRequest {
+        rpc_id: serde_json::json!("9"),
+        session_id: "demo-session-001".into(),
+        tool_call: serde_json::from_value(call).ok(),
+        options: vec![option("Allow", "allow_once"), option("Deny", "reject_once")],
+    })
+}
+
+#[tokio::test]
+async fn typing_never_answers_a_request() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    type_keys(&mut app, &backend, "why not tr").await;
+    app.handle_backend_event(run_request("rm -rf build"));
+    // Still typing when the dialog opens
+    type_keys(&mut app, &backend, "y it 1").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.modal, ActiveModal::PermissionPrompt);
+    assert_eq!(app.composer.text(), "why not try it 1");
+    // Other shortcuts are no answer either
+    app.request_guard.clear();
+    for key in [
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+    ] {
+        handle_key_event(&mut app, &backend, key).await;
+        assert_eq!(app.modal, ActiveModal::PermissionPrompt);
+    }
+    press(&mut app, &backend, KeyCode::Char('y')).await;
+    assert_eq!(app.modal, ActiveModal::None);
+}
+
+#[tokio::test]
+async fn a_request_shows_everything_and_survives_other_dialogs() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    command(&mut app, &backend, "/keybindings").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    let long = format!(
+        "cargo test {}\nrm -rf ~/important",
+        "--feature x ".repeat(20)
+    );
+    app.handle_backend_event(run_request(&long));
+    let screen = draw(&mut app);
+    assert!(screen.contains("rm -rf ~/important"), "{screen}");
+    // Something that loads in the background must not hide it
+    app.open_info("Late", vec!["text".into()]);
+    assert_eq!(app.modal, ActiveModal::PermissionPrompt);
+    app.request_guard.clear();
+    press(&mut app, &backend, KeyCode::Char('n')).await;
+    assert_eq!(app.modal, ActiveModal::InfoModal);
+}
+
+#[tokio::test]
+async fn held_messages_stay_in_their_conversation() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.begin_prompt();
+    command(&mut app, &backend, "yes, delete the old files").await;
+    command(&mut app, &backend, "/new").await;
+    assert_eq!(app.modal, ActiveModal::Confirm);
+    assert!(draw(&mut app).contains("agy is still working"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    let Some(Job::Open(open)) = app.job.take() else {
+        panic!("no job");
+    };
+    xagy::app::send::open_now(&mut app, &backend, open).await;
+    xagy::app::send::send_queued(&mut app, &backend).await;
+    assert!(app.queued.is_empty() && !app.streaming && app.turns.is_empty());
+    assert_eq!(app.composer.text(), "yes, delete the old files");
+}
+
+#[tokio::test]
+async fn one_message_can_use_another_model() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let before = app.current_model_id.clone();
+    let other = app
+        .models
+        .iter()
+        .find(|m| Some(&m.model_id) != before.as_ref())
+        .unwrap()
+        .clone();
+    command(&mut app, &backend, &format!("/model {} hello", other.name)).await;
+    assert_eq!(app.current_model_id.as_ref(), Some(&other.model_id));
+    assert!(matches!(app.turns.last(), Some(Turn::User { text, .. }) if text == "hello"));
+    app.stop_working();
+    xagy::app::send::send_queued(&mut app, &backend).await;
+    assert_eq!(app.current_model_id, before);
+}
+
+#[tokio::test]
+async fn ctrl_c_quits_only_the_second_time() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let stop = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    type_keys(&mut app, &backend, "a long draft").await;
+    handle_key_event(&mut app, &backend, stop).await;
+    assert!(!app.should_quit && !app.composer.has_text());
+    let undo = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    handle_key_event(&mut app, &backend, undo).await;
+    assert_eq!(app.composer.text(), "a long draft");
+    app.composer.clear();
+    app.quit_armed_at = None;
+    handle_key_event(&mut app, &backend, stop).await;
+    assert!(!app.should_quit);
+    handle_key_event(&mut app, &backend, stop).await;
+    assert!(app.should_quit);
+}
+
+#[tokio::test]
+async fn menus_do_what_was_typed() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    for (typed, title) in [("/ps", "Tasks"), ("/cs", "Search code")] {
+        type_keys(&mut app, &backend, typed).await;
+        press(&mut app, &backend, KeyCode::Enter).await;
+        let panel = app.panel.as_ref().expect(typed);
+        assert_eq!(panel.title, title);
+        app.close_panel();
+        app.composer.clear();
+    }
+    // A draft stays when a command is put before it
+    type_keys(&mut app, &backend, "my draft").await;
+    press(&mut app, &backend, KeyCode::Home).await;
+    type_keys(&mut app, &backend, "/settings").await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    app.composer.clear();
+    type_keys(&mut app, &backend, "mail bob@stdio").await;
+    assert!(!app.composer.file_popup.active);
 }

@@ -250,10 +250,17 @@ pub fn read_settings(path: &Path) -> io::Result<Map<String, Value>> {
 
 /// Change only the given keys and keep the rest. A broken file is never overwritten.
 pub fn write_settings(path: &Path, changes: &[(&str, Value)]) -> io::Result<()> {
+    update_json(path, |root| {
+        for (key, value) in changes {
+            root.insert((*key).to_string(), value.clone());
+        }
+    })
+}
+
+/// Change a JSON file, keeping what `change` does not touch. A broken file is never overwritten.
+pub fn update_json(path: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> io::Result<()> {
     let mut root = read_settings(path)?;
-    for (key, value) in changes {
-        root.insert((*key).to_string(), value.clone());
-    }
+    change(&mut root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

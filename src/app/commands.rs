@@ -1,4 +1,4 @@
-//! Slash commands that xagy answers itself, and the ones that only exist on agy's own screen.
+//! Slash commands that xagy answers itself.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {
@@ -6,8 +6,6 @@ pub enum CommandKind {
     Native,
     /// Needs text after the name, so choosing it only fills it in.
     NeedsText,
-    /// agy does not offer it to other apps. xagy opens agy on the same conversation.
-    InAgy,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,7 +30,7 @@ const fn cmd(
     }
 }
 
-use CommandKind::{InAgy, Native, NeedsText};
+use CommandKind::{Native, NeedsText};
 
 pub const COMMANDS: &[LocalCommand] = &[
     cmd(
@@ -148,30 +146,74 @@ pub const COMMANDS: &[LocalCommand] = &[
         "Search code in the workspace",
         Native,
     ),
-    cmd("credits", &[], "Show AI credits", InAgy),
-    cmd("feedback", &[], "Send feedback to Google", InAgy),
-    cmd("hooks", &[], "Show hooks", InAgy),
+    cmd("credits", &[], "Show AI credits", Native),
+    cmd("feedback", &["bug"], "Report a problem", Native),
+    cmd("hooks", &[], "Turn hooks on or off", Native),
     cmd("keybindings", &["keys"], "Change shortcuts", Native),
-    cmd("permissions", &[], "Edit which tools are allowed", InAgy),
-    cmd("projects", &[], "Manage projects", InAgy),
+    cmd(
+        "permissions",
+        &[],
+        "Choose what agy may do without asking",
+        Native,
+    ),
+    cmd("projects", &[], "Work in another folder or project", Native),
     cmd(
         "remote-control",
         &[],
-        "Control this session from another device",
-        InAgy,
+        "Use agy on this computer from another device",
+        Native,
     ),
     cmd("rename", &[], "Rename this conversation", Native),
     cmd("rewind", &["undo"], "Go back to an earlier message", Native),
     cmd("statusline", &[], "Choose what the top line shows", Native),
     cmd("tasks", &["ps"], "Show and stop running commands", Native),
     cmd("title", &[], "Choose what the window title shows", Native),
-    cmd("voice", &["record"], "Talk instead of typing", InAgy),
+    cmd(
+        "voice",
+        &["record"],
+        "Talk instead of typing (Alt+V)",
+        Native,
+    ),
 ];
 
 pub fn find(name: &str) -> Option<&'static LocalCommand> {
     COMMANDS
         .iter()
         .find(|c| c.name == name || c.aliases.contains(&name))
+}
+
+/// The command someone probably meant.
+pub fn closest(name: &str, names: &[String]) -> Option<String> {
+    let name = name.to_lowercase();
+    let starts = names
+        .iter()
+        .filter(|n| name.len() > 1 && (n.starts_with(&name) || name.starts_with(n.as_str())));
+    if let Some(found) = starts.min_by_key(|n| n.len().abs_diff(name.len())) {
+        return Some(found.clone());
+    }
+    let allowed = if name.len() > 4 { 2 } else { 1 };
+    names
+        .iter()
+        .map(|n| (distance(&name, n), n))
+        .filter(|(d, _)| *d <= allowed)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, n)| n.clone())
+}
+
+/// How many letters have to change.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let change = before + usize::from(ca != *cb);
+            before = row[j + 1];
+            row[j + 1] = change.min(row[j] + 1).min(row[j + 1] + 1);
+        }
+    }
+    row[b.len()]
 }
 
 /// Split `/name rest`. None if the text is not shaped like a command, such as a file path.

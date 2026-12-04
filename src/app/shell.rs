@@ -235,6 +235,40 @@ pub fn stop(pid: Option<u32>) {
     }
 }
 
+/// Open a link in the browser. False if there is no way to do it here.
+pub fn open_link(link: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let has_screen = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let mut command = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(windows) {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else if has_screen("WAYLAND_DISPLAY") || has_screen("DISPLAY") {
+        Command::new("xdg-open")
+    } else if has_screen("WSL_DISTRO_NAME") {
+        Command::new("wslview")
+    } else {
+        return false;
+    };
+    command
+        .arg(link)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    std::thread::spawn(move || child.wait());
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

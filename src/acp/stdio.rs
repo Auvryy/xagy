@@ -2,11 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
@@ -33,7 +34,26 @@ pub struct StdioAcpBackend {
     server: Option<Arc<AgyApi>>,
     next_id: AtomicU64,
     event_tx: mpsc::UnboundedSender<BackendEvent>,
-    _child: Arc<Mutex<Child>>,
+    child: Mutex<Child>,
+}
+
+/// The next line, even if it is not valid text. None at the end.
+async fn next_line(from: &mut (impl AsyncBufRead + Unpin)) -> Option<String> {
+    let mut line = Vec::new();
+    match from.read_until(b'\n', &mut line).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(String::from_utf8_lossy(&line).into_owned()),
+    }
+}
+
+/// How long agy may take. Without a limit a hanging agy would freeze xagy.
+fn time_limit(method: &str) -> Duration {
+    Duration::from_secs(match method {
+        "session/new" | "session/load" | "session/fork" | "session/resume" => 60,
+        "authenticate" => 600,
+        "initialize" => 60,
+        _ => 15,
+    })
 }
 
 impl StdioAcpBackend {
@@ -62,6 +82,12 @@ impl StdioAcpBackend {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        // Ctrl+C in a program that xagy opens must not reach agy
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn ACP backend `{}`", cfg.command))?;
@@ -82,7 +108,8 @@ impl StdioAcpBackend {
         // Writer task
         tokio::spawn(async move {
             let mut stdin = stdin;
-            while let Some(line) = writer_rx.recv().await {
+            // An empty line asks to close stdin, which ends agy
+            while let Some(line) = writer_rx.recv().await.filter(|l| !l.is_empty()) {
                 if stdin.write_all(line.as_bytes()).await.is_err() {
                     break;
                 }
@@ -98,8 +125,8 @@ impl StdioAcpBackend {
         // Stderr reader task
         let stderr_tx = event_tx.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut stderr = BufReader::new(stderr);
+            while let Some(line) = next_line(&mut stderr).await {
                 let trimmed = line.trim().to_string();
                 if !trimmed.is_empty() {
                     let _ = stderr_tx.send(BackendEvent::StderrLine(trimmed));
@@ -113,8 +140,8 @@ impl StdioAcpBackend {
         let reply_tx = writer_tx.clone();
         let ev_tx = event_tx.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut stdout = BufReader::new(stdout);
+            while let Some(line) = next_line(&mut stdout).await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -211,7 +238,7 @@ impl StdioAcpBackend {
             server,
             next_id: AtomicU64::new(1),
             event_tx,
-            _child: Arc::new(Mutex::new(child)),
+            child: Mutex::new(child),
         })
     }
 
@@ -264,9 +291,15 @@ impl StdioAcpBackend {
             return Err(anyhow!("failed to write to ACP stdin"));
         }
 
-        let res = rx
-            .await
-            .map_err(|_| anyhow!("ACP response channel closed for {method}"))?;
+        let limit = time_limit(method);
+        let Ok(res) = tokio::time::timeout(limit, rx).await else {
+            self.pending.lock().await.remove(&id);
+            return Err(anyhow!(
+                "agy gave no answer for {} seconds. /reconnect restarts it",
+                limit.as_secs()
+            ));
+        };
+        let res = res.map_err(|_| anyhow!("agy stopped before it answered"))?;
         res.map_err(|e| anyhow!("{method} failed: {e}"))
     }
 
@@ -484,13 +517,36 @@ impl AcpBackend for StdioAcpBackend {
     }
 
     async fn fork_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
-        let res = self
-            .request(
-                "session/fork",
-                json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] }),
-            )
-            .await?;
+        let mut params = json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] });
+        let dirs = self.extra_dirs.lock().await.clone();
+        if !dirs.is_empty() {
+            params["additionalDirectories"] = json!(dirs);
+        }
+        let res = self.request("session/fork", params).await?;
         Ok(serde_json::from_value(res)?)
+    }
+
+    async fn shutdown(&self) {
+        let _ = self.writer_tx.send(String::new());
+        let mut child = self.child.lock().await;
+        let pid = child.id();
+        if tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+        }
+        // What agy started and did not stop itself
+        #[cfg(unix)]
+        if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()) {
+            // SAFETY: only sends a signal, to the group that was made for agy.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
     }
 
     async fn resume_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {

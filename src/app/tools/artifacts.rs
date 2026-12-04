@@ -7,9 +7,9 @@ use crossterm::event::{KeyCode, KeyEvent};
 use serde_json::{Value, json};
 
 use crate::acp::AcpBackend;
-use crate::app::actions::send_prompt_text;
 use crate::app::panel::{Panel, Row, Tone, letter};
 use crate::app::run_command::report_error;
+use crate::app::send::send_or_hold;
 use crate::app::session_list::time_ago;
 use crate::app::state::{AppState, Job, Turn};
 use crate::app::tools::{Tool, path_of_uri};
@@ -244,7 +244,8 @@ async fn answer(app: &mut AppState, backend: &Arc<dyn AcpBackend>, approved: boo
     let comments = state.comments.remove(&a.uri).unwrap_or_default();
     state.reviewed.insert(a.uri.clone(), a.updated.clone());
     app.close_panel();
-    send_prompt_text(app, backend, review(&a.uri, approved, &comments)).await;
+    let text = review(&a.uri, approved, &comments);
+    send_or_hold(app, backend, text.into()).await;
 }
 
 pub async fn handle_key(

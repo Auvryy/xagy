@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crossterm::event::KeyEvent;
@@ -14,7 +14,7 @@ use crate::acp::protocol::{
 };
 use crate::app::agy_data::{UsageData, fetch_agy_usage};
 use crate::app::agy_settings::{AgySettings, schema_cache_path};
-use crate::app::commands::{COMMANDS, CommandKind};
+use crate::app::commands::COMMANDS;
 use crate::app::delete_sessions::DeleteRequest;
 use crate::app::files::index_workspace_files;
 use crate::app::files::{fuzzy_filter, fuzzy_score};
@@ -24,6 +24,8 @@ use crate::app::models::{
 };
 use crate::app::panel::Panel;
 use crate::app::question::QuestionState;
+use crate::app::requests::Guard;
+use crate::app::send::{Open, Prompt};
 use crate::app::session_list::{favorites_path, toggle_favorite};
 use crate::app::shell::{ShellResult, ShellTask};
 use crate::app::tools::ToolState;
@@ -141,10 +143,11 @@ pub enum UiAsyncEvent {
 }
 
 /// Work that needs the terminal for itself, or a new connection to agy. The event loop does it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Job {
     /// Open the conversation in agy, to use the named command there.
-    OpenAgy(Option<String>),
+    OpenAgy,
+    Open(Open),
     Login,
     Logout,
     Doctor,
@@ -162,8 +165,8 @@ pub struct Confirm {
     pub lines: Vec<String>,
     /// What Enter does, for the hint.
     pub action: String,
-    pub job: Job,
-    /// Prompt that `s` sends as it is instead.
+    pub job: Option<Job>,
+    /// Message that is sent as it is, with Enter or `s` if there is a job.
     pub text: Option<String>,
 }
 
@@ -180,6 +183,15 @@ pub struct Btw {
 pub enum AgentRequest {
     Permission(Box<PermissionRequest>),
     Question(QuestionRequest),
+}
+
+impl AgentRequest {
+    pub fn session_id(&self) -> &str {
+        match self {
+            Self::Permission(r) => &r.session_id,
+            Self::Question(r) => &r.session_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,6 +709,12 @@ pub struct AppState {
     pub deleted_sessions: std::collections::HashSet<String>,
     /// Buttons of the session list and the delete dialog, with the key each one stands for.
     pub key_buttons: Vec<(Rect, KeyEvent)>,
+    pub request_guard: Guard,
+    pub request_scroll: usize,
+    /// Lines of a request that fit on screen.
+    pub request_page: usize,
+    /// Open again when the request is answered.
+    pub modal_behind: ActiveModal,
     pub panel: Option<Panel>,
     pub tools: ToolState,
     /// The next key becomes the shortcut of this action.
@@ -772,7 +790,18 @@ pub struct AppState {
     pub btw: Option<Btw>,
     pub finished_btw: Option<String>,
     /// Prompts held until agy is done (agy's `queuedMessages` setting).
-    pub queued: Vec<String>,
+    pub queued: Vec<Prompt>,
+    /// The message agy works on, in case it cannot answer.
+    pub last_sent: Option<Prompt>,
+    /// The user's model, while one message runs on another.
+    pub model_back: Option<String>,
+    /// `--model`, for new conversations too.
+    pub start_model: Option<String>,
+    /// Conversations that were on screen. agy may still have them open.
+    pub opened_sessions: HashSet<String>,
+    /// Requests from a conversation the user has left. Nobody can answer them.
+    pub stale_requests: Vec<AgentRequest>,
+    pub quit_armed_at: Option<Instant>,
     /// `!commands` that run, and the last ones that are done.
     pub shells: Vec<ShellTask>,
     pub next_shell_id: u64,
@@ -844,7 +873,7 @@ impl AppState {
             config_options: Vec::new(),
             available_commands: Vec::new(),
             context_used: 0,
-            context_size: 1_048_576,
+            context_size: 0,
             total_input_tokens: 0,
             total_output_tokens: 0,
             turns: Vec::new(),
@@ -879,6 +908,10 @@ impl AppState {
             delete_request: None,
             deleted_sessions: std::collections::HashSet::new(),
             key_buttons: Vec::new(),
+            request_guard: Guard::default(),
+            request_scroll: 0,
+            request_page: 0,
+            modal_behind: ActiveModal::None,
             panel: None,
             tools: ToolState::default(),
             key_capture: None,
@@ -943,6 +976,12 @@ impl AppState {
             btw: None,
             finished_btw: None,
             queued: Vec::new(),
+            last_sent: None,
+            model_back: None,
+            start_model: None,
+            opened_sessions: HashSet::new(),
+            stale_requests: Vec::new(),
+            quit_armed_at: None,
             shells: Vec::new(),
             next_shell_id: 0,
             shell_cwd: cwd,
@@ -1167,7 +1206,7 @@ impl AppState {
 
     pub fn ask(&mut self, confirm: Confirm) {
         self.confirm = Some(confirm);
-        self.modal = ActiveModal::Confirm;
+        self.show_modal(ActiveModal::Confirm);
     }
 
     pub fn ask_to_sign_in(&mut self) {
@@ -1175,7 +1214,7 @@ impl AppState {
             title: "You are signed out".to_string(),
             lines: vec!["agy needs you to sign in before it can answer.".to_string()],
             action: "sign in".to_string(),
-            job: Job::Login,
+            job: Some(Job::Login),
             text: None,
         });
     }
@@ -1187,7 +1226,7 @@ impl AppState {
             self.info_modal_lines.push("Nothing to show".to_string());
         }
         self.info_modal_scroll = 0;
-        self.modal = ActiveModal::InfoModal;
+        self.show_modal(ActiveModal::InfoModal);
     }
 
     /// Show the latest side question, or update it if it is already open.
@@ -1212,18 +1251,41 @@ impl AppState {
         }
     }
 
+    /// Show a dialog, but never in front of a request from agy.
+    pub fn show_modal(&mut self, modal: ActiveModal) {
+        if self.needs_answer() {
+            self.modal_behind = modal;
+        } else {
+            self.modal = modal;
+        }
+    }
+
     /// Show a request from agy, or keep it until the one on screen is answered.
     fn receive_request(&mut self, req: AgentRequest) {
-        if matches!(
-            self.modal,
-            ActiveModal::PermissionPrompt | ActiveModal::Question
-        ) {
+        let id = Some(req.session_id());
+        let known = self.session_id.as_deref() == id
+            || self.btw.as_ref().map(|b| b.session_id.as_str()) == id
+            || self.session_id.is_none();
+        if !known {
+            self.stale_requests.push(req);
+            return;
+        }
+        if self.needs_answer() {
             self.waiting_requests.push_back(req);
             return;
         }
         if self.modal == ActiveModal::ThemePicker {
             self.cancel_theme_picker();
         }
+        self.key_capture = None;
+        self.modal_behind = self.modal;
+        self.show_request(req);
+        self.notify_user("agy needs an answer");
+    }
+
+    fn show_request(&mut self, req: AgentRequest) {
+        self.request_guard.start();
+        self.request_scroll = 0;
         match req {
             AgentRequest::Permission(p) => {
                 self.pending_permission = Some(*p);
@@ -1235,28 +1297,36 @@ impl AppState {
                 self.modal = ActiveModal::Question;
             }
         }
-        self.notify_user("agy needs an answer");
     }
 
-    /// The request on screen was answered: close it and show the next one.
+    /// The request on screen was answered: show the next one, or what was open before.
     pub fn request_answered(&mut self) {
         self.pending_permission = None;
         self.question = None;
-        self.modal = ActiveModal::None;
+        self.modal = self.modal_behind;
         if let Some(next) = self.waiting_requests.pop_front() {
-            self.receive_request(next);
+            self.show_request(next);
+        } else {
+            self.modal_behind = ActiveModal::None;
         }
     }
 
-    /// agy no longer waits for answers after an interrupt or a crash.
-    fn drop_requests(&mut self) {
-        self.waiting_requests.clear();
-        if matches!(
-            self.modal,
-            ActiveModal::PermissionPrompt | ActiveModal::Question
-        ) {
+    /// agy does not wait for these answers anymore. Returns them, to tell agy so.
+    pub fn drop_requests(&mut self, session: Option<&str>) -> Vec<AgentRequest> {
+        let of_session = |r: &AgentRequest| session.is_none_or(|s| r.session_id() == s);
+        let (mut dropped, kept): (Vec<_>, Vec<_>) =
+            self.waiting_requests.drain(..).partition(of_session);
+        self.waiting_requests = kept.into();
+        let open = match (&self.pending_permission, &self.question) {
+            (Some(p), _) => Some(AgentRequest::Permission(Box::new(p.clone()))),
+            (None, Some(q)) => Some(AgentRequest::Question(q.request.clone())),
+            (None, None) => None,
+        };
+        if let Some(open) = open.filter(of_session) {
+            dropped.push(open);
             self.request_answered();
         }
+        dropped
     }
 
     fn notify_user(&mut self, message: &str) {
@@ -1579,6 +1649,13 @@ impl AppState {
     }
 
     pub fn apply_session_init(&mut self, init: SessionStateInit, clear_turns: bool) {
+        if self.session_id.as_ref() != Some(&init.session_id) {
+            // Held messages were meant for the other conversation
+            let held = std::mem::take(&mut self.queued);
+            self.give_back(held);
+            self.model_back = None;
+        }
+        self.opened_sessions.insert(init.session_id.clone());
         self.session_id = Some(init.session_id);
         self.stop_working();
         self.diff_inspector_open = false;
@@ -1590,8 +1667,10 @@ impl AppState {
             self.changed_files.clear();
             self.prompt_count = 0;
             self.conv_scroll = 0;
-            self.conv_follow_tail = true;
-            self.diff_inspector_open = false;
+            self.context_used = 0;
+            self.context_size = 0;
+            self.total_input_tokens = 0;
+            self.total_output_tokens = 0;
             self.diff_selected_file = 0;
             self.visualizer.reset();
         }
@@ -1803,7 +1882,7 @@ impl AppState {
         }
     }
 
-    fn stop_working(&mut self) {
+    pub fn stop_working(&mut self) {
         self.prompts_in_flight = 0;
         self.streaming = false;
         self.cancelling = false;
@@ -1878,10 +1957,14 @@ impl AppState {
                 if self.session_id.as_ref().is_some_and(|s| *s != session_id) {
                     return; // left over from a session the user already switched away from
                 }
+                // agy can finish while the interrupt is on its way. Then nothing was cut off, but
+                // the user still wanted it to stop.
+                let stopped = self.cancelling;
                 let interrupted = match &result {
                     Ok(res) => res.stop_reason.as_deref() == Some("cancelled"),
-                    Err(_) => self.cancelling,
+                    Err(_) => stopped,
                 };
+                let failed = result.is_err();
                 self.end_prompt();
                 for turn in &mut self.turns {
                     if let Turn::Assistant {
@@ -1899,18 +1982,23 @@ impl AppState {
                 }
                 if interrupted {
                     self.fail_running_tools();
-                    self.drop_requests();
+                    self.drop_requests(Some(&session_id));
                     self.turns.push(Turn::Interrupted);
-                    // Held prompts go back to the editor instead of starting agy again
-                    if !self.queued.is_empty() {
-                        let mut text = std::mem::take(&mut self.queued);
-                        if self.composer.has_text() {
-                            text.push(self.composer.text());
-                        }
-                        self.composer.set_text(&text.join("\n\n"));
-                    }
                 } else if self.prompts_in_flight == 0 {
-                    self.notify_user("agy is done");
+                    self.notify_user(if failed {
+                        "agy stopped with an error"
+                    } else {
+                        "agy is done"
+                    });
+                }
+                let last = self.last_sent.take();
+                if interrupted || stopped || failed {
+                    // Held messages go back to the editor instead of starting agy again
+                    let mut back = std::mem::take(&mut self.queued);
+                    if result.as_ref().is_err_and(|e| is_sign_in_error(e)) {
+                        back.splice(0..0, last);
+                    }
+                    self.give_back(back);
                 }
                 match result {
                     Err(_) if interrupted => {}
@@ -1950,8 +2038,10 @@ impl AppState {
             BackendEvent::Disconnected(msg) => {
                 self.stop_working();
                 self.fail_running_tools();
-                self.drop_requests();
-                self.btw = None;
+                self.drop_requests(None);
+                let held = std::mem::take(&mut self.queued);
+                self.give_back(held);
+                self.finished_btw = self.btw.take().map(|b| b.session_id);
                 let mut text = format!("{msg}. Press Enter to restart it, or type /doctor.");
                 if let Some(e) = self.last_error.take() {
                     text.push_str(&format!("\n{e}"));
@@ -2199,17 +2289,14 @@ impl AppState {
     }
 
     pub fn all_slash_commands(&self) -> Vec<SlashCommandItem> {
-        let local = |in_agy: bool| {
-            COMMANDS
-                .iter()
-                .filter(move |c| (c.kind == CommandKind::InAgy) == in_agy)
-                .map(|c| SlashCommandItem {
-                    name: c.name.to_string(),
-                    description: c.help.to_string(),
-                    is_local: true,
-                })
-        };
-        let mut items: Vec<SlashCommandItem> = local(false).collect();
+        let mut items: Vec<SlashCommandItem> = COMMANDS
+            .iter()
+            .map(|c| SlashCommandItem {
+                name: c.name.to_string(),
+                description: c.help.to_string(),
+                is_local: true,
+            })
+            .collect();
         for cmd in &self.available_commands {
             if !items.iter().any(|i| i.name == cmd.name) {
                 items.push(SlashCommandItem {
@@ -2217,11 +2304,6 @@ impl AppState {
                     description: cmd.description.clone(),
                     is_local: false,
                 });
-            }
-        }
-        for item in local(true) {
-            if !items.iter().any(|i| i.name == item.name) {
-                items.push(item);
             }
         }
         items
@@ -2270,7 +2352,21 @@ impl AppState {
         let all = self.all_slash_commands();
         let mut scored: Vec<(i32, SlashCommandItem)> = all
             .into_iter()
-            .filter_map(|item| fuzzy_score(q, &item.name).map(|sc| (sc, item)))
+            .filter_map(|item| {
+                let aliases = crate::app::commands::find(&item.name)
+                    .filter(|_| item.is_local)
+                    .map_or(&[] as &[&str], |c| c.aliases);
+                let mut names = std::iter::once(item.name.as_str()).chain(aliases.iter().copied());
+                // What was typed in full wins, then what starts with it
+                let score = if names.clone().any(|n| n.eq_ignore_ascii_case(q)) {
+                    Some(i32::MAX)
+                } else if !q.is_empty() && names.any(|n| n.starts_with(q)) {
+                    Some(fuzzy_score(q, &item.name).unwrap_or(0) + 100_000)
+                } else {
+                    fuzzy_score(q, &item.name)
+                };
+                score.map(|sc| (sc, item))
+            })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
         scored.into_iter().map(|(_, item)| item).collect()
@@ -2733,7 +2829,7 @@ fn collapse_prose_spaces(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn extract_command_line(tc: &ToolCallData) -> Option<String> {
+pub fn extract_command_line(tc: &ToolCallData) -> Option<String> {
     const KEYS: [&str; 9] = [
         "CommandLine",
         "commandLine",

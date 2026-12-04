@@ -6,6 +6,7 @@ pub mod header;
 pub mod layout;
 pub mod modals;
 pub mod panel;
+pub mod requests;
 pub mod sidebar;
 
 pub use layout::draw;

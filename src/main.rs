@@ -27,16 +27,18 @@ use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
 use xagy::app::actions::{
     handle_key_event, handle_mouse_input, handle_paste_event, prefetch_usage, restore_last_model,
 };
-use xagy::app::agy_data::{agy_program, remember_agy, resolve_command};
+use xagy::app::agy_data::{agy_program, delete_in_background, remember_agy, resolve_command};
 use xagy::app::agy_settings::AgySettings;
 use xagy::app::commands::split_args;
 use xagy::app::editing;
+use xagy::app::requests;
 use xagy::app::run_command::{
-    apply_start_mode, delete_unused_sessions, finish_btw, follow_cd, send_queued, set_effort,
+    apply_start_mode, delete_unused_sessions, finish_btw, follow_cd, set_effort,
 };
+use xagy::app::send::{leave_session, open_now, send_queued};
 use xagy::app::state::{AppState, Job, Turn, UiAsyncEvent};
 use xagy::app::status::window_title;
-use xagy::app::tools::{artifacts, tasks};
+use xagy::app::tools::{artifacts, hooks, tasks};
 use xagy::app::vim::{self, VimMode};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
 use xagy::setup;
@@ -375,7 +377,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     }
 
     if let Some(text) = cli.prompt.filter(|t| !t.trim().is_empty()) {
-        app.queued.push(text);
+        app.queued.push(text.into());
         while let Ok(ev) = backend_rx.try_recv() {
             app.handle_backend_event(ev);
         }
@@ -400,6 +402,10 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     tasks::stop_all(&mut app);
     // Before anything that can fail: the terminal may be gone
     delete_unused_sessions(backend.as_ref(), None).await;
+    if !app.is_demo {
+        delete_in_background(app.btw.take().map(|b| b.session_id).as_slice());
+    }
+    backend.shutdown().await;
     restore_terminal(&mut terminal)?;
     res?;
     if !app.is_demo
@@ -442,6 +448,7 @@ async fn apply_start_options(
         };
         if let Some(sid) = app.session_id.clone() {
             backend.set_model(&sid, &id).await?;
+            app.start_model = Some(id.clone());
             app.current_model_id = Some(id);
         }
     }
@@ -494,40 +501,49 @@ async fn connect(app: &AppState) -> Result<Connection> {
     })
 }
 
-/// Start agy again and reopen the conversation that was on screen.
+/// Start agy again and reopen a conversation, usually the one that was on screen.
 async fn reconnect(
     app: &mut AppState,
     backend: &mut Arc<dyn AcpBackend>,
     backend_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
+    other: Option<String>,
 ) -> Result<()> {
     if app.is_demo {
         return Ok(());
     }
+    // Two agys must not write to the same conversation
+    leave_session(app, backend).await;
     let (model, mode) = (app.current_model_id.clone(), app.current_mode_id.clone());
-    let conn = connect(app).await?;
-    let had_chat = app.has_chat();
-    let opened = match app.session_id.clone().filter(|_| had_chat) {
-        Some(id) => conn.backend.load_session(&id, &app.cwd).await?,
-        None => conn.backend.new_session(&app.cwd).await?,
-    };
+    let side = app.btw.take().map(|b| b.session_id);
     delete_unused_sessions(backend.as_ref(), None).await;
+    backend.shutdown().await;
+    app.agent_lost = Some("agy stopped".to_string());
+    delete_in_background(side.as_slice());
+
+    let conn = connect(app).await?;
+    let wanted = other.or_else(|| app.session_id.clone().filter(|_| app.has_chat()));
+    let (opened, problem) = match &wanted {
+        Some(id) => match conn.backend.load_session(id, &app.cwd).await {
+            Ok(init) => (init, None),
+            Err(e) if is_sign_in_error(&e.to_string()) => return Err(e),
+            // The chat stays on screen, but agy starts from nothing
+            Err(e) => (conn.backend.new_session(&app.cwd).await?, Some(e)),
+        },
+        None => (conn.backend.new_session(&app.cwd).await?, None),
+    };
     *backend = conn.backend;
     *backend_rx = conn.events;
     app.agent_lost = None;
     app.last_error = None;
+    app.opened_sessions.clear();
     // The history follows as events
-    app.apply_session_init(opened, true);
-    if let (Some(id), Some(model)) = (app.session_id.clone(), model)
-        && backend.set_model(&id, &model).await.is_ok()
-    {
-        app.current_model_id = Some(model);
+    app.apply_session_init(opened, problem.is_none());
+    if let Some(e) = problem {
+        app.turns.push(Turn::Notice(format!(
+            "This is a new conversation now. agy could not open the old one again: {e}"
+        )));
     }
-    if let (Some(id), Some(mode)) = (app.session_id.clone(), mode)
-        && app.current_mode_id.as_ref() != Some(&mode)
-        && backend.set_mode(&id, &mode).await.is_ok()
-    {
-        app.current_mode_id = Some(mode);
-    }
+    app.restore_choices(backend, model, mode).await;
     Ok(())
 }
 
@@ -596,16 +612,19 @@ async fn run_job(
     let cfg = app.config.backend.clone();
     match job {
         Job::Reconnect => {
-            reconnect(app, backend, backend_rx).await?;
+            reconnect(app, backend, backend_rx, None).await?;
             app.set_toast("agy is running");
         }
-        Job::OpenAgy(command) => {
+        Job::Open(open) => open_now(app, backend, open).await,
+        Job::OpenAgy => {
             if app.is_demo {
                 anyhow::bail!("Not available in the demo");
             }
+            leave_session(app, backend).await;
             let mut args = Vec::new();
-            let had_chat = app.has_chat();
-            if had_chat && let Some(id) = &app.session_id {
+            let chat = app.session_id.clone().filter(|_| app.has_chat());
+            let before = backend.list_sessions(&app.cwd).await.unwrap_or_default();
+            if let Some(id) = &chat {
                 // Only one program should write to a conversation
                 let _ = backend.close_session(id).await;
                 args.extend(["--conversation".to_string(), id.clone()]);
@@ -613,21 +632,28 @@ async fn run_job(
             for dir in &app.extra_dirs {
                 args.extend(["--add-dir".to_string(), dir.clone()]);
             }
-            match &command {
-                Some(c) => {
-                    println!("\nThis is agy. Type /{c} here. /exit brings you back to xagy.\n")
-                }
-                None => println!("\nThis is agy. /exit brings you back to xagy.\n"),
-            }
+            println!("\nThis is agy. /exit brings you back to xagy.\n");
             let opened = run_in_terminal(agy_program(), &args, &app.cwd).await;
             println!("\nBack to xagy…");
             app.reload_agy_settings();
-            reconnect(app, backend, backend_rx).await?;
+            let mut other = None;
+            if chat.is_none() {
+                // Go on with the conversation that was started there
+                let now = backend.list_sessions(&app.cwd).await.unwrap_or_default();
+                other = now
+                    .into_iter()
+                    .filter(|s| {
+                        s.cwd == app.cwd && !before.iter().any(|b| b.session_id == s.session_id)
+                    })
+                    .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                    .map(|s| s.session_id);
+            }
+            reconnect(app, backend, backend_rx, other).await?;
             opened?;
         }
         Job::Login => {
             setup::login(&cfg).await?;
-            reconnect(app, backend, backend_rx).await?;
+            reconnect(app, backend, backend_rx, None).await?;
             app.set_toast("Signed in");
             prefetch_usage(app);
         }
@@ -641,17 +667,18 @@ async fn run_job(
             println!("\nPress Enter to go back to xagy.");
             let _ = io::stdin().read_line(&mut String::new());
             if app.agent_lost.is_some() {
-                reconnect(app, backend, backend_rx).await?;
+                reconnect(app, backend, backend_rx, None).await?;
             }
         }
         Job::UpdateAgy => {
             run_in_terminal(agy_program(), &["update".to_string()], &app.cwd).await?;
-            reconnect(app, backend, backend_rx).await?;
+            reconnect(app, backend, backend_rx, None).await?;
             app.set_toast("agy was updated and restarted");
         }
         Job::Edit(path, line) => {
             open_editor(app, &path, line).await?;
             artifacts::reread(app);
+            hooks::reread(app);
             app.reload_agy_settings();
         }
         Job::EditPrompt => {
@@ -700,8 +727,15 @@ async fn run_event_loop(
     let mut kitty_resized = false;
     let mut last_cursor: Option<VimMode> = None;
     let mut last_title = String::new();
-    let closing = terminal_closed();
-    tokio::pin!(closing);
+    // In a task of its own: xagy must also end while it waits for something
+    let (closing_tx, mut closing) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        terminal_closed().await;
+        let _ = closing_tx.send(());
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        restore_screen();
+        std::process::exit(1);
+    });
 
     loop {
         if app.theme_watcher_dirty {
@@ -757,7 +791,7 @@ async fn run_event_loop(
         delete_unused_sessions(backend.as_ref(), app.session_id.as_deref()).await;
 
         if let Some(job) = app.job.take() {
-            let needs_terminal = !matches!(job, Job::Reconnect | Job::Logout);
+            let needs_terminal = !matches!(job, Job::Reconnect | Job::Logout | Job::Open(_));
             // Stop reading keys first, or the other program would miss some
             drop(reader);
             if needs_terminal {
@@ -840,6 +874,7 @@ async fn run_event_loop(
                 if worked && !app.streaming {
                     artifacts::announce(app, backend);
                 }
+                requests::decline(backend, std::mem::take(&mut app.stale_requests)).await;
                 finish_btw(app, backend).await;
                 send_queued(app, backend).await;
                 if let Some(message) = app.notify.take() {
@@ -849,7 +884,7 @@ async fn run_event_loop(
                 }
                 dirty = true;
             }
-            () = &mut closing => app.should_quit = true,
+            Some(()) = closing.recv() => app.should_quit = true,
             Some(()) = theme_rx.recv() => {
                 while theme_rx.try_recv().is_ok() {}
                 if app.config.theme.mode == ThemeMode::Watcher {
@@ -949,23 +984,28 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
     Ok(())
 }
 
+/// Give the terminal back without a `Terminal`, after a crash or while xagy hangs.
+fn restore_screen() {
+    let _ = write_kitty_clear(&mut io::stdout());
+    let _ = execute!(
+        io::stdout(),
+        PopKeyboardEnhancementFlags,
+        SetCursorStyle::DefaultUserShape
+    );
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        io::stdout(),
+        LeaveAlternateScreen,
+        DisableFocusChange,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
+}
+
 fn install_panic_hook() {
     let orig = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = write_kitty_clear(&mut io::stdout());
-        let _ = execute!(
-            io::stdout(),
-            PopKeyboardEnhancementFlags,
-            SetCursorStyle::DefaultUserShape
-        );
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            LeaveAlternateScreen,
-            DisableFocusChange,
-            DisableBracketedPaste,
-            DisableMouseCapture
-        );
+        restore_screen();
         orig(info);
     }));
 }

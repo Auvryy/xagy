@@ -103,6 +103,9 @@ pub trait AcpBackend: Send + Sync {
         bail!("this agent cannot resume conversations")
     }
 
+    /// End the agent, and give it time to clean up.
+    async fn shutdown(&self) {}
+
     async fn authenticate(&self, _method_id: &str) -> Result<()> {
         bail!("this agent has no sign-in")
     }

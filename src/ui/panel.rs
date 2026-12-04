@@ -10,7 +10,7 @@ use crate::theme::ThemePalette;
 use crate::ui::layout::render_sleek_scrollbar;
 use crate::ui::modals::{draw_cinema_modal_box, draw_key_buttons, put_str, text_width};
 
-fn color(tone: Tone, p: &ThemePalette) -> Color {
+pub fn color(tone: Tone, p: &ThemePalette) -> Color {
     match tone {
         Tone::Normal => p.fg_primary,
         Tone::Dim => p.fg_muted,

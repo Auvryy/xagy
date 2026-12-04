@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -239,16 +240,60 @@ pub fn mock_usage_data() -> UsageData {
     }
 }
 
+/// Run `agy` for its output. It never waits forever, and never outlives xagy.
+async fn agy_output<S: AsRef<std::ffi::OsStr>>(
+    args: &[S],
+    cwd: Option<&str>,
+    seconds: u64,
+) -> Result<std::process::Output, String> {
+    let mut command = tokio::process::Command::new(agy_program());
+    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    match tokio::time::timeout(Duration::from_secs(seconds), command.output()).await {
+        Ok(out) => out.map_err(|e| format!("agy did not start: {e}")),
+        Err(_) => Err(format!("agy gave no answer for {seconds} seconds")),
+    }
+}
+
+/// What agy answers to one of its own commands, such as `/hooks`. This asks no model.
+pub async fn agy_answer(command: &str, cwd: &str) -> Result<Value, String> {
+    let args = ["-p", command, "--output-format", "json"];
+    let out = agy_output(&args, Some(cwd), 30).await?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let answer: Value = serde_json::from_str(text.trim()).unwrap_or_default();
+    if answer["command"]["data"].is_object() {
+        return Ok(answer["command"]["data"].clone());
+    }
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let reason = [answer["error"].as_str().unwrap_or(""), stderr.trim()]
+        .into_iter()
+        .find(|t| !t.is_empty())
+        .unwrap_or("this agy does not support it. Update it with /update")
+        .to_string();
+    Err(reason)
+}
+
+/// `agy 1.5.23`
+pub async fn agy_version() -> String {
+    let out = agy_output(&["--version"], None, 10).await;
+    let text = out.map_or_else(
+        |_| String::new(),
+        |o| String::from_utf8_lossy(&o.stdout).into_owned(),
+    );
+    match text.trim() {
+        "" => "agy unknown version".to_string(),
+        v if v.starts_with("agy") => v.to_string(),
+        v => format!("agy {v}"),
+    }
+}
+
 pub async fn fetch_agy_usage(is_demo: bool) -> Result<UsageData, String> {
     if is_demo {
         return Ok(mock_usage_data());
     }
-    let out = tokio::process::Command::new(agy_program())
-        .args(["usage", "--json"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("Failed to launch `agy usage --json`: {e}"))?;
+    let out = agy_output(&["usage", "--json"], None, 30).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -270,12 +315,8 @@ pub async fn run_agy(args: &[String], is_demo: bool) -> Result<String, String> {
             "Installed plugins (demo):\n- flutter (enabled, 1.0.5)\n".to_string()
         });
     }
-    let out = tokio::process::Command::new(agy_program())
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run `agy {}`: {e}", args.join(" ")))?;
+    // Installing a plugin downloads it
+    let out = agy_output(args, None, 120).await?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() && stdout.trim().is_empty() {
@@ -339,7 +380,7 @@ pub async fn deletion_size(ids: &[String], is_demo: bool) -> Option<String> {
 
 /// Delete conversations in a process of its own, which also finishes when xagy ends.
 pub fn delete_in_background(ids: &[String]) {
-    if checked_ids(ids).is_err() {
+    if checked_ids(ids).is_err() || OTHER_AGENT.load(Ordering::Relaxed) {
         return;
     }
     // One each: agy deletes nothing if one of several is gone
@@ -421,11 +462,15 @@ pub fn resolve_command(command: &str) -> PathBuf {
 }
 
 static AGY: OnceLock<String> = OnceLock::new();
+/// The conversations belong to another program, so agy must not touch them.
+static OTHER_AGENT: AtomicBool = AtomicBool::new(false);
 
 /// Use the configured program for `agy usage` and the like too, if it is some path to agy.
 pub fn remember_agy(command: &str) {
     if Path::new(command).file_stem().is_some_and(|s| s == "agy") {
         let _ = AGY.set(command.to_string());
+    } else {
+        OTHER_AGENT.store(true, Ordering::Relaxed);
     }
 }
 
