@@ -176,25 +176,19 @@ pub fn save_agy_orchestrator_settings_to(
     })
 }
 
+/// The orchestrator that is named after the planner, such as `Orchestrator (Neon)` for
+/// `Gemini 4 Neon`. Otherwise the usual one, whose ID has no name at the end.
 pub fn resolve_orchestrator_model_id(orch_family: &ModelFamily, planner_family: &str) -> String {
-    let lower = planner_family.to_ascii_lowercase();
-    let target = if lower.is_empty() {
-        ""
-    } else if lower.contains("neon") {
-        "neon"
-    } else if lower.contains("argon") {
-        "argon"
-    } else {
-        "carbon"
+    let planner = planner_family.to_ascii_lowercase();
+    let named = |v: &&ModelVariant| {
+        let label = v.label.to_ascii_lowercase();
+        planner.split_whitespace().any(|word| word == label)
     };
-    orch_family
-        .variants
+    let variants = &orch_family.variants;
+    variants
         .iter()
-        .find(|v| {
-            v.label.to_ascii_lowercase().contains(target)
-                || v.model_id.to_ascii_lowercase().contains(target)
-        })
-        .or_else(|| orch_family.variants.first())
+        .find(named)
+        .or_else(|| variants.iter().min_by_key(|v| v.model_id.len()))
         .map(|v| v.model_id.clone())
         .unwrap_or_default()
 }
@@ -206,6 +200,7 @@ pub fn effort_description(label: &str) -> &'static str {
         "medium" | "med" => "Between low and high",
         "high" => "The model thinks more, which takes longer and uses more quota",
         "xhigh" | "extra" | "extra high" => "Even more thinking than high",
+        "max" => "The most thinking this model offers",
         _ => "",
     }
 }
@@ -234,8 +229,6 @@ pub struct ModelFamily {
     pub is_orchestrator: bool,
 }
 
-impl ModelFamily {}
-
 fn parse_family_and_variant(name: &str) -> (String, String) {
     let trimmed = name.trim();
     if let Some(open) = trimmed.rfind('(')
@@ -253,16 +246,18 @@ fn parse_family_and_variant(name: &str) -> (String, String) {
 
 fn quality_rank(label: &str) -> Option<u8> {
     match label.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(0),
         "low" => Some(1),
         "medium" | "med" => Some(2),
         "high" => Some(3),
         "xhigh" | "extra" | "extra high" => Some(4),
+        "max" => Some(5),
         _ => None,
     }
 }
 
 /// Group flat ACP `ModelInfo` entries into families with quality/tier variants.
-/// Quality levels are ordered `Low -> Medium -> High -> XHigh`; custom tiers
+/// Quality levels are ordered from `Minimal` to `Max`; custom tiers
 /// (like `Orchestrator (Neon / Carbon / Argon)`) preserve server order.
 pub fn group_models(models: &[ModelInfo]) -> Vec<ModelFamily> {
     let mut families: Vec<ModelFamily> = Vec::new();
@@ -475,6 +470,35 @@ mod tests {
             "gemini-pro-orchestrator"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn models_that_do_not_exist_yet_work_too() {
+        let mk = |id: &str, name: &str| ModelInfo {
+            model_id: id.to_string(),
+            name: name.to_string(),
+        };
+        let families = group_models(&[
+            mk("new-max", "Gemini 9 Xenon (Max)"),
+            mk("new-low", "Gemini 9 Xenon (Low)"),
+            mk("new-xhigh", "Gemini 9 Xenon (XHigh)"),
+            mk("plain", "Something Else"),
+            mk("odd-b", "Odd (Turbo)"),
+            mk("odd-a", "Odd (Calm)"),
+            mk("orchestrator-xenon", "Orchestrator (Xenon)"),
+            mk("orchestrator", "Orchestrator (Krypton)"),
+        ]);
+        let labels = |i: usize| -> Vec<&str> {
+            let variants = families[i].variants.iter();
+            variants.map(|v| v.label.as_str()).collect()
+        };
+        assert_eq!(labels(0), ["Low", "XHigh", "Max"]);
+        assert_eq!(families[1].name, "Something Else");
+        assert_eq!(labels(2), ["Turbo", "Calm"]); // unknown levels keep agy's order
+        let orchestrator = |planner| resolve_orchestrator_model_id(&families[3], planner);
+        assert_eq!(orchestrator("Gemini 9 Xenon"), "orchestrator-xenon");
+        assert_eq!(orchestrator("Something Else"), "orchestrator");
+        assert_eq!(orchestrator(""), "orchestrator");
     }
 
     #[test]
