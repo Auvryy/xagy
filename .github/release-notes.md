@@ -31,7 +31,7 @@ Then type `xagy` in your project folder. If something does not work, run `xagy d
 - It was tested with agy 1.5.23. With 1.5.24, only the connection and a part of the features were tested.
 - Some commands, such as `/rewind` and `/rename`, use a local server of agy that Google does not document. A new agy can change it.
 - Voice input, changing the credits setting and turning on remote control were tested less than the rest.
-- Most of the use so far was on Linux. Reports from macOS and Windows are welcome.
+- It is used on Linux. On macOS and Windows, the automated tests pass, but a real conversation with agy has not been tested yet. Reports are welcome.
 - The programs are not signed. If you download an archive in a browser, macOS or Windows may warn you. The commands above avoid that in most cases.
 - `xagy` is independent and not affiliated with Google.
 

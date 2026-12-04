@@ -40,7 +40,10 @@ xagy is only an interface. agy and its models do the work, and xagy uses the sam
 
 ## Install
 
-xagy runs on Linux, macOS and Windows, and needs [agy](https://antigravity.google/docs/cli/install). The automated tests run on all three. Most of the real use so far was on Linux, so reports from macOS and Windows are welcome.
+xagy needs [agy](https://antigravity.google/docs/cli/install). There are downloads for Linux, macOS and Windows.
+
+- **Linux:** used daily with agy.
+- **macOS and Windows:** installing, starting and the automated tests work, but those tests use a pretend agy. A real conversation has not been tested there yet. If you try it, please [tell us how it went](https://github.com/Auvryy/xagy/issues).
 
 **Linux and macOS**
 
