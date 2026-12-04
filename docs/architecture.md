@@ -37,6 +37,7 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | `src/app/actions.rs` | Key, mouse and paste handling, sending prompts, settings |
 | `src/app/commands.rs` | List of slash commands |
 | `src/app/run_command.rs` | What the slash commands do, `!command`, held messages, `/btw` |
+| `src/app/session_list.rs` | Favorites and times in the session list |
 | `src/app/question.rs` | Answering questions from agy |
 | `src/app/agy_settings.rs` | List of agy settings, reading and writing `settings.json` |
 | `src/setup.rs` | Connecting, `doctor`, `login` and `logout` |
@@ -71,9 +72,8 @@ All state lives in one `AppState`. Only the event loop and the functions it call
 | :--- | :--- |
 | Keys, mouse, paste, resize | crossterm `EventStream` |
 | `BackendEvent` | The backend. Everything already queued is handled before the next draw. |
-| Workspace file list | One background scan at startup, for the `@` menu |
 | Theme file changed | `AccentWatcher` |
-| `UiAsyncEvent` | Background `agy` and shell commands |
+| `UiAsyncEvent` | Background `agy` and shell commands, and the file list for the `@` menu |
 | Timer | See below |
 
 **Redraw.** Each input that can change the screen sets `dirty`. The next pass of the loop draws one frame and clears it. Theme changes only count in watcher mode.
@@ -205,7 +205,7 @@ With `glass` on, backgrounds are `Color::Reset`, so a transparent terminal shows
 
 `tests/tui_tests.rs` uses it with ratatui's `TestBackend`. The tests send real key and mouse events to the handlers, draw a frame and check the state or the text on screen. Unit tests sit in the module they test.
 
-`AppState::new` points at the user's real files. In tests, set `config_save_path`, `last_model_path` and `orch_settings_path` to `None` or a temporary file, as `setup_demo_app` does.
+`AppState::new` points at the user's real files. In tests, set `config_save_path`, `last_model_path`, `favorites_path` and `orch_settings_path` to `None` or a temporary file, as `setup_demo_app` does.
 
 ## Where to change things
 

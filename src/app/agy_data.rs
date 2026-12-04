@@ -328,37 +328,65 @@ pub fn agy_program() -> PathBuf {
     resolve_command(AGY.get().map_or("agy", String::as_str))
 }
 
+/// Printed after a command, followed by the folder the shell ended up in.
+const CWD_MARK: &str = "\u{1e}xagy-cwd:";
+
 #[cfg(windows)]
 fn shell_command(command: &str) -> tokio::process::Command {
     let mut c = tokio::process::Command::new("cmd");
-    // `arg` would escape the quotes inside the command
-    c.raw_arg(format!("/C {command}"));
+    // `arg` would escape the quotes inside the command. /S removes only the outer ones.
+    c.raw_arg(format!("/S /C \"{command} && echo {CWD_MARK}&& cd\""));
     c
 }
 
 #[cfg(not(windows))]
 fn shell_command(command: &str) -> tokio::process::Command {
     let mut c = tokio::process::Command::new("sh");
-    c.args(["-c", command]);
+    // On its own line, so a mistake in the command does not stop it. The exit code stays.
+    let mark = format!("trap 'printf \"{CWD_MARK}%s\" \"$PWD\"' EXIT\n{command}");
+    c.args(["-c", &mark]);
     c
 }
 
-/// Run a command in the project folder, with its output as text. Stops it after two minutes.
-pub async fn run_shell(command: &str, cwd: &str) -> (String, bool) {
+#[derive(Debug, Clone)]
+pub struct ShellResult {
+    pub output: String,
+    pub ok: bool,
+    /// Folder the shell was in at the end, for `cd`.
+    pub cwd: Option<String>,
+}
+
+/// Run a command in `cwd`, with its output as text. Stops it after two minutes.
+/// `previous` is where `cd -` goes.
+pub async fn run_shell(command: &str, cwd: &str, previous: Option<&str>) -> ShellResult {
     let mut cmd = shell_command(command);
-    let run = cmd
-        .current_dir(cwd)
+    cmd.current_dir(cwd)
+        .env("PWD", cwd)
         .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(Duration::from_secs(120), run).await {
+        .kill_on_drop(true);
+    if let Some(dir) = previous {
+        cmd.env("OLDPWD", dir);
+    }
+    let failed = |output: String| ShellResult {
+        output,
+        ok: false,
+        cwd: None,
+    };
+    match tokio::time::timeout(Duration::from_secs(120), cmd.output()).await {
         Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let (text, end) = stdout.rsplit_once(CWD_MARK).unwrap_or((&stdout, ""));
+            let end = end.trim();
+            let mut text = text.to_string();
             text.push_str(&String::from_utf8_lossy(&out.stderr));
-            (strip_ansi(text.trim_end()), out.status.success())
+            ShellResult {
+                output: strip_ansi(text.trim_end()),
+                ok: out.status.success(),
+                cwd: std::path::Path::new(end).is_dir().then(|| end.to_string()),
+            }
         }
-        Ok(Err(e)) => (e.to_string(), false),
-        Err(_) => ("Stopped after 2 minutes".to_string(), false),
+        Ok(Err(e)) => failed(e.to_string()),
+        Err(_) => failed("Stopped after 2 minutes".to_string()),
     }
 }
 
@@ -435,8 +463,13 @@ mod tests {
     #[tokio::test]
     async fn runs_shell_commands() {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
-        assert_eq!(run_shell("echo hi", &dir).await, ("hi".to_string(), true));
-        assert!(!run_shell("exit 3", &dir).await.1);
+        let res = run_shell("echo hi", &dir, None).await;
+        assert_eq!((res.output.as_str(), res.ok), ("hi", true));
+        assert!(!run_shell("exit 3", &dir, None).await.ok);
+        assert!(!run_shell("(", &dir, None).await.ok);
+        let res = run_shell("cd .. && echo moved", &dir, None).await;
+        assert_eq!(res.output, "moved");
+        assert!(res.cwd.is_some_and(|c| c != dir));
     }
 
     #[test]

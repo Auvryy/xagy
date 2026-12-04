@@ -20,6 +20,8 @@
 - **Status.** A line under the chat shows `Thinking`, `Running tool` or `Writing` while agy works. `Esc` interrupts it.
 - **Side panels.** Thinking, tools, changed files and live activity.
 - **Diff view.** File changes, unified or side by side.
+- **Shell commands.** `!command` runs in the folder shown above the prompt. `!cd` changes it.
+- **Past conversations.** `/resume` searches them and keeps your favorites on top.
 - **Prompt editor.** Multiple lines, undo, history, an `@file` picker, a `/` command menu and image attachments.
 - **Vim mode.** Optional and off by default. Type `/vim` to turn it on.
 - **Mouse support.** Scroll and click menus, or drag to copy text.
@@ -87,6 +89,7 @@ Commands, settings, skills and past conversations from `agy` are available here 
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo typing |
 | `↑` / `↓` | Previous / next sent prompt |
 | `/` and `@` | Command menu / file picker |
+| `Esc` while scrolled up | Jump to the bottom |
 | `Esc` while agy works | Interrupt (press twice in vim mode) |
 | `Tab` | Show or hide the side panels |
 | `Alt+1` / `Alt+2` | Show or hide Thinking / Live Activity |

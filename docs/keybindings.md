@@ -50,8 +50,9 @@ The side panels need a terminal at least 96 columns wide.
 1. A permission request or a question from agy (this declines it), or an open dialog. In the session and model pickers, `Esc` clears the filter text first.
 2. The `/` or `@` menu.
 3. The diff view, if it has focus.
-4. agy, if it is working. Press `Esc` once normally, or twice within 2 seconds in vim mode.
-5. Otherwise it moves between the prompt and the chat.
+4. Scrolling. If the chat is scrolled up, `Esc` goes back to the bottom.
+5. agy, if it is working. Press `Esc` once normally, or twice within 2 seconds in vim mode.
+6. Otherwise it moves between the prompt and the chat.
 
 In vim mode the first `Esc` also does its usual job, such as leaving INSERT. Any other key between the two presses cancels the interrupt.
 
@@ -200,13 +201,28 @@ The other [chat](#chat) keys work here too. `PageUp`, `PageDown`, `Home` and `En
 
 ### Sessions (`Ctrl+P`)
 
+Favorites (★) are on top, then the newest conversations.
+
 | Key | Action |
 | :--- | :--- |
-| Type | Filter by title |
+| Any text | Filter by title |
 | `↑` / `↓` | Select |
-| `Enter` | Resume |
+| `Enter` | Resume the conversation |
+| `Ctrl+Space` | Add or remove a favorite |
 | `Ctrl+N` | Start a new session |
-| `Esc` | Clear the filter, then close |
+| `Esc` | Clear the filter, or close |
+
+In vim mode the list opens with the filter, and `Ctrl+J` / `Ctrl+K` move. `Esc` switches to the list:
+
+| Key | Action |
+| :--- | :--- |
+| `j` / `k`, `gg` / `G`, `Ctrl+D` / `Ctrl+U` | Move |
+| `Ctrl+Space` or `Space` | Add or remove a favorite |
+| `/` or `i` | Back to the filter |
+| `Enter` | Resume the conversation |
+| `Esc` or `q` | Close |
+
+If your system uses `Ctrl+Space` to switch the keyboard layout, click the star instead.
 
 ### Model (`Alt+M`)
 
@@ -289,6 +305,9 @@ Themes are previewed as you move.
 | Wheel over the side panels | Scroll the open tab |
 | Wheel in a menu, picker or settings | Move the selection |
 | Wheel in help or lists | Scroll |
+| Click "Jump to bottom" | Go to the end of the chat |
+| Click a conversation in the session list | Select it. Click it again to resume |
+| Click at the start of a row in the session list | Add or remove a favorite |
 | Drag over text | Copy it when you release the button |
 | Click a row in the `/` or `@` menu | Choose it, like `Enter` |
 | Click Thinking, Tools or Files | Open that tab |
@@ -339,7 +358,12 @@ At the end of the menu are commands that only work on agy's own screen, such as 
 
 If nothing knows a command, xagy asks before it sends it, so a typo does not use up a prompt. Text that starts with a path, such as `/etc/hosts`, is sent normally.
 
-`!command` runs a shell command in the project folder. The output is shown in the chat and added to your next message.
+`!command` runs a shell command. The output is shown in the chat and added to your next message.
+
+The line above the prompt shows the folder it runs in. It is hidden while you write to agy. `!cd` changes the folder:
+
+- Before your first message, agy moves to the new folder too.
+- Later, agy stays in the folder where the conversation started. `/new` starts a conversation in the new folder.
 
 ## Vim mode
 

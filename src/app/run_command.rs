@@ -11,7 +11,9 @@ use crate::app::actions::{
 };
 use crate::app::agy_data::{run_agy, run_shell};
 use crate::app::commands::{CommandKind, LocalCommand, split_args};
-use crate::app::state::{ActiveModal, AppState, Btw, Confirm, Job, Turn, UiAsyncEvent};
+use crate::app::state::{
+    ActiveModal, AppState, Btw, Confirm, Job, Turn, UiAsyncEvent, display_path,
+};
 use crate::ui::clipboard::copy_to_clipboard;
 
 pub async fn execute(
@@ -43,7 +45,7 @@ pub async fn execute(
         "diff" => show_diff(app),
         "context" => show_context(app),
         "thinking" => app.toggle_all_thinking(),
-        "open" => app.job = Some(Job::Edit(expand_path(&app.cwd, arg))),
+        "open" => app.job = Some(Job::Edit(expand_path(&app.shell_cwd, arg))),
         "mcp" => run_agy_command(app, "MCP servers", "mcp", "list", arg),
         "plugins" => run_agy_command(app, "Plugins", "plugin", "list", arg),
         "agents" => run_agy_command(app, "Agents", "agents", "", arg),
@@ -118,8 +120,11 @@ pub fn report_error(app: &mut AppState, what: &str, error: &anyhow::Error) {
 }
 
 async fn new_session(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
-    match backend.new_session(&app.cwd).await {
+    // Where the user went with `!cd`
+    let cwd = app.shell_cwd.clone();
+    match backend.new_session(&cwd).await {
         Ok(init) => {
+            app.set_workspace(cwd);
             app.apply_session_init(init, true);
             app.session_title = "New Session".to_string();
             restore_last_model(app, backend).await;
@@ -218,7 +223,7 @@ async fn fork(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         app.set_toast("Wait until agy is done, then fork");
         return;
     }
-    if app.turns.is_empty() {
+    if !app.has_chat() {
         app.set_toast("Nothing to fork yet");
         return;
     }
@@ -263,7 +268,7 @@ async fn btw(app: &mut AppState, backend: &Arc<dyn AcpBackend>, question: &str) 
         return;
     };
     // An empty conversation cannot be forked, but then there is nothing to copy either
-    let side = if app.turns.is_empty() {
+    let side = if !app.has_chat() {
         backend.new_session(&app.cwd).await
     } else {
         backend.fork_session(&sid, &app.cwd).await
@@ -314,7 +319,7 @@ async fn add_dir(app: &mut AppState, backend: &Arc<dyn AcpBackend>, arg: &str) {
         app.set_toast("Wait until agy is done, then add the folder");
         return;
     }
-    let Ok(dir) = expand_path(&app.cwd, arg).canonicalize() else {
+    let Ok(dir) = expand_path(&app.shell_cwd, arg).canonicalize() else {
         app.set_toast(format!("No such folder: {arg}"));
         return;
     };
@@ -333,7 +338,7 @@ async fn add_dir(app: &mut AppState, backend: &Arc<dyn AcpBackend>, arg: &str) {
     let (model, mode) = (app.current_model_id.clone(), app.current_mode_id.clone());
     let opened = match app.session_id.clone() {
         // agy reads the folders when a session is opened, so open this one again
-        Some(sid) if !app.turns.is_empty() => {
+        Some(sid) if app.has_chat() => {
             let _ = backend.close_session(&sid).await;
             backend.resume_session(&sid, &app.cwd).await
         }
@@ -394,13 +399,13 @@ fn show_diff(app: &mut AppState) {
         return;
     }
     app.open_info("Uncommitted changes", vec!["Loading…".to_string()]);
-    let cwd = app.cwd.clone();
+    let cwd = app.shell_cwd.clone();
     spawn_info(app, "Uncommitted changes", async move {
-        let (out, ok) = run_shell("git --no-pager diff HEAD --stat --patch", &cwd).await;
-        if ok && out.is_empty() {
+        let res = run_shell("git --no-pager diff HEAD --stat --patch", &cwd, None).await;
+        if res.ok && res.output.is_empty() {
             "No changes".to_string()
         } else {
-            out
+            res.output
         }
     });
 }
@@ -465,19 +470,62 @@ pub fn run_bang(app: &mut AppState, command: &str) {
     let Some(tx) = app.ui_tx.clone() else {
         return;
     };
+    if !Path::new(&app.shell_cwd).is_dir() {
+        app.shell_cwd = app.cwd.clone(); // the folder was deleted
+    }
     app.shell_running = true;
     app.turns.push(Turn::Shell {
         command: command.to_string(),
+        cwd: app.shell_cwd.clone(),
+        moved_to: None,
         output: None,
         ok: true,
     });
     app.conv_follow_tail = true;
     app.render_dirty = true;
-    let (command, cwd) = (command.to_string(), app.cwd.clone());
+    let (command, cwd) = (command.to_string(), app.shell_cwd.clone());
+    let previous = app.shell_previous_cwd.clone();
     tokio::spawn(async move {
-        let (output, ok) = run_shell(&command, &cwd).await;
-        let _ = tx.send(UiAsyncEvent::ShellDone { output, ok });
+        let done = run_shell(&command, &cwd, previous.as_deref()).await;
+        let _ = tx.send(UiAsyncEvent::ShellDone(done));
     });
+}
+
+/// After `!cd`: before the first message agy moves along. Later it stays where it started,
+/// because a conversation belongs to its folder.
+pub async fn follow_cd(app: &mut AppState, backend: &Arc<dyn AcpBackend>, before: &str) {
+    if app.shell_cwd == before || app.shell_cwd == app.cwd {
+        return;
+    }
+    if app.has_chat() || app.streaming {
+        let dir = display_path(&app.cwd, 40);
+        app.set_toast(format!("agy stays in {dir} · /new starts here"));
+        return;
+    }
+    let old = app.session_id.take();
+    app.set_workspace(app.shell_cwd.clone());
+    if app.agent_lost.is_some() {
+        return; // the restart opens the new folder
+    }
+    let (model, mode) = (app.current_model_id.clone(), app.current_mode_id.clone());
+    match backend.new_session(&app.cwd).await {
+        Ok(init) => {
+            if let Some(old) = old {
+                let _ = backend.close_session(&old).await;
+            }
+            app.apply_session_init(init, false);
+            if let (Some(sid), Some(model)) = (app.session_id.clone(), model)
+                && backend.set_model(&sid, &model).await.is_ok()
+            {
+                app.current_model_id = Some(model);
+            }
+            if let Some(mode) = mode {
+                set_mode(app, backend, &mode).await;
+            }
+        }
+        // Without a session the next message reconnects in the new folder
+        Err(e) => report_error(app, "agy could not move there", &e),
+    }
 }
 
 /// Send the prompts that were held while agy worked.

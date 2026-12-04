@@ -47,7 +47,7 @@ Some features exist only on agy's own screen. For those, xagy opens the current 
 | agy | In xagy |
 | :--- | :--- |
 | `@file` | Same |
-| `!command` | Same. The output is added to your next message. |
+| `!command` | Same. `!cd` is remembered, and the output is added to your next message. |
 | Paste images | `Ctrl+V` |
 | Write the prompt in an editor | `Alt+E` |
 | Vim keys | `/vim` |

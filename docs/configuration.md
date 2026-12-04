@@ -290,12 +290,13 @@ The saved model is used for new sessions at startup and with `/new`. It is not a
 
 ## Files xagy reads and writes
 
-Paths are for Linux. On macOS, the first two files are in `~/Library/Application Support/xagy/`.
+Paths are for Linux. On macOS, the first three files are in `~/Library/Application Support/xagy/`.
 
 | File | Read | Written | Purpose |
 | :--- | :--- | :--- | :--- |
 | `~/.config/xagy/config.toml` | At startup | By `--init-config`, and when you change an xagy setting | xagy settings |
 | `~/.config/xagy/last_model.json` | When a new session starts | When you choose a model | ID and name of the last model |
+| `~/.config/xagy/favorites.json` | When opening the session list | When you add or remove a favorite | Favorite conversations |
 | `~/.gemini/antigravity-cli/settings.json` | At startup, in Settings, in the model picker, and when restoring the model | When you choose a model or change an agy setting | agy's own settings |
 | `~/.cache/xagy/agy-settings-schema.json` | In Settings | By `r` in Settings | List of agy settings from Google |
 | caelestia, matugen or pywal color file | In `watcher` mode and in the theme picker | Never | Accent colors |

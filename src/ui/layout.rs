@@ -22,6 +22,9 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     app.preview_modal_rect = None;
     app.preview_remove_rect = None;
     app.preview_close_rect = None;
+    app.session_modal_rect = None;
+    app.session_rows_rect = None;
+    app.jump_rect = None;
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);

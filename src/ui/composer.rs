@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use crate::app::state::KittyImagePlacement;
+use crate::app::state::{KittyImagePlacement, display_path};
 use crate::app::vim::{self, VimMode};
 use crate::app::{ActiveModal, AppState, Focus};
 use crate::ui::clipboard::fit_kitty_cells;
@@ -204,6 +204,24 @@ pub fn render_composer(
         bg,
         sidebar_x.map(|x| (x, '┴')),
     );
+    // Where `!commands` run. Hidden while writing to agy.
+    let shell = app.typing_shell_command();
+    let idle = !app.composer.has_text() && app.composer.images.is_empty() && !app.streaming;
+    if shell || idle {
+        let end = sidebar_x.unwrap_or(area.x + area.width);
+        let room = end.saturating_sub(area.x + 6);
+        let text = format!(" {} ", display_path(&app.shell_cwd, room as usize));
+        let style = if shell {
+            Style::default()
+                .fg(p.accent_primary)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.fg_muted)
+        };
+        frame
+            .buffer_mut()
+            .set_stringn(area.x + 2, chunks[0].y, text, room as usize, style.bg(bg));
+    }
 
     let has_images = !app.composer.images.is_empty() && chunks[1].height >= 6;
     let text_chunk = if has_images {
@@ -351,13 +369,19 @@ pub fn render_composer(
         String::new()
     };
     draw_hline(chunks[2], frame.buffer_mut(), p.divider, bg, None);
-    let legend = format!(
-        "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · /theme · /usage · /settings · Tab panels · /help"
-    );
+    let shell_hint = "Enter run · agy sees the output with your next message";
+    let legend = if shell {
+        format!("  {shell_hint}")
+    } else {
+        format!(
+            "  {tok_prefix}Enter send · S-Enter newline · Ctrl+V img · /theme · /usage · /settings · Tab panels · /help"
+        )
+    };
     let dim = Style::default().fg(p.fg_dim).bg(bg);
     let legend_line = if app.config.ui.vim_mode {
         let vim = &app.composer.vim;
         let (label, hint) = match (app.focus, vim.mode) {
+            (Focus::Composer, VimMode::Insert) if shell => ("INSERT", shell_hint),
             (Focus::Composer, VimMode::Insert) => {
                 ("INSERT", "Enter send · Esc normal · / commands")
             }

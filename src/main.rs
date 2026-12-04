@@ -31,8 +31,7 @@ use xagy::app::agy_data::{agy_program, remember_agy, resolve_command};
 use xagy::app::agy_settings::AgySettings;
 use xagy::app::commands::split_args;
 use xagy::app::editing;
-use xagy::app::files::index_workspace_files;
-use xagy::app::run_command::{apply_start_mode, finish_btw, send_queued, set_effort};
+use xagy::app::run_command::{apply_start_mode, finish_btw, follow_cd, send_queued, set_effort};
 use xagy::app::state::{AppState, Job, Turn, UiAsyncEvent};
 use xagy::app::vim::{self, VimMode};
 use xagy::config::{Config, ThemeMode, VisualizerMode};
@@ -290,6 +289,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         // The demo must not change anyone's real settings
         app.config_save_path = None;
         app.last_model_path = None;
+        app.favorites_path = None;
         app.orch_settings_path = None;
         app.agy_settings = AgySettings::load(None, None);
     }
@@ -373,13 +373,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         send_queued(&mut app, &backend).await;
     }
 
-    // Background workspace file indexer for @file fuzzy picker
-    let (files_tx, mut files_rx) = mpsc::unbounded_channel::<Vec<String>>();
-    let index_root = cwd.clone();
-    tokio::task::spawn_blocking(move || {
-        let files = index_workspace_files(&index_root, 8000);
-        let _ = files_tx.send(files);
-    });
+    app.index_files();
 
     // Terminal setup with panic-safe cleanup
     install_panic_hook();
@@ -390,7 +384,6 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         &mut app,
         &mut backend,
         &mut backend_rx,
-        &mut files_rx,
         &mut ui_rx,
     )
     .await;
@@ -398,7 +391,7 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     restore_terminal(&mut terminal)?;
     res?;
     if !app.is_demo
-        && !app.turns.is_empty()
+        && app.has_chat()
         && let Some(id) = &app.session_id
     {
         println!("Resume this conversation with: xagy -r {id}");
@@ -500,10 +493,7 @@ async fn reconnect(
     }
     let (model, mode) = (app.current_model_id.clone(), app.current_mode_id.clone());
     let conn = connect(app).await?;
-    let had_chat = app
-        .turns
-        .iter()
-        .any(|t| matches!(t, Turn::User { .. } | Turn::Assistant { .. }));
+    let had_chat = app.has_chat();
     let opened = match app.session_id.clone().filter(|_| had_chat) {
         Some(id) => conn.backend.load_session(&id, &app.cwd).await?,
         None => conn.backend.new_session(&app.cwd).await?,
@@ -579,7 +569,7 @@ async fn run_job(
                 anyhow::bail!("Not available in the demo");
             }
             let mut args = Vec::new();
-            let had_chat = !app.turns.is_empty();
+            let had_chat = app.has_chat();
             if had_chat && let Some(id) = &app.session_id {
                 // Only one program should write to a conversation
                 let _ = backend.close_session(id).await;
@@ -662,7 +652,6 @@ async fn run_event_loop(
     app: &mut AppState,
     backend: &mut Arc<dyn AcpBackend>,
     backend_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
-    files_rx: &mut mpsc::UnboundedReceiver<Vec<String>>,
     ui_rx: &mut mpsc::UnboundedReceiver<UiAsyncEvent>,
 ) -> Result<()> {
     let (theme_tx, mut theme_rx) = mpsc::unbounded_channel::<()>();
@@ -822,10 +811,6 @@ async fn run_event_loop(
                 }
                 dirty = true;
             }
-            Some(files) = files_rx.recv() => {
-                app.workspace_files = files;
-                dirty = true;
-            }
             Some(()) = theme_rx.recv() => {
                 while theme_rx.try_recv().is_ok() {}
                 if app.config.theme.mode == ThemeMode::Watcher {
@@ -835,7 +820,9 @@ async fn run_event_loop(
                 }
             }
             Some(uiev) = ui_rx.recv() => {
+                let shell_cwd = app.shell_cwd.clone();
                 app.handle_ui_async_event(uiev);
+                follow_cd(app, backend, &shell_cwd).await;
                 dirty = true;
             }
             _ = &mut tick_sleep => {

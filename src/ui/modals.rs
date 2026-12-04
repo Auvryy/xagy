@@ -7,7 +7,10 @@ use ratatui::widgets::Clear;
 use crate::app::actions::{SettingRow, setting_rows};
 use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
 use crate::app::models::{ModelPickerFocus, effort_description};
-use crate::app::state::{KittyImagePlacement, ThemeCategory, ThemePickerPane, wrap_line};
+use crate::app::session_list::time_ago;
+use crate::app::state::{
+    KittyImagePlacement, ThemeCategory, ThemePickerPane, display_path, wrap_line,
+};
 use crate::app::{ActiveModal, AppState};
 use crate::config::ThemePreset;
 use crate::theme::ThemePalette;
@@ -129,158 +132,171 @@ fn put_str(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style, max_w: u16) 
 }
 
 fn render_session_switcher(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    struct Row {
+        favorite: bool,
+        current: bool,
+        title: String,
+        dir: String,
+        ago: String,
+    }
     let p = app.palette.clone();
     let popup = centered_rect(72, 60, area);
     frame.render_widget(Clear, popup);
+    app.session_modal_rect = Some(popup);
 
-    let all_filtered: Vec<(String, String, String, String)> = app
+    let rows: Vec<Row> = app
         .filtered_sessions()
         .into_iter()
-        .map(|s| {
-            let title = s
+        .map(|s| Row {
+            favorite: app.favorites.contains(&s.session_id),
+            current: app.session_id.as_ref() == Some(&s.session_id),
+            title: s
                 .title
                 .as_deref()
                 .filter(|t| !t.is_empty())
                 .unwrap_or(&s.session_id)
-                .to_string();
-            let date = s
-                .updated_at
-                .as_deref()
-                .map(format_short_timestamp)
-                .unwrap_or_else(|| "          ".to_string());
-            let dir = s
+                .to_string(),
+            dir: s
                 .cwd
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .filter(|d| !d.is_empty())
                 .unwrap_or("~")
-                .to_string();
-            (s.session_id.clone(), date, dir, title)
+                .chars()
+                .take(14)
+                .collect(),
+            ago: s.updated_at.as_deref().map(time_ago).unwrap_or_default(),
         })
         .collect();
 
     let max_rows = popup.height.saturating_sub(5).max(1) as usize;
-    if !all_filtered.is_empty() {
-        app.session_selected = app.session_selected.min(all_filtered.len() - 1);
-        adjust_scroll(&mut app.session_scroll, app.session_selected, max_rows);
-        app.session_scroll = app
-            .session_scroll
-            .min(all_filtered.len().saturating_sub(max_rows));
-    } else {
-        app.session_selected = 0;
-        app.session_scroll = 0;
-    }
+    app.session_selected = app.session_selected.min(rows.len().saturating_sub(1));
+    adjust_scroll(&mut app.session_scroll, app.session_selected, max_rows);
+    app.session_scroll = app.session_scroll.min(rows.len().saturating_sub(max_rows));
     let scroll_start = app.session_scroll;
 
-    {
-        let buf = frame.buffer_mut();
-        draw_cinema_modal_box(
-            popup,
-            buf,
-            " Resume Session · Enter load · Ctrl+N new · Esc close ",
-            &p,
-        );
+    let buf = frame.buffer_mut();
+    draw_cinema_modal_box(popup, buf, " Resume Session ", &p);
 
-        let scrim = p.bg_elevated;
-        let inv_fg = if p.is_ansi {
-            Color::Black
+    let base = Style::default().bg(p.bg_elevated);
+    let mw = popup.width.saturating_sub(3);
+    let cursor = if app.session_view { "" } else { "▏" };
+    put_str(
+        buf,
+        popup.x + 2,
+        popup.y + 1,
+        &format!(
+            "Filter: {}{cursor}   ({} conversations)",
+            app.session_query,
+            rows.len()
+        ),
+        base.fg(if app.session_view {
+            p.fg_muted
         } else {
-            Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
-        };
-        let mw = popup.width.saturating_sub(3);
+            p.accent_primary
+        }),
+        mw.saturating_sub(2),
+    );
+    for x in popup.x + 1..popup.x + popup.width.saturating_sub(1) {
+        if let Some(c) = buf.cell_mut((x, popup.y + 2)) {
+            c.set_char('─').set_style(base.fg(p.divider));
+        }
+    }
 
+    let hint = match (app.config.ui.vim_mode, app.session_view) {
+        (true, true) => "j/k move · Enter open · Ctrl+Space favorite · / filter · Esc close",
+        (true, false) => "type to filter · Enter open · Esc for j/k and favorites",
+        _ => "↑↓ move · Enter open · Ctrl+Space favorite · Ctrl+N new · Esc close",
+    };
+    put_str(
+        buf,
+        popup.x + 2,
+        popup.y + popup.height.saturating_sub(2),
+        hint,
+        base.fg(p.fg_muted),
+        mw.saturating_sub(2),
+    );
+
+    if rows.is_empty() {
         put_str(
             buf,
             popup.x + 2,
-            popup.y + 1,
-            &format!(
-                "Filter: {}_   ({} conversations)",
-                app.session_query,
-                all_filtered.len()
-            ),
-            Style::default().fg(p.accent_primary).bg(scrim),
+            popup.y + 3,
+            "No matching conversations. Press Ctrl+N to start a new session.",
+            base.fg(p.fg_muted),
             mw.saturating_sub(2),
         );
-        for x in popup.x + 1..popup.x + popup.width.saturating_sub(1) {
-            if let Some(c) = buf.cell_mut((x, popup.y + 2)) {
-                c.set_char('─')
-                    .set_style(Style::default().fg(p.divider).bg(scrim));
-            }
-        }
+        return;
+    }
 
-        if all_filtered.is_empty() {
-            put_str(
-                buf,
-                popup.x + 2,
-                popup.y + 3,
-                "No matching conversations. Press Ctrl+N to start a new session.",
-                Style::default().fg(p.fg_muted).bg(scrim),
-                mw.saturating_sub(2),
-            );
-            return;
-        }
-
-        for (i, (sid, date, dir, title)) in all_filtered
-            .iter()
-            .skip(scroll_start)
-            .take(max_rows)
-            .enumerate()
-        {
-            let abs_idx = scroll_start + i;
-            let sel = app.session_selected == abs_idx;
-            let is_cur = app.session_id.as_deref() == Some(sid.as_str());
-            let mark = if is_cur { "●" } else { " " };
-            let line = format!(
-                "{} {mark} {date}  {:<12} │ {title}",
-                if sel { "▶" } else { " " },
-                dir.chars().take(12).collect::<String>()
-            );
-            let st = if sel {
+    let list = Rect {
+        x: popup.x + 1,
+        y: popup.y + 3,
+        width: mw,
+        height: max_rows as u16,
+    };
+    app.session_rows_rect = Some(list);
+    // "12 minutes ago" is the longest usual time
+    let ago_w = 14u16;
+    let dir_w = if mw >= 64 { 16u16 } else { 0 };
+    let title_w = mw.saturating_sub(6 + dir_w + ago_w + 3);
+    let inv_fg = if p.is_ansi {
+        Color::Black
+    } else {
+        Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
+    };
+    for (i, row) in rows.iter().skip(scroll_start).take(max_rows).enumerate() {
+        let y = list.y + i as u16;
+        let sel = app.session_selected == scroll_start + i;
+        let style = |fg: Color| {
+            if sel {
                 Style::default()
                     .fg(inv_fg)
                     .bg(p.accent_primary)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(p.fg_secondary).bg(scrim)
-            };
-            put_str(buf, popup.x + 1, popup.y + 3 + i as u16, &line, st, mw);
-        }
-
-        let footer_y = popup.y + popup.height.saturating_sub(2);
+                base.fg(fg)
+            }
+        };
         put_str(
             buf,
-            popup.x + 2,
-            footer_y,
-            "↑↓ select · type to filter · Enter resume · Ctrl+N new session",
-            Style::default().fg(p.fg_dim).bg(scrim),
-            mw.saturating_sub(2),
+            list.x,
+            y,
+            &" ".repeat(mw as usize),
+            style(p.fg_primary),
+            mw,
         );
+        let star = match (row.favorite, sel) {
+            (true, _) => "★",
+            (false, true) => "☆",
+            _ => " ",
+        };
+        put_str(buf, list.x + 2, y, star, style(p.warning), 1);
+        if row.current {
+            put_str(buf, list.x + 4, y, "●", style(p.success), 1);
+        }
+        let title_fg = if row.favorite {
+            p.fg_primary
+        } else {
+            p.fg_secondary
+        };
+        put_str(buf, list.x + 6, y, &row.title, style(title_fg), title_w);
+        let right = list.x + 6 + title_w + 1;
+        if dir_w > 0 {
+            put_str(buf, right, y, &row.dir, style(p.fg_dim), dir_w - 1);
+        }
+        let ago = format!("{:>w$}", row.ago, w = ago_w as usize);
+        put_str(buf, right + dir_w, y, &ago, style(p.fg_dim), ago_w);
     }
 
-    if all_filtered.len() > max_rows {
+    if rows.len() > max_rows {
         let sb_area = Rect {
             x: popup.x + popup.width.saturating_sub(2),
             y: popup.y + 3,
             width: 1,
             height: max_rows as u16,
         };
-        render_sleek_scrollbar(
-            frame,
-            sb_area,
-            all_filtered.len(),
-            max_rows,
-            scroll_start,
-            &p,
-        );
-    }
-}
-
-fn format_short_timestamp(iso: &str) -> String {
-    // e.g. "2026-12-03T05:13:35Z" -> "12-03 05:13"
-    if iso.len() >= 16 {
-        format!("{} {}", &iso[5..10], &iso[11..16])
-    } else {
-        iso.chars().take(11).collect()
+        render_sleek_scrollbar(frame, sb_area, rows.len(), max_rows, scroll_start, &p);
     }
 }
 
@@ -964,7 +980,12 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ("Alt+E", "Write the prompt in your editor"),
         ("/agy", "Open this conversation in agy itself"),
         ("/login / /doctor", "Sign in / check for problems"),
-        ("Ctrl+P / /resume", "Resume past conversation (Ctrl+N new)"),
+        (
+            "Ctrl+P / /resume",
+            "Past conversations (Ctrl+Space favorite)",
+        ),
+        ("!cd <folder>", "Change the folder shown above the prompt"),
+        ("Esc (scrolled up)", "Jump to the bottom of the chat"),
         (
             "Alt+M / /model",
             "Select model, Effort slider & Orchestrator",
@@ -1730,27 +1751,6 @@ fn draw_question_box(
     );
 }
 
-fn compact_display_path(path: &std::path::Path, max_chars: usize) -> String {
-    let raw = if let Some(home) = dirs::home_dir() {
-        if let Ok(rel) = path.strip_prefix(&home) {
-            format!("~/{}", rel.display())
-        } else {
-            path.display().to_string()
-        }
-    } else {
-        path.display().to_string()
-    };
-    let count = raw.chars().count();
-    if count <= max_chars || max_chars < 6 {
-        return raw;
-    }
-    let tail: String = raw
-        .chars()
-        .skip(count.saturating_sub(max_chars - 1))
-        .collect();
-    format!("…{tail}")
-}
-
 fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
     if area.width < 20 || area.height < 10 {
         return;
@@ -2211,7 +2211,10 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 if info_y + 1 < div_y {
                     let path_txt = format!(
                         "File:   {}",
-                        compact_display_path(&insp.path, right_w.saturating_sub(8) as usize)
+                        display_path(
+                            &insp.path.to_string_lossy(),
+                            right_w.saturating_sub(8) as usize
+                        )
                     );
                     put_str(
                         buf,

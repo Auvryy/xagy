@@ -7,6 +7,7 @@ pub mod files;
 pub mod models;
 pub mod question;
 pub mod run_command;
+pub mod session_list;
 pub mod state;
 pub mod vim;
 

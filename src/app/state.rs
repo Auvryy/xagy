@@ -10,15 +10,17 @@ use crate::acp::protocol::{
     SessionStateInit, SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
     is_sign_in_error,
 };
-use crate::app::agy_data::{UsageData, fetch_agy_usage};
+use crate::app::agy_data::{ShellResult, UsageData, fetch_agy_usage};
 use crate::app::agy_settings::{AgySettings, schema_cache_path};
 use crate::app::commands::{COMMANDS, CommandKind};
+use crate::app::files::index_workspace_files;
 use crate::app::files::{fuzzy_filter, fuzzy_score};
 use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
     find_active_position, group_models, load_agy_orchestrator_settings, xagy_last_model_path,
 };
 use crate::app::question::QuestionState;
+use crate::app::session_list::{favorites_path, toggle_favorite};
 use crate::app::vim::VimState;
 use crate::config::{
     Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, VisualizerMode, WatcherSource,
@@ -104,7 +106,8 @@ pub enum SidebarTab {
 pub enum UiAsyncEvent {
     UsageLoaded(Result<UsageData, String>),
     InfoLoaded { title: String, content: String },
-    ShellDone { output: String, ok: bool },
+    ShellDone(ShellResult),
+    FilesIndexed { cwd: String, files: Vec<String> },
     SettingsListRefreshed(Result<(), String>),
 }
 
@@ -292,6 +295,10 @@ pub enum Turn {
     /// `!command` run by the user. No output yet while it runs.
     Shell {
         command: String,
+        /// Folder it ran in.
+        cwd: String,
+        /// Folder after it, if it changed.
+        moved_to: Option<String>,
         output: Option<String>,
         ok: bool,
     },
@@ -528,6 +535,22 @@ impl ComposerState {
     }
 }
 
+/// A folder with `~` for the home folder, cut at the front if it is too long.
+pub fn display_path(path: &str, max_chars: usize) -> String {
+    let path = std::path::Path::new(path);
+    let raw = match dirs::home_dir().and_then(|h| path.strip_prefix(h).ok().map(|r| r.to_owned())) {
+        Some(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Some(rel) => format!("~{}{}", std::path::MAIN_SEPARATOR, rel.display()),
+        None => path.display().to_string(),
+    };
+    let count = raw.chars().count();
+    if count <= max_chars || max_chars < 6 {
+        return raw;
+    }
+    let tail: String = raw.chars().skip(count - (max_chars - 1)).collect();
+    format!("…{tail}")
+}
+
 /// Break a line into parts that fit the width, at spaces where possible.
 pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
@@ -625,6 +648,14 @@ pub struct AppState {
     pub modal: ActiveModal,
     pub session_list: Vec<SessionSummary>,
     pub session_query: String,
+    /// Vim mode: keys move in the list instead of filtering it.
+    pub session_view: bool,
+    pub favorites: Vec<String>,
+    pub favorites_path: Option<std::path::PathBuf>,
+    pub session_modal_rect: Option<Rect>,
+    pub session_rows_rect: Option<Rect>,
+    /// The "Jump to bottom" button, while the chat is scrolled up.
+    pub jump_rect: Option<Rect>,
     pub session_selected: usize,
     pub session_scroll: usize,
     pub model_families: Vec<ModelFamily>,
@@ -690,6 +721,9 @@ pub struct AppState {
     /// Prompts held until agy is done (agy's `queuedMessages` setting).
     pub queued: Vec<String>,
     pub shell_running: bool,
+    /// Folder for `!commands`. `!cd` changes it.
+    pub shell_cwd: String,
+    pub shell_previous_cwd: Option<String>,
     /// Output of `!commands`, added to the next prompt.
     pub shell_context: String,
     pub extra_dirs: Vec<String>,
@@ -743,7 +777,7 @@ impl AppState {
         Self {
             config,
             palette,
-            cwd,
+            cwd: cwd.clone(),
             should_quit: false,
             agent_name: "agy".to_string(),
             session_id: None,
@@ -785,6 +819,12 @@ impl AppState {
             modal: ActiveModal::None,
             session_list: Vec::new(),
             session_query: String::new(),
+            session_view: false,
+            favorites: Vec::new(),
+            favorites_path: favorites_path(),
+            session_modal_rect: None,
+            session_rows_rect: None,
+            jump_rect: None,
             session_selected: 0,
             session_scroll: 0,
             model_families: Vec::new(),
@@ -840,6 +880,8 @@ impl AppState {
             finished_btw: None,
             queued: Vec::new(),
             shell_running: false,
+            shell_cwd: cwd,
+            shell_previous_cwd: None,
             shell_context: String::new(),
             extra_dirs: Vec::new(),
             start_mode: None,
@@ -880,6 +922,86 @@ impl AppState {
             message: msg.into(),
             expires_at: Instant::now() + std::time::Duration::from_secs(3),
         });
+    }
+
+    /// The conversation has messages, not only `!commands` and notes from xagy.
+    pub fn has_chat(&self) -> bool {
+        self.turns
+            .iter()
+            .any(|t| matches!(t, Turn::User { .. } | Turn::Assistant { .. }))
+    }
+
+    /// The folder agy works in has changed.
+    pub fn set_workspace(&mut self, cwd: String) {
+        if self.cwd != cwd {
+            self.cwd.clone_from(&cwd);
+            self.workspace_files.clear();
+            self.index_files();
+        }
+        if self.shell_cwd != cwd {
+            self.shell_previous_cwd = Some(std::mem::replace(&mut self.shell_cwd, cwd));
+        }
+    }
+
+    /// Find the files for the `@` menu in the background.
+    pub fn index_files(&self) {
+        if let Some(tx) = self.ui_tx.clone() {
+            let cwd = self.cwd.clone();
+            tokio::task::spawn_blocking(move || {
+                let files = index_workspace_files(std::path::Path::new(&cwd), 8000);
+                let _ = tx.send(UiAsyncEvent::FilesIndexed { cwd, files });
+            });
+        }
+    }
+
+    /// The prompt holds a `!command`.
+    pub fn typing_shell_command(&self) -> bool {
+        self.composer
+            .lines
+            .iter()
+            .find(|l| !l.trim().is_empty())
+            .is_some_and(|l| l.trim_start().starts_with('!'))
+    }
+
+    /// The end of the chat is out of view.
+    pub fn scrolled_up(&self) -> bool {
+        !self.conv_follow_tail
+            && self.conv_scroll < self.conv_max_scroll
+            && !self.diff_inspector_open
+    }
+
+    pub fn jump_to_bottom(&mut self) {
+        self.conv_follow_tail = true;
+        self.conv_scroll = self.conv_max_scroll;
+    }
+
+    /// Star or unstar the selected conversation. The selection follows it to its new place.
+    pub fn toggle_selected_favorite(&mut self) {
+        let Some(id) = self
+            .filtered_sessions()
+            .get(self.session_selected)
+            .map(|s| s.session_id.clone())
+        else {
+            return;
+        };
+        if let Some(path) = &self.favorites_path {
+            match toggle_favorite(path, &id) {
+                Ok(list) => self.favorites = list,
+                Err(e) => {
+                    self.set_toast(format!("Favorite not saved: {e}"));
+                    return;
+                }
+            }
+        } else if self.favorites.contains(&id) {
+            self.favorites.retain(|f| *f != id);
+        } else {
+            self.favorites.push(id.clone());
+        }
+        self.session_selected = self
+            .filtered_sessions()
+            .iter()
+            .position(|s| s.session_id == id)
+            .unwrap_or(0);
     }
 
     pub fn ask(&mut self, confirm: Confirm) {
@@ -1411,14 +1533,23 @@ impl AppState {
                 }
                 self.info_modal_scroll = 0;
             }
-            UiAsyncEvent::ShellDone {
-                output: text,
-                ok: success,
-            } => {
+            UiAsyncEvent::FilesIndexed { cwd, files } => {
+                if cwd == self.cwd {
+                    self.workspace_files = files;
+                }
+            }
+            UiAsyncEvent::ShellDone(done) => {
                 self.shell_running = false;
+                let ShellResult {
+                    output: text,
+                    ok: success,
+                    cwd: now,
+                } = done;
                 for turn in self.turns.iter_mut().rev() {
                     if let Turn::Shell {
                         command,
+                        cwd,
+                        moved_to,
                         output,
                         ok,
                     } = turn
@@ -1426,8 +1557,13 @@ impl AppState {
                     {
                         let shared = truncate_tail(&text, 8000);
                         self.shell_context.push_str(&format!(
-                            "I ran `{command}`. Output:\n```\n{shared}\n```\n\n"
+                            "I ran `{command}` in {cwd}. Output:\n```\n{shared}\n```\n\n"
                         ));
+                        if let Some(now) = now.filter(|n| n != cwd) {
+                            self.shell_previous_cwd = Some(cwd.clone());
+                            self.shell_cwd.clone_from(&now);
+                            *moved_to = Some(now);
+                        }
                         *output = Some(text);
                         *ok = success;
                         break;
@@ -2047,10 +2183,11 @@ impl AppState {
                 fuzzy_score(q, title).map(|sc| (sc, s))
             })
             .collect();
-        if q.is_empty() {
-            return self.session_list.iter().collect();
+        // Both sorts keep the order of equal rows, which is newest first
+        if !q.is_empty() {
+            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         }
-        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        scored.sort_by_key(|(_, s)| !self.favorites.contains(&s.session_id));
         scored.into_iter().map(|(_, s)| s).collect()
     }
 
@@ -2205,17 +2342,39 @@ impl AppState {
                 }
                 Turn::Shell {
                     command,
+                    cwd,
+                    moved_to,
                     output,
                     ok,
                 } => {
-                    self.rendered_lines.push(Line::from(Span::styled(
-                        format!("  ! {command}"),
-                        Style::default()
-                            .fg(self.palette.accent_primary)
-                            .add_modifier(Modifier::BOLD),
-                    )));
+                    let accent = Style::default().fg(self.palette.accent_primary);
+                    self.rendered_lines.push(Line::from(vec![
+                        Span::styled("┃ ", accent),
+                        Span::styled("YOU", accent.add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            format!("  {}", display_path(cwd, width.saturating_sub(8))),
+                            Style::default().fg(self.palette.fg_muted),
+                        ),
+                    ]));
+                    for (i, line) in command.lines().enumerate() {
+                        for (j, part) in wrap_line(line, width.saturating_sub(5))
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let mark = if i + j == 0 { "! " } else { "  " };
+                            self.rendered_lines.push(Line::from(vec![
+                                Span::styled("┃ ", accent),
+                                Span::styled(mark, accent.add_modifier(Modifier::BOLD)),
+                                Span::styled(part, Style::default().fg(self.palette.fg_primary)),
+                            ]));
+                        }
+                    }
+                    let arrived = moved_to
+                        .as_ref()
+                        .map(|m| format!("→ {}", display_path(m, width.saturating_sub(6))));
                     let text = match output.as_deref() {
                         None => "running…",
+                        Some("") if arrived.is_some() => arrived.as_deref().unwrap_or(""),
                         Some("") if *ok => "(no output)",
                         Some("") => "(failed without output)",
                         Some(t) => t,
@@ -2227,18 +2386,12 @@ impl AppState {
                     };
                     let total = text.lines().count();
                     for line in text.lines().skip(total.saturating_sub(40)) {
-                        for part in wrap_line(line, width.saturating_sub(6)) {
+                        for part in wrap_line(line, width.saturating_sub(4)) {
                             self.rendered_lines.push(Line::from(Span::styled(
-                                format!("    {part}"),
+                                format!("  {part}"),
                                 Style::default().fg(color),
                             )));
                         }
-                    }
-                    if output.is_some() {
-                        self.rendered_lines.push(Line::from(Span::styled(
-                            "  ⎿ agy sees this with your next message",
-                            Style::default().fg(self.palette.fg_dim),
-                        )));
                     }
                     self.rendered_lines.push(Line::default());
                 }

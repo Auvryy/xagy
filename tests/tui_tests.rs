@@ -37,6 +37,7 @@ async fn setup_demo_app() -> (
     app.orch_settings_path = None;
     app.agy_settings = AgySettings::load(None, None);
     app.last_model_path = None;
+    app.favorites_path = None;
     app.config_save_path = None;
     app.apply_session_init(sess, false);
     app.session_title = "Demo session".to_string();
@@ -2280,7 +2281,7 @@ async fn shell_output_is_shared_with_the_next_prompt() {
     command(&mut app, &backend, "!echo from-the-shell").await;
     assert!(draw(&mut app).contains("running…"));
     app.handle_ui_async_event(ui_rx.recv().await.unwrap());
-    assert!(draw(&mut app).contains("    from-the-shell"));
+    assert!(draw(&mut app).contains("  from-the-shell"));
     command(&mut app, &backend, "what was that?").await;
     let sent = mock.last_prompt.lock().await.clone();
     assert!(sent.contains("from-the-shell") && sent.ends_with("what was that?"));
@@ -2332,4 +2333,164 @@ async fn signed_out_errors_offer_to_sign_in() {
     assert!(draw(&mut app).contains("Enter sign in"));
     press(&mut app, &backend, KeyCode::Enter).await;
     assert_eq!(app.job, Some(Job::Login));
+}
+
+async fn bang(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    rx: &mut mpsc::UnboundedReceiver<xagy::app::state::UiAsyncEvent>,
+    text: &str,
+) {
+    command(app, backend, text).await;
+    let before = app.shell_cwd.clone();
+    loop {
+        app.handle_ui_async_event(rx.recv().await.unwrap());
+        if !app.shell_running {
+            break;
+        }
+    }
+    xagy::app::run_command::follow_cd(app, backend, &before).await;
+}
+
+#[tokio::test]
+async fn cd_is_remembered_and_the_path_hides_while_writing_to_agy() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+    app.ui_tx = Some(ui_tx);
+    let root = std::env::temp_dir().join(format!("xagy-cd-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("inner")).unwrap();
+    app.cwd = root.to_string_lossy().into_owned();
+    app.shell_cwd.clone_from(&app.cwd);
+    app.turns.clear();
+
+    // Before the first message agy moves along
+    bang(&mut app, &backend, &mut ui_rx, "!cd inner").await;
+    assert!(app.shell_cwd.ends_with("inner"), "{}", app.shell_cwd);
+    assert_eq!(app.cwd, app.shell_cwd);
+    let screen = draw(&mut app);
+    assert!(screen.contains("YOU  ") && screen.contains("! cd inner"));
+    assert!(screen.contains("→ "));
+
+    // A failing command changes nothing, and its exit code is kept
+    bang(&mut app, &backend, &mut ui_rx, "!cd nowhere-at-all").await;
+    assert!(app.shell_cwd.ends_with("inner"));
+    assert!(matches!(
+        app.turns.last(),
+        Some(Turn::Shell { ok: false, .. })
+    ));
+
+    // The path is on the line above the prompt, but not while writing to agy
+    app.turns.clear();
+    app.focus = Focus::Composer;
+    let shown = |app: &mut AppState| draw(app).contains("inner");
+    assert!(shown(&mut app));
+    app.composer.insert_str("hello");
+    assert!(!shown(&mut app));
+    app.composer.clear();
+    app.composer.insert_str("!ls");
+    assert!(shown(&mut app));
+
+    // Later agy stays, and /new moves it
+    app.push_user_turn("hi".into());
+    let agy = app.cwd.clone();
+    bang(&mut app, &backend, &mut ui_rx, "!cd ..").await;
+    assert_eq!(app.cwd, agy);
+    assert_ne!(app.shell_cwd, agy);
+    command(&mut app, &backend, "/new").await;
+    assert_eq!(app.cwd, app.shell_cwd);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn esc_and_a_click_return_to_the_bottom_before_esc_interrupts() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    for i in 0..60 {
+        app.push_user_turn(format!("message {i}"));
+    }
+    app.begin_prompt();
+    draw(&mut app);
+    assert!(app.jump_rect.is_none());
+
+    for vim in [false, true] {
+        app.config.ui.vim_mode = vim;
+        app.focus = Focus::Composer;
+        press(&mut app, &backend, KeyCode::PageUp).await;
+        assert!(draw(&mut app).contains("Jump to bottom (Esc)"));
+        press(&mut app, &backend, KeyCode::Esc).await;
+        assert!(!app.cancelling && app.esc_armed_at.is_none());
+        assert!(!draw(&mut app).contains("Jump to bottom"));
+    }
+
+    press(&mut app, &backend, KeyCode::PageUp).await;
+    draw(&mut app);
+    let r = app.jump_rect.unwrap();
+    click(&mut app, &backend, r.x + 3, r.y).await;
+    draw(&mut app);
+    assert!(app.jump_rect.is_none() && app.conv_follow_tail);
+
+    app.config.ui.vim_mode = false;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(app.cancelling);
+}
+
+async fn click(app: &mut AppState, backend: &Arc<dyn AcpBackend>, x: u16, y: u16) {
+    let event = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    };
+    handle_mouse_input(app, backend, event).await;
+}
+
+#[tokio::test]
+async fn favorites_are_on_top_of_the_session_list() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let ctrl_space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL);
+    let first = |app: &AppState| app.filtered_sessions()[0].session_id.clone();
+
+    command(&mut app, &backend, "/resume").await;
+    assert!(draw(&mut app).contains(" ago"));
+    press(&mut app, &backend, KeyCode::Down).await;
+    handle_key_event(&mut app, &backend, ctrl_space).await;
+    assert_eq!(first(&app), "demo-session-002");
+    assert_eq!(app.session_selected, 0);
+    assert!(draw(&mut app).contains("★"));
+    // Space still belongs to the filter
+    press(&mut app, &backend, KeyCode::Char(' ')).await;
+    assert_eq!(app.session_query, " ");
+    press(&mut app, &backend, KeyCode::Esc).await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.modal, ActiveModal::None);
+
+    // Vim mode: filter first, then Esc for the list, then Esc to close
+    app.config.ui.vim_mode = true;
+    command(&mut app, &backend, "/resume").await;
+    press(&mut app, &backend, KeyCode::Char('e')).await;
+    assert_eq!(app.session_query, "e");
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+    press(&mut app, &backend, KeyCode::Char('j')).await;
+    assert_eq!((app.session_selected, app.session_query.as_str()), (1, "e"));
+    press(&mut app, &backend, KeyCode::Char('k')).await;
+    handle_key_event(&mut app, &backend, ctrl_space).await;
+    assert!(app.favorites.is_empty());
+    press(&mut app, &backend, KeyCode::Char('/')).await;
+    press(&mut app, &backend, KeyCode::Backspace).await;
+    assert_eq!(first(&app), "demo-session-001");
+    press(&mut app, &backend, KeyCode::Esc).await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.modal, ActiveModal::None);
+
+    // Mouse: the star, then a row twice to open it
+    command(&mut app, &backend, "/resume").await;
+    draw(&mut app);
+    let rows = app.session_rows_rect.unwrap();
+    click(&mut app, &backend, rows.x + 2, rows.y + 1).await;
+    assert_eq!(first(&app), "demo-session-002");
+    draw(&mut app);
+    click(&mut app, &backend, rows.x + 20, rows.y + 1).await;
+    assert_eq!(app.modal, ActiveModal::SessionSwitcher);
+    click(&mut app, &backend, rows.x + 20, rows.y + 1).await;
+    assert_eq!(app.modal, ActiveModal::None);
 }

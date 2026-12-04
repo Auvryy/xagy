@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 
 use crate::app::state::KittyImagePlacement;
 use crate::app::{ActiveModal, AppState};
@@ -65,6 +65,8 @@ fn render_working_line(frame: &mut Frame, area: Rect, app: &AppState) {
     };
     let hint = if app.cancelling {
         ""
+    } else if app.scrolled_up() {
+        " · Ctrl+C to interrupt"
     } else if app.esc_armed() {
         " · Esc again to interrupt"
     } else if app.config.ui.vim_mode {
@@ -157,6 +159,26 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
                     }
                 }
             }
+        }
+    }
+
+    if app.scrolled_up() {
+        let label = " Jump to bottom (Esc) ↓ ";
+        let w = label.chars().count() as u16;
+        if inner.width >= w && inner.height >= 3 {
+            let rect = Rect {
+                x: inner.x + (inner.width - w) / 2,
+                y: inner.y + inner.height - 1,
+                width: w,
+                height: 1,
+            };
+            let style = Style::default()
+                .fg(app.palette.fg_primary)
+                .bg(app.palette.bg_elevated)
+                .add_modifier(Modifier::BOLD);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(label).style(style), rect);
+            app.jump_rect = Some(rect);
         }
     }
 

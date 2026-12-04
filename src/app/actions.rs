@@ -13,6 +13,7 @@ use crate::app::models::{
     save_agy_orchestrator_settings_to, save_last_model_to,
 };
 use crate::app::run_command;
+use crate::app::session_list::{load_favorites, unix_seconds};
 use crate::app::state::{
     ActiveModal, AppState, Focus, Job, PopupState, SidebarTab, TextSelection, ThemeCategory,
     ThemePickerPane, UiAsyncEvent,
@@ -22,6 +23,9 @@ use crate::ui::clipboard::{
     ImageAttachment, copy_to_clipboard, read_clipboard_image, read_clipboard_text,
 };
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
+
+/// Columns at the start of a row in the session list where a click sets the star.
+pub const SESSION_STAR_COLS: u16 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingRow {
@@ -314,6 +318,23 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             return;
         }
         ActiveModal::PermissionPrompt | ActiveModal::Question | ActiveModal::None => {}
+    }
+
+    // While the chat is scrolled up, Esc goes back to the bottom first
+    if key.code == KeyCode::Esc
+        && app.scrolled_up()
+        && !app.composer.file_popup.active
+        && !app.composer.cmd_popup.active
+    {
+        app.jump_to_bottom();
+        if app.config.ui.vim_mode
+            && app.focus == Focus::Composer
+            && app.composer.vim.mode != VimMode::Normal
+        {
+            // Esc still leaves INSERT and VISUAL
+            handle_composer_key(app, backend, key, ctrl, alt, shift).await;
+        }
+        return;
     }
 
     // Esc interrupts agy while it works: once normally, twice in vim mode, where the first
@@ -1004,9 +1025,15 @@ pub(super) async fn open_session_switcher(
     query: &str,
 ) {
     match backend.list_sessions(&app.cwd).await {
-        Ok(list) => {
+        Ok(mut list) => {
+            // Newest first. agy sends them in another order.
+            list.sort_by_key(|s| std::cmp::Reverse(s.updated_at.as_deref().and_then(unix_seconds)));
             app.session_list = list;
             app.session_query = query.trim().to_string();
+            app.session_view = false;
+            if let Some(path) = &app.favorites_path {
+                app.favorites = load_favorites(path).unwrap_or_default();
+            }
             app.session_selected = 0;
             app.session_scroll = 0;
             app.modal = ActiveModal::SessionSwitcher;
@@ -1040,14 +1067,57 @@ async fn handle_session_switcher_key(
         .collect();
     let total_rows = filtered.len();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if editing::handle_filter_key(&mut app.session_query, key) {
+    if ctrl && matches!(key.code, KeyCode::Char(' ' | '@')) {
+        app.toggle_selected_favorite();
+        return;
+    }
+    if app.session_view {
+        let had_g = std::mem::take(&mut app.composer.vim.view_g);
+        let last = total_rows.saturating_sub(1);
+        let page = app.session_rows_rect.map_or(10, |r| r.height.max(2)) as isize;
+        let step = match key.code {
+            KeyCode::Char('d') if ctrl => page / 2,
+            KeyCode::Char('u') if ctrl => -(page / 2),
+            KeyCode::Char('f') if ctrl => page,
+            KeyCode::Char('b') if ctrl => -page,
+            KeyCode::Char('j') => 1,
+            KeyCode::Char('k') => -1,
+            KeyCode::Char('G') => isize::MAX,
+            KeyCode::Char('g') if had_g => isize::MIN,
+            KeyCode::Char('g') => {
+                app.composer.vim.view_g = true;
+                return;
+            }
+            KeyCode::Char(' ') => {
+                app.toggle_selected_favorite();
+                return;
+            }
+            KeyCode::Char('/' | 'i' | 'a') => {
+                app.session_view = false;
+                return;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.modal = ActiveModal::None;
+                return;
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Enter => 0,
+            KeyCode::Char('n') if ctrl => 0,
+            _ => return,
+        };
+        if step != 0 {
+            app.session_selected = scroll_by(app.session_selected, step, last);
+            return;
+        }
+    } else if editing::handle_filter_key(&mut app.session_query, key) {
         app.session_selected = 0;
         return;
     }
 
     match key.code {
         KeyCode::Esc => {
-            if !app.session_query.is_empty() {
+            if app.config.ui.vim_mode {
+                app.session_view = true;
+            } else if !app.session_query.is_empty() {
                 app.session_query.clear();
                 app.session_selected = 0;
             } else {
@@ -1070,6 +1140,9 @@ async fn handle_session_switcher_key(
                         // The history follows as events
                         app.apply_session_init(init, true);
                         app.session_title = title.clone();
+                        if std::path::Path::new(sess_cwd).is_dir() {
+                            app.set_workspace(sess_cwd.clone());
+                        }
                         app.modal = ActiveModal::None;
                         app.set_toast(format!("Resumed: {title}"));
                     }
@@ -1664,7 +1737,28 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
                 return;
             }
+            if app.modal == ActiveModal::SessionSwitcher {
+                if let Some(rows) = app.session_rows_rect.filter(|r| hit(*r)) {
+                    let row = app.session_scroll + (my - rows.y) as usize;
+                    if row < app.filtered_sessions().len() {
+                        let again = app.session_selected == row;
+                        app.session_selected = row;
+                        if mx < rows.x + SESSION_STAR_COLS {
+                            app.toggle_selected_favorite();
+                        } else if again {
+                            app.popup_clicked = true; // opens it, like Enter
+                        }
+                    }
+                } else if !app.session_modal_rect.is_some_and(hit) {
+                    app.modal = ActiveModal::None;
+                }
+                return;
+            }
             if app.modal != ActiveModal::None {
+                return;
+            }
+            if app.jump_rect.is_some_and(hit) {
+                app.jump_to_bottom();
                 return;
             }
             if let Some(rows) = app.popup_rows_rect.filter(|r| hit(*r))
