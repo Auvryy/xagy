@@ -1,10 +1,11 @@
-This release corrects texts. It has no new features.
+xagy now opens right away while agy starts in the background, `/usage` shows two decimal places and stays up to date across terminals, and question prompts from agy support clicks and stepping back.
 
 ## Changed
 
-- The model picker no longer says how fast or good a model is, because nobody measured that. It only says what the thinking level does.
-- `xagy --help` uses plainer words.
-- The README and the documentation say [what is missing or different](https://github.com/Auvryy/xagy/blob/main/docs/agy-features.md#what-is-missing-or-different) compared with agy, and which files xagy reads and writes.
+- **Faster startup:** xagy opens the terminal screen immediately instead of waiting for `agy` to boot and create a session. You can start typing right away; messages sent while connecting are queued and delivered once `agy` is ready.
+- **`/usage` decimals, bars and freshness:** quota percentages now use two decimal places (matching `agy`) in both `/usage` and the `quota` status line item, so `99.64%` is no longer rounded to `100%`. The progress bars are reversed so the shaded blocks (`░`) show remaining/filled tokens and the line (`━`) shows empty space. `/usage` loads the last cached quota on startup while refreshing live from `agy`'s local server immediately when opened, after each turn, when the terminal regains focus, and periodically while open or shown in the status bar.
+- **Question prompts (`/grill-me` and `ask_question`):** numbered questions (`q1`–`q10`) stay in numeric order, the `Other:` row shows its number (`o` jumps straight to it), options and `Other:` can be clicked with the mouse, `Shift+Tab` (or `Left` on choice rows) steps back to earlier questions while keeping your draft answers, and multi-select prompts require at least one option or `Other:` text before submitting.
+- **New models and thinking levels:** handles new model names, the `max` thinking level, and new orchestrator models.
 
 ## Install or update
 
@@ -28,7 +29,7 @@ Then type `xagy` in your project folder. If something does not work, run `xagy d
 
 ## Good to know
 
-- It was tested with agy 1.5.23. With 1.5.24, only the connection and a part of the features were tested.
+- Tested with agy 1.5.25 on Linux (connection, `/usage`, and startup).
 - Some commands, such as `/rewind` and `/rename`, use a local server of agy that Google does not document. A new agy can change it.
 - Voice input, changing the credits setting and turning on remote control were tested less than the rest.
 - It is used on Linux. On macOS and Windows, the automated tests pass, but a real conversation with agy has not been tested yet. Reports are welcome.
