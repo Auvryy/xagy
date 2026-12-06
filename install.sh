@@ -69,6 +69,11 @@ main() {
     fi
     if [ -n "$here" ] && [ -f "$here/Cargo.toml" ]; then
         build "$here"
+        if [ -f "$here/assets/icon.png" ]; then
+            icon_dir="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps"
+            mkdir -p "$icon_dir" 2>/dev/null || true
+            cp "$here/assets/icon.png" "$icon_dir/xagy.png" 2>/dev/null || true
+        fi
     elif ! download; then
         say "There is no ready-made xagy for this system, so it has to be built."
         need_cargo

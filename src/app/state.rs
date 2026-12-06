@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::KeyEvent;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -24,13 +25,18 @@ use crate::app::commands::COMMANDS;
 use crate::app::delete_sessions::DeleteRequest;
 use crate::app::files::index_workspace_files;
 use crate::app::files::{fuzzy_filter, fuzzy_score};
+use crate::app::image_store::{load_draft_images, load_session_images, save_draft_images};
 use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
-    find_active_position, group_models, load_agy_orchestrator_settings, xagy_last_model_path,
+    find_active_position, group_models, load_agy_orchestrator_settings, save_last_model_to,
+    xagy_last_model_path,
+};
+use crate::app::notify::{
+    Notification, NotificationKind, extract_assistant_preview, sanitize_line,
 };
 use crate::app::panel::Panel;
 use crate::app::question::QuestionState;
-use crate::app::requests::Guard;
+use crate::app::requests::{Guard, describe as describe_permission};
 use crate::app::send::{Open, Prompt};
 use crate::app::session_list::{favorites_path, toggle_favorite};
 use crate::app::shell::{ShellResult, ShellTask};
@@ -117,6 +123,58 @@ pub enum SidebarTab {
     Files,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityTab {
+    #[default]
+    Activity,
+    Agents,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OrchestratorPhase {
+    #[default]
+    Idle,
+    Planning,
+    Executing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentKind {
+    Subagent,
+    Swarm,
+    Workflow,
+}
+
+impl AgentKind {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Subagent => "subagent",
+            Self::Swarm => "swarm",
+            Self::Workflow => "workflow",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackedAgent {
+    pub id: String,
+    pub name: String,
+    pub kind: AgentKind,
+    pub model: String,
+    pub task: String,
+    pub status: AgentStatus,
+    pub started_at: Instant,
+    pub duration_ms: Option<u64>,
+    pub conversation_id: Option<String>,
+}
+
 /// A change that work in the background makes when it is done.
 pub struct Update(pub Box<dyn FnOnce(&mut AppState) + Send>);
 
@@ -181,6 +239,7 @@ pub struct Confirm {
 #[derive(Debug, Clone)]
 pub struct Btw {
     pub session_id: String,
+    pub model: String,
     pub question: String,
     pub answer: String,
     pub done: bool,
@@ -305,6 +364,8 @@ pub struct ChangedFileRecord {
 
 #[derive(Debug, Clone)]
 pub struct ConvImageSlot {
+    pub turn_idx: usize,
+    pub img_idx: usize,
     pub line_start: usize,
     pub line_height: usize,
     pub image_id: usize,
@@ -833,9 +894,21 @@ pub struct AppState {
     pub diff_rows: DiffRows,
     pub thinking_follow_tail: bool,
     pub sidebar_tab_rects: Vec<(SidebarTab, Rect)>,
+    pub sidebar_file_rects: Vec<(usize, Rect)>,
+    pub sidebar_diff_hint_rect: Option<Rect>,
+    pub sidebar_tool_rects: Vec<(usize, Rect)>,
+    pub activity_tab: ActivityTab,
+    pub activity_tab_rects: Vec<(ActivityTab, Rect)>,
+    pub tracked_agents: Vec<TrackedAgent>,
+    pub orchestrator_phase: OrchestratorPhase,
     pub image_remove_rects: Vec<(usize, Rect)>,
     pub image_preview_rects: Vec<(usize, Rect)>,
+    pub chat_image_preview_rects: Vec<(usize, usize, Rect)>,
     pub image_preview_idx: usize,
+    pub preview_chat_image: Option<(usize, usize)>,
+    pub draft_images_dir: Option<std::path::PathBuf>,
+    pub session_images_dir: Option<std::path::PathBuf>,
+    pub cached_session_images: HashMap<usize, Vec<ImageAttachment>>,
     /// The enlarged image, with its number and size in cells.
     pub preview_cache: Option<(usize, Rect, PreviewImage)>,
     pub usage_data: Option<UsageData>,
@@ -843,6 +916,8 @@ pub struct AppState {
     pub usage_refresh_queued: bool,
     pub usage_post_turn_refresh_at: Option<Instant>,
     pub usage_cache_path: Option<std::path::PathBuf>,
+    pub usage_scroll: usize,
+    pub usage_max_scroll: usize,
     /// Of the agy that is running. It knows the quota.
     pub agy_server: Option<Arc<AgyApi>>,
     pub usage_error: Option<String>,
@@ -891,8 +966,8 @@ pub struct AppState {
     pub agent_lost: Option<String>,
     /// Whether the terminal window has focus, if the terminal tells.
     pub focused: Option<bool>,
-    /// Desktop notification to send.
-    pub notify: Option<String>,
+    /// Desktop / terminal notification to deliver.
+    pub notify: Option<Notification>,
     pub help_scroll: usize,
     /// Rows of the open `/command` or `@file` popup, for mouse clicks.
     pub popup_rows_rect: Option<Rect>,
@@ -1034,15 +1109,29 @@ impl AppState {
             diff_rows: DiffRows::default(),
             thinking_follow_tail: true,
             sidebar_tab_rects: Vec::new(),
+            sidebar_file_rects: Vec::new(),
+            sidebar_diff_hint_rect: None,
+            sidebar_tool_rects: Vec::new(),
+            activity_tab: ActivityTab::Activity,
+            activity_tab_rects: Vec::new(),
+            tracked_agents: Vec::new(),
+            orchestrator_phase: OrchestratorPhase::Idle,
             image_remove_rects: Vec::new(),
             image_preview_rects: Vec::new(),
+            chat_image_preview_rects: Vec::new(),
             image_preview_idx: 0,
+            preview_chat_image: None,
+            draft_images_dir: None,
+            session_images_dir: None,
+            cached_session_images: HashMap::new(),
             preview_cache: None,
             usage_data: None,
             usage_loading: false,
             usage_refresh_queued: false,
             usage_post_turn_refresh_at: None,
             usage_cache_path: usage_cache_path(),
+            usage_scroll: 0,
+            usage_max_scroll: 0,
             agy_server: None,
             usage_error: None,
             agy_settings: AgySettings::load(
@@ -1432,8 +1521,41 @@ impl AppState {
         }
         self.key_capture = None;
         self.modal_behind = self.modal;
+        let (req_kind, req_body) = match &req {
+            AgentRequest::Question(q) => {
+                let first = q
+                    .fields
+                    .first()
+                    .map(|f| f.title.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&q.message);
+                let extra = if q.fields.len() > 1 {
+                    format!(" ({} questions)", q.fields.len())
+                } else {
+                    String::new()
+                };
+                (
+                    NotificationKind::Question,
+                    format!("{}{}", sanitize_line(first, 110), extra),
+                )
+            }
+            AgentRequest::Permission(p) => {
+                let (title, lines) = describe_permission(p);
+                let detail = lines
+                    .iter()
+                    .map(|(l, _)| l.trim())
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let summary = if detail.is_empty() {
+                    title
+                } else {
+                    format!("{title}: {detail}")
+                };
+                (NotificationKind::Permission, sanitize_line(&summary, 130))
+            }
+        };
         self.show_request(req);
-        self.notify_user("agy needs an answer");
+        self.queue_notification(req_kind, req_body);
     }
 
     fn show_request(&mut self, req: AgentRequest) {
@@ -1482,10 +1604,135 @@ impl AppState {
         dropped
     }
 
-    fn notify_user(&mut self, message: &str) {
-        if self.agy_settings.is_on("notifications") && self.focused != Some(true) {
-            self.notify = Some(message.to_string());
+    pub fn queue_notification(&mut self, kind: NotificationKind, body: String) {
+        let cfg = &self.config.notifications;
+        if cfg.mode == crate::config::NotificationMode::Off
+            || self.agy_settings.values.get("notifications") == Some(&Value::Bool(false))
+        {
+            return;
         }
+        let kind_enabled = match kind {
+            NotificationKind::Done => cfg.on_done,
+            NotificationKind::Reply => cfg.on_reply,
+            NotificationKind::Question => cfg.on_question,
+            NotificationKind::Permission => cfg.on_permission,
+            NotificationKind::Error => cfg.on_error,
+        };
+        if !kind_enabled {
+            return;
+        }
+        if cfg.when == crate::config::NotificationWhen::Unfocused && self.focused == Some(true) {
+            return;
+        }
+        self.build_and_set_notification(kind, body);
+    }
+
+    /// Always queues a sample notification for `/settings` "Test notification".
+    pub fn send_test_notification(&mut self) {
+        self.build_and_set_notification(
+            NotificationKind::Done,
+            "Notifications are ready — responses and approvals will appear here.".to_string(),
+        );
+    }
+
+    fn build_and_set_notification(&mut self, kind: NotificationKind, body: String) {
+        let title = crate::app::notify::format_title(kind, &self.cwd, dirs::home_dir().as_deref());
+        self.notify = Some(Notification {
+            kind,
+            title,
+            body,
+            session_title: self.session_title.clone(),
+            workspace: self.cwd.clone(),
+        });
+    }
+
+    pub fn save_current_model(&self) {
+        let Some(id) = self.current_model_id.as_deref() else {
+            return;
+        };
+        let name = self
+            .models
+            .iter()
+            .find(|m| m.model_id == id)
+            .map_or(id, |m| m.name.as_str());
+        let _ = save_last_model_to(
+            self.last_model_path.as_deref(),
+            self.orch_settings_path.as_deref(),
+            id,
+            name,
+        );
+    }
+
+    pub fn sync_draft_images(&self) {
+        save_draft_images(
+            self.draft_images_dir.as_deref(),
+            &self.cwd,
+            &self.composer.images,
+        );
+    }
+
+    pub fn load_draft_images(&mut self) {
+        let loaded = load_draft_images(self.draft_images_dir.as_deref(), &self.cwd);
+        if !loaded.is_empty() {
+            let max_id = loaded.iter().map(|i| i.id).max().unwrap_or(0);
+            self.composer.next_image_id = self.composer.next_image_id.max(max_id + 1);
+            self.composer.images = loaded;
+        }
+    }
+
+    pub fn is_orchestrator_active(&self) -> bool {
+        self.current_model_id
+            .as_deref()
+            .is_some_and(|id| id.to_ascii_lowercase().contains("orchestrator"))
+            || self
+                .current_model_label()
+                .to_ascii_lowercase()
+                .contains("orchestrator")
+    }
+
+    pub fn active_model_for_subagent(&self, requested: Option<&str>) -> String {
+        let req = requested.map(str::trim).unwrap_or("");
+        if req.is_empty() || req.eq_ignore_ascii_case("inherit") {
+            if self.is_orchestrator_active() {
+                let role_model = match self.orchestrator_phase {
+                    OrchestratorPhase::Planning => self.orch_config.planner.display_label(),
+                    OrchestratorPhase::Executing | OrchestratorPhase::Idle => {
+                        self.orch_config.executor.display_label()
+                    }
+                };
+                if let Some(m) = role_model {
+                    return m;
+                }
+            }
+            return self.current_model_label();
+        }
+        if let Some(found) = self
+            .models
+            .iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(req) || m.name.eq_ignore_ascii_case(req))
+        {
+            return found.name.clone();
+        }
+        match req.to_ascii_lowercase().as_str() {
+            "flash_lite" => "Flash Lite".to_string(),
+            "flash" => "Flash".to_string(),
+            "pro" => "Pro".to_string(),
+            _ => req.to_string(),
+        }
+    }
+
+    pub fn active_agent_count(&self) -> usize {
+        1 + usize::from(self.btw.is_some()) + self.tracked_agents.len()
+    }
+
+    pub fn running_agent_count(&self) -> usize {
+        usize::from(self.streaming)
+            + usize::from(self.btw.as_ref().is_some_and(|b| !b.done))
+            + self
+                .tracked_agents
+                .iter()
+                .filter(|a| a.status == AgentStatus::Running)
+                .count()
     }
 
     pub fn reload_agy_settings(&mut self) {
@@ -1786,16 +2033,23 @@ impl AppState {
             self.model_back = None;
         }
         self.opened_sessions.insert(init.session_id.clone());
-        self.session_id = Some(init.session_id);
+        self.session_id = Some(init.session_id.clone());
         self.stop_working();
         self.diff_inspector_open = false;
         self.conv_follow_tail = true;
+        self.preview_chat_image = None;
+        self.usage_scroll = 0;
+        if self.orch_settings_path.is_some() {
+            self.orch_config = load_agy_orchestrator_settings(self.orch_settings_path.as_deref());
+        }
         if clear_turns {
             self.turns.clear();
             self.shell_context.clear();
             self.tool_calls.clear();
             self.tool_index.clear();
             self.changed_files.clear();
+            self.tracked_agents.clear();
+            self.orchestrator_phase = OrchestratorPhase::Idle;
             self.prompt_count = 0;
             self.conv_scroll = 0;
             self.context_used = 0;
@@ -1805,6 +2059,11 @@ impl AppState {
             self.diff_selected_file = 0;
             self.speed.reset();
         }
+        self.cached_session_images = if self.turns.is_empty() {
+            load_session_images(self.session_images_dir.as_deref(), &init.session_id)
+        } else {
+            HashMap::new()
+        };
         if let Some(m) = init.models {
             self.current_model_id = m.current_model_id;
             self.models = m.available_models;
@@ -1850,7 +2109,16 @@ impl AppState {
             .tool_calls
             .iter()
             .any(|t| matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress));
-        self.streaming || has_running_tool || self.usage_loading || self.connecting
+        let has_running_agent = self.btw.as_ref().is_some_and(|b| !b.done)
+            || self
+                .tracked_agents
+                .iter()
+                .any(|a| a.status == AgentStatus::Running);
+        self.streaming
+            || has_running_tool
+            || has_running_agent
+            || self.usage_loading
+            || self.connecting
     }
 
     pub fn toast_remaining(&self) -> Option<std::time::Duration> {
@@ -1864,7 +2132,15 @@ impl AppState {
     }
 
     pub fn push_user_turn(&mut self, text: String) {
-        self.push_user_turn_with_images(text, Vec::new());
+        let next_idx = self.prompt_count + 1;
+        let images = self
+            .cached_session_images
+            .remove(&next_idx)
+            .unwrap_or_default();
+        if let Some(max_id) = images.iter().map(|i| i.id).max() {
+            self.composer.next_image_id = self.composer.next_image_id.max(max_id + 1);
+        }
+        self.push_user_turn_with_images(text, images);
     }
 
     pub fn push_user_turn_with_images(&mut self, text: String, images: Vec<ImageAttachment>) {
@@ -2012,6 +2288,9 @@ impl AppState {
         self.streaming = true;
         self.cancelling = false;
         self.working_since.get_or_insert_with(Instant::now);
+        if self.is_orchestrator_active() && self.orchestrator_phase == OrchestratorPhase::Idle {
+            self.orchestrator_phase = OrchestratorPhase::Planning;
+        }
     }
 
     /// One prompt was answered, interrupted or failed.
@@ -2029,6 +2308,13 @@ impl AppState {
         self.cancelling = false;
         self.working_since = None;
         self.esc_armed_at = None;
+        self.orchestrator_phase = OrchestratorPhase::Idle;
+        for agent in &mut self.tracked_agents {
+            if agent.status == AgentStatus::Running {
+                agent.status = AgentStatus::Done;
+                agent.duration_ms = Some(agent.started_at.elapsed().as_millis() as u64);
+            }
+        }
     }
 
     /// Tools cut off by an interrupt never report back, so their spinners must be stopped here.
@@ -2036,6 +2322,12 @@ impl AppState {
         for t in &mut self.tool_calls {
             if matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress) {
                 t.status = ToolStatus::Failed;
+            }
+        }
+        for agent in &mut self.tracked_agents {
+            if agent.status == AgentStatus::Running {
+                agent.status = AgentStatus::Failed;
+                agent.duration_ms = Some(agent.started_at.elapsed().as_millis() as u64);
             }
         }
     }
@@ -2126,11 +2418,27 @@ impl AppState {
                     self.drop_requests(Some(&session_id));
                     self.turns.push(Turn::Interrupted);
                 } else if self.prompts_in_flight == 0 {
-                    self.notify_user(if failed {
-                        "agy stopped with an error"
+                    if let Err(err) = &result {
+                        self.queue_notification(NotificationKind::Error, sanitize_line(err, 130));
                     } else {
-                        "agy is done"
-                    });
+                        let (kind, body) = self
+                            .turns
+                            .iter()
+                            .rev()
+                            .find_map(|t| match t {
+                                Turn::Assistant { text, .. } if !text.trim().is_empty() => {
+                                    Some(extract_assistant_preview(text))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| {
+                                (
+                                    NotificationKind::Done,
+                                    NotificationKind::Done.fallback_body().to_string(),
+                                )
+                            });
+                        self.queue_notification(kind, body);
+                    }
                 }
                 let last = self.last_sent.take();
                 if interrupted || stopped || failed {
@@ -2180,8 +2488,9 @@ impl AppState {
                     text.push_str(&format!("\n{e}"));
                 }
                 self.turns.push(Turn::Notice(text));
-                self.agent_lost = Some(msg);
+                self.agent_lost = Some(msg.clone());
                 self.conv_follow_tail = true;
+                self.queue_notification(NotificationKind::Error, sanitize_line(&msg, 130));
                 self.render_dirty = true;
             }
         }
@@ -2244,6 +2553,7 @@ impl AppState {
                 self.available_commands = available_commands;
             }
             SessionUpdate::ConfigOptionUpdate { config_options } => {
+                let prev_model = self.current_model_id.clone();
                 let thought_level = config_options
                     .iter()
                     .find(|o| o.id == "thought_level")
@@ -2267,6 +2577,9 @@ impl AppState {
                     }
                 }
                 self.config_options = config_options;
+                if self.current_model_id != prev_model && self.model_back.is_none() {
+                    self.save_current_model();
+                }
             }
             SessionUpdate::SessionInfoUpdate { title } => {
                 if let Some(t) = title
@@ -2302,6 +2615,7 @@ impl AppState {
             Some("pending") => ToolStatus::Pending,
             _ => ToolStatus::InProgress,
         };
+        self.track_agent_from_tool(&tc, status);
 
         let mut diffs = Vec::new();
         for block in &tc.content {
@@ -2398,6 +2712,277 @@ impl AppState {
                 deletions: doc.deletions,
                 latest_diff: doc,
                 tool_call_id: tool_call_id.to_string(),
+            });
+        }
+    }
+
+    fn track_agent_from_tool(&mut self, tc: &ToolCallData, status: ToolStatus) {
+        let existing_name = self
+            .tool_index
+            .get(&tc.tool_call_id)
+            .and_then(|&i| self.tool_calls.get(i))
+            .map(|r| r.name.as_str());
+        let name = tc
+            .name
+            .as_deref()
+            .or(existing_name)
+            .or(tc.title.as_deref())
+            .unwrap_or("");
+        let name_lower = name.to_ascii_lowercase();
+        let input = tc.raw_input.as_ref().or(tc.args.as_ref());
+
+        if name_lower.ends_with("exit_plan_mode") {
+            if self.is_orchestrator_active() {
+                self.orchestrator_phase = OrchestratorPhase::Executing;
+            }
+            return;
+        }
+        if name_lower.ends_with("enter_plan_mode") {
+            if self.is_orchestrator_active() {
+                self.orchestrator_phase = OrchestratorPhase::Planning;
+            }
+            return;
+        }
+
+        if name_lower.ends_with("invoke_subagent") || name_lower == "subagent" {
+            let role = input_str(input, &["Role", "role"]);
+            let type_name = input_str(input, &["TypeName", "type_name", "typeName"]);
+            let agent_name = role.or(type_name);
+            let req_model = input_str(input, &["Model", "model"]);
+            let model = req_model
+                .as_deref()
+                .map(|m| self.active_model_for_subagent(Some(m)))
+                .or_else(|| {
+                    (!self.tracked_agents.iter().any(|a| a.id == tc.tool_call_id))
+                        .then(|| self.active_model_for_subagent(None))
+                });
+            let task = input_str(input, &["Prompt", "prompt"]).map(|p| sanitize_line(&p, 100));
+            let conv_id = extract_conversation_id(tc);
+            let launched_bg = conv_id.is_some()
+                || output_mentions(tc, "in the background")
+                || output_mentions(tc, "launched");
+            let agent_status = match status {
+                ToolStatus::Failed => AgentStatus::Failed,
+                ToolStatus::Completed if launched_bg && self.streaming => AgentStatus::Running,
+                ToolStatus::Completed => AgentStatus::Done,
+                ToolStatus::Pending | ToolStatus::InProgress => AgentStatus::Running,
+            };
+            self.upsert_tracked_agent(
+                tc.tool_call_id.clone(),
+                AgentKind::Subagent,
+                agent_name,
+                model,
+                task,
+                agent_status,
+                conv_id,
+                "Subagent",
+            );
+            return;
+        }
+
+        if name_lower.ends_with("run_workflow") {
+            let task = input_str(
+                input,
+                &["Description", "description", "ScriptPath", "script_path"],
+            )
+            .map(|s| sanitize_line(&s, 100));
+            let model = (!self.tracked_agents.iter().any(|a| a.id == tc.tool_call_id))
+                .then(|| self.active_model_for_subagent(None));
+            let agent_status = match status {
+                ToolStatus::Failed => AgentStatus::Failed,
+                ToolStatus::Completed => AgentStatus::Done,
+                ToolStatus::Pending | ToolStatus::InProgress => AgentStatus::Running,
+            };
+            self.upsert_tracked_agent(
+                tc.tool_call_id.clone(),
+                AgentKind::Workflow,
+                Some("Workflow".to_string()),
+                model,
+                task,
+                agent_status,
+                None,
+                "Workflow",
+            );
+            return;
+        }
+
+        if name_lower.ends_with("swarm") {
+            let Some(action) = input_str(input, &["action", "Action"]) else {
+                return;
+            };
+            match action.to_ascii_lowercase().as_str() {
+                "add" => {
+                    let base =
+                        input_str(input, &["name", "Name"]).unwrap_or_else(|| "worker".to_string());
+                    let model = self.active_model_for_subagent(
+                        input_str(input, &["model", "Model"]).as_deref(),
+                    );
+                    let brief = input_str(input, &["brief", "Brief"]).unwrap_or_default();
+                    let obj = input.and_then(|v| v.as_object());
+                    if let Some(tasks) = obj
+                        .and_then(|o| o.get("tasks").or_else(|| o.get("Tasks")))
+                        .and_then(|v| v.as_array())
+                        && !tasks.is_empty()
+                    {
+                        for (i, item) in tasks.iter().take(32).enumerate() {
+                            let worker = format!("{base}-{}", i + 1);
+                            let task = item
+                                .as_str()
+                                .map(|s| sanitize_line(s, 100))
+                                .unwrap_or_else(|| sanitize_line(&brief, 100));
+                            self.upsert_tracked_agent(
+                                format!("swarm:{worker}"),
+                                AgentKind::Swarm,
+                                Some(worker),
+                                Some(model.clone()),
+                                (!task.is_empty()).then_some(task),
+                                AgentStatus::Running,
+                                None,
+                                "worker",
+                            );
+                        }
+                    } else {
+                        let n = obj
+                            .and_then(|o| o.get("n").or_else(|| o.get("N")))
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1)
+                            .clamp(1, 32);
+                        let task = sanitize_line(&brief, 100);
+                        for i in 1..=n {
+                            let worker = if n > 1 {
+                                format!("{base}-{i}")
+                            } else {
+                                base.clone()
+                            };
+                            self.upsert_tracked_agent(
+                                format!("swarm:{worker}"),
+                                AgentKind::Swarm,
+                                Some(worker),
+                                Some(model.clone()),
+                                (!task.is_empty()).then_some(task.clone()),
+                                AgentStatus::Running,
+                                None,
+                                "worker",
+                            );
+                        }
+                    }
+                }
+                "model" => {
+                    if let Some(worker) = input_str(input, &["name", "Name"]) {
+                        let model = self.active_model_for_subagent(
+                            input_str(input, &["model", "Model"]).as_deref(),
+                        );
+                        for agent in &mut self.tracked_agents {
+                            if agent.kind == AgentKind::Swarm && agent.name == worker {
+                                agent.model = model.clone();
+                            }
+                        }
+                    }
+                }
+                "kill" => {
+                    if let Some(worker) = input_str(input, &["name", "Name"]) {
+                        for agent in &mut self.tracked_agents {
+                            if agent.kind == AgentKind::Swarm
+                                && agent.name == worker
+                                && agent.status == AgentStatus::Running
+                            {
+                                agent.status = AgentStatus::Done;
+                                agent.duration_ms =
+                                    Some(agent.started_at.elapsed().as_millis() as u64);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if name_lower.ends_with("manage_subagents") {
+            let Some(action) = input_str(input, &["action", "Action"]) else {
+                return;
+            };
+            let action = action.to_ascii_lowercase();
+            if action == "kill_all" {
+                for agent in &mut self.tracked_agents {
+                    if agent.kind == AgentKind::Subagent && agent.status == AgentStatus::Running {
+                        agent.status = AgentStatus::Done;
+                        agent.duration_ms = Some(agent.started_at.elapsed().as_millis() as u64);
+                    }
+                }
+            } else if action == "kill" {
+                let ids: Vec<String> = input
+                    .and_then(|v| v.as_object())
+                    .and_then(|o| {
+                        o.get("ConversationIds")
+                            .or_else(|| o.get("conversationIds"))
+                    })
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                for agent in &mut self.tracked_agents {
+                    if agent
+                        .conversation_id
+                        .as_deref()
+                        .is_some_and(|cid| ids.iter().any(|x| x == cid))
+                        && agent.status == AgentStatus::Running
+                    {
+                        agent.status = AgentStatus::Done;
+                        agent.duration_ms = Some(agent.started_at.elapsed().as_millis() as u64);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_tracked_agent(
+        &mut self,
+        id: String,
+        kind: AgentKind,
+        name: Option<String>,
+        model: Option<String>,
+        task: Option<String>,
+        status: AgentStatus,
+        conversation_id: Option<String>,
+        fallback_name: &str,
+    ) {
+        if let Some(existing) = self.tracked_agents.iter_mut().find(|a| a.id == id) {
+            if let Some(n) = name.filter(|s| !s.is_empty()) {
+                existing.name = n;
+            }
+            if let Some(m) = model.filter(|s| !s.is_empty()) {
+                existing.model = m;
+            }
+            if let Some(t) = task.filter(|s| !s.is_empty()) {
+                existing.task = t;
+            }
+            if let Some(cid) = conversation_id {
+                existing.conversation_id = Some(cid);
+            }
+            existing.status = status;
+            if matches!(status, AgentStatus::Done | AgentStatus::Failed)
+                && existing.duration_ms.is_none()
+            {
+                existing.duration_ms = Some(existing.started_at.elapsed().as_millis() as u64);
+            } else if status == AgentStatus::Running {
+                existing.duration_ms = None;
+            }
+        } else {
+            let duration_ms =
+                matches!(status, AgentStatus::Done | AgentStatus::Failed).then_some(0);
+            self.tracked_agents.push(TrackedAgent {
+                id,
+                name: name.unwrap_or_else(|| fallback_name.to_string()),
+                kind,
+                model: model.unwrap_or_else(|| self.current_model_label()),
+                task: task.unwrap_or_default(),
+                status,
+                started_at: Instant::now(),
+                duration_ms,
+                conversation_id,
             });
         }
     }
@@ -2618,4 +3203,48 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
     } else {
         s.chars().skip(count - max_chars).collect()
     }
+}
+
+fn input_str(input: Option<&Value>, keys: &[&str]) -> Option<String> {
+    let obj = input?.as_object()?;
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(|v| v.as_str())
+            && !s.trim().is_empty()
+        {
+            return Some(s.trim().to_string());
+        }
+    }
+    None
+}
+
+fn output_mentions(tc: &ToolCallData, needle: &str) -> bool {
+    let snippet = extract_output_snippet(tc);
+    snippet.to_ascii_lowercase().contains(needle)
+}
+
+fn extract_conversation_id(tc: &ToolCallData) -> Option<String> {
+    if let Some(obj) = tc.raw_output.as_ref().and_then(|v| v.as_object()) {
+        for k in ["conversationId", "conversation_id"] {
+            if let Some(s) = obj.get(k).and_then(|v| v.as_str())
+                && !s.trim().is_empty()
+            {
+                return Some(s.trim().to_string());
+            }
+        }
+    }
+    let text = extract_output_snippet(tc);
+    for key in ["conversationId", "conversation_id"] {
+        if let Some(pos) = text.find(key) {
+            let tail = &text[pos + key.len()..];
+            let cleaned = tail.trim_start_matches(['"', '\'', ':', '=', ' ']);
+            let tok: String = cleaned
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .collect();
+            if tok.len() >= 8 {
+                return Some(tok);
+            }
+        }
+    }
+    None
 }

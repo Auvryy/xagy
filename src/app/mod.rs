@@ -6,8 +6,10 @@ pub mod commands;
 pub mod delete_sessions;
 pub mod editing;
 pub mod files;
+pub mod image_store;
 pub mod keymap;
 pub mod models;
+pub mod notify;
 pub mod panel;
 pub mod question;
 pub mod requests;
@@ -23,4 +25,4 @@ pub mod tools;
 pub mod transcript;
 pub mod vim;
 
-pub use state::{ActiveModal, AppState, Focus, SidebarTab, ToolStatus, UiAsyncEvent};
+pub use state::{ActiveModal, ActivityTab, AppState, Focus, SidebarTab, ToolStatus, UiAsyncEvent};

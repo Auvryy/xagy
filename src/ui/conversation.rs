@@ -146,6 +146,7 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
     frame.render_widget(para, inner);
 
     // Render attached images inside scroll-safe conversation slots
+    app.chat_image_preview_rects.clear();
     if app.modal == ActiveModal::None && !app.diff_inspector_open {
         for (line_start, slot) in app.transcript.images() {
             if line_start >= app.conv_scroll
@@ -170,6 +171,8 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
                     } else {
                         render_halfblock_pixels(frame.buffer_mut(), slot_rect, &slot.thumb_rgb);
                     }
+                    app.chat_image_preview_rects
+                        .push((slot.turn_idx, slot.img_idx, slot_rect));
                 }
             }
         }

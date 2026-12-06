@@ -34,9 +34,12 @@ use xagy::app::agy_settings::AgySettings;
 use xagy::app::commands::split_args;
 use xagy::app::editing;
 use xagy::app::files::full_path;
+use xagy::app::image_store::{draft_images_root, session_images_root};
+use xagy::app::models::load_agy_orchestrator_settings;
+use xagy::app::notify;
 use xagy::app::requests;
 use xagy::app::run_command::{
-    apply_start_mode, delete_unused_sessions, finish_btw, follow_cd, set_effort,
+    apply_effort, apply_start_mode, delete_unused_sessions, finish_btw, follow_cd,
 };
 use xagy::app::send::{leave_session, open_now, send_queued};
 use xagy::app::session_list::unix_seconds;
@@ -287,6 +290,8 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         app.favorites_path = None;
         app.orch_settings_path = None;
         app.usage_cache_path = None;
+        app.draft_images_dir = None;
+        app.session_images_dir = None;
         app.agy_settings = AgySettings::load(None, None);
     }
     app.kitty_graphics = !cli.snapshot && supports_kitty_graphics();
@@ -324,7 +329,11 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     } else {
         setup::check_command(&app.config.backend)?;
         app.connecting = true;
+        app.draft_images_dir = draft_images_root();
+        app.session_images_dir = session_images_root();
+        app.orch_config = load_agy_orchestrator_settings(app.orch_settings_path.as_deref());
         app.load_cached_usage();
+        app.load_draft_images();
         let (pending, rx) = PendingAcpBackend::new();
         let backend: Arc<dyn AcpBackend> = Arc::new(pending);
         let (startup_tx, startup_rx) = oneshot::channel();
@@ -504,7 +513,7 @@ async fn apply_start_options(
         }
     }
     if let Some(level) = effort {
-        set_effort(app, backend, &level).await;
+        apply_effort(app, backend, &level, false).await;
     }
     if is_new || app.start_mode.is_some() {
         apply_start_mode(app, backend).await;
@@ -726,6 +735,7 @@ async fn run_job(
                     .map(|s| s.session_id);
             }
             reconnect(app, backend, backend_rx, other).await?;
+            restore_last_model(app, backend).await;
             opened?;
         }
         Job::Login => {
@@ -968,6 +978,12 @@ async fn run_event_loop(
                     Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Release => {}
                     Some(Ok(Event::FocusGained)) => {
                         app.focused = Some(true);
+                        if app.kitty_graphics
+                            && (!app.kitty_placements.is_empty() || !last_kitty_keys.is_empty())
+                        {
+                            kitty_resized = true;
+                            dirty = true;
+                        }
                         if !app.connecting {
                             app.refresh_usage(2);
                             if app.usage_loading {
@@ -978,6 +994,9 @@ async fn run_event_loop(
                     Some(Ok(Event::FocusLost)) => app.focused = Some(false),
                     Some(Ok(Event::Key(key))) => {
                         handle_key_event(app, backend, key).await;
+                        if let Some(n) = app.notify.take() {
+                            notify::deliver(&n, &app.config.notifications, app.kitty_graphics);
+                        }
                         dirty = true;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
@@ -1025,7 +1044,7 @@ async fn run_event_loop(
                         }
                         app.usage_loading = false;
                         app.refresh_usage(0);
-                        if is_new && start_opts.model.is_none() {
+                        if start_opts.model.is_none() {
                             restore_last_model(app, backend).await;
                         }
                         let options = apply_start_options(
@@ -1070,10 +1089,8 @@ async fn run_event_loop(
                 requests::decline(backend, std::mem::take(&mut app.stale_requests)).await;
                 finish_btw(app, backend).await;
                 send_queued(app, backend).await;
-                if let Some(message) = app.notify.take() {
-                    // Bell, and a desktop notification in terminals that support it
-                    let _ = write!(io::stdout(), "\x07\x1b]9;xagy: {message}\x07");
-                    let _ = io::stdout().flush();
+                if let Some(n) = app.notify.take() {
+                    notify::deliver(&n, &app.config.notifications, app.kitty_graphics);
                 }
                 dirty = true;
             }

@@ -42,6 +42,8 @@ async fn setup_demo_app() -> (
     app.favorites_path = None;
     app.config_save_path = None;
     app.usage_cache_path = None;
+    app.draft_images_dir = None;
+    app.session_images_dir = None;
     app.apply_session_init(sess, false);
     app.session_title = "Demo session".to_string();
     app.workspace_files = vec![
@@ -1467,8 +1469,8 @@ async fn usage_modal_shows_countdown_never_overflows_and_keeps_cached_bars_while
     let mut term = Terminal::new(TestBackend::new(76, 22)).unwrap();
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let txt = buffer_to_string(&term);
-    assert!(txt.contains("Weekly Limit"));
-    assert!(txt.contains("resets in "));
+    assert!(txt.contains("Weekly Limit Remaining"));
+    assert!(txt.contains("Refreshes in "));
     assert!(txt.contains("refreshing"));
     assert!(!txt.contains("2030-12-"));
 }
@@ -3097,15 +3099,95 @@ async fn usage_shows_decimal_percentages_reversed_bars_and_refreshes_immediately
     // Opening /usage updates even if data was fetched 1s ago (demo updates to mock immediately)
     app.usage_fetched_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
     app.modal = ActiveModal::UsageModal;
-    let txt = draw(&mut app);
+    let mut term = Terminal::new(TestBackend::new(130, 38)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let txt = buffer_to_string(&term);
     assert!(txt.contains("99.64%"));
     assert!(!txt.contains("100%"));
-    // Reversed bars: remaining/filled uses ░ on the left, empty uses ━ on the right
-    assert!(txt.contains("[░░░░░░░░░░━━━━━━━━━━]  50%"));
+    // Full-width detailed █/░ bars filling up to the right inner edge (bar_w = 80 - 12 = 68)
+    assert!(txt.contains("Context Window  [██████████░░░░░░░░░░]  50%"));
+    assert!(txt.contains(&format!("[{}] 99.64%", "█".repeat(68))));
+    // Tightly fitted modal height: no extra blank rows above bottom border
+    let lines: Vec<&str> = txt.lines().collect();
+    let bot_border_y = lines
+        .iter()
+        .rposition(|l| l.contains("╰───") && l.contains("───╯"))
+        .expect("usage modal bottom border");
+    assert!(
+        lines[bot_border_y - 2].contains("Full quota available")
+            || lines[bot_border_y - 2].contains("Active rolling window")
+            || lines[bot_border_y - 2].contains("Refreshes in"),
+        "expected tight 1-row bottom padding above bottom border, got rows: {:?} / {:?}",
+        lines[bot_border_y - 2],
+        lines[bot_border_y - 1]
+    );
 
     app.usage_data.as_mut().unwrap().groups[0].buckets[1].remaining_fraction = 0.25;
-    let txt = draw(&mut app);
-    assert!(txt.contains("[░░░░░━━━━━━━━━━━━━━━]  25.00%"));
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let txt = buffer_to_string(&term);
+    assert!(txt.contains("25.00%"));
+    assert!(txt.contains(&format!("[{}{}] 25.00%", "█".repeat(17), "░".repeat(51))));
+
+    // Filled bar uses bright theme-derived color (99.64% -> bright_accent, 25.00% -> bright_warning)
+    // and tracks theme switches
+    let buf = term.backend().buffer();
+    let mut found_accent_block = None;
+    let mut found_warn_block = None;
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            if buf[(x, y)].symbol() == "█" {
+                let row_str: String = (0..buf.area.width)
+                    .map(|cx| buf[(cx, y)].symbol())
+                    .collect();
+                if row_str.contains("99.64%") && found_accent_block.is_none() {
+                    found_accent_block = Some((x, y, buf[(x, y)].fg));
+                } else if row_str.contains("25.00%") && found_warn_block.is_none() {
+                    found_warn_block = Some(buf[(x, y)].fg);
+                }
+            }
+        }
+    }
+    let (bx, by, ocean_fg) = found_accent_block.expect("expected 99.64% quota bar block cell");
+    assert_eq!(ocean_fg, app.palette.bright_accent());
+    assert_eq!(found_warn_block, Some(app.palette.bright_warning()));
+
+    // Switch to Gruvbox preset -> bar bright color follows theme
+    app.config.theme.preset = ThemePreset::Gruvbox;
+    app.reload_theme();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let gruv_fg = term.backend().buffer()[(bx, by)].fg;
+    assert_eq!(gruv_fg, app.palette.bright_accent());
+    assert_ne!(gruv_fg, ocean_fg);
+
+    // Switch to ANSI mode -> LightCyan and reset back
+    app.config.theme.mode = ThemeMode::Ansi;
+    app.reload_theme();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(
+        term.backend().buffer()[(bx, by)].fg,
+        ratatui::style::Color::LightCyan
+    );
+    app.config.theme.mode = ThemeMode::Dark;
+    app.config.theme.preset = ThemePreset::OceanBlue;
+    app.reload_theme();
+
+    // Small terminal scrolls cleanly inside /usage modal via keys and mouse wheel
+    let mut small_term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    small_term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(app.usage_max_scroll > 0);
+    press(&mut app, &backend, KeyCode::Down).await;
+    assert_eq!(app.usage_scroll, 1);
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        mouse(MouseEventKind::ScrollDown, 40, 10),
+    )
+    .await;
+    assert_eq!(app.usage_scroll, 4.min(app.usage_max_scroll));
+    handle_mouse_input(&mut app, &backend, mouse(MouseEventKind::ScrollUp, 40, 10)).await;
+    assert_eq!(app.usage_scroll, 1);
+    press(&mut app, &backend, KeyCode::Home).await;
+    assert_eq!(app.usage_scroll, 0);
 
     // Queued forced refresh triggers again once the in-flight refresh completes
     let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
@@ -3245,4 +3327,565 @@ async fn question_modal_supports_numbered_other_clicks_multiselect_and_back() {
         *answers,
         [xagy::acp::protocol::QuestionAnswer::Accept(want)]
     );
+}
+
+#[tokio::test]
+async fn remembers_recent_model_across_resume_effort_and_config_update() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_model_persist_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lm_path = dir.join("last_model.json");
+    let set_path = dir.join("settings.json");
+    app.last_model_path = Some(lm_path.clone());
+    app.orch_settings_path = Some(set_path.clone());
+
+    // Simulate /effort changing thought_level -> updates & persists current_model_id
+    command(&mut app, &backend, "/effort low").await;
+    assert_eq!(app.current_model_id.as_deref(), Some("gemini-4-neon-low"));
+    assert_eq!(
+        xagy::app::models::load_last_model_from(Some(&lm_path), Some(&set_path), &app.models)
+            .as_deref(),
+        Some("gemini-4-neon-low")
+    );
+
+    // Simulate ConfigOptionUpdate switching to another model -> saved to disk
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: app.session_id.clone().unwrap(),
+        update: SessionUpdate::ConfigOptionUpdate {
+            config_options: vec![xagy::acp::protocol::ConfigOption {
+                id: "model".to_string(),
+                category: Some("model".to_string()),
+                name: "Model".to_string(),
+                current_value: Some("claude-opus-5-5-medium".to_string()),
+                options: Vec::new(),
+            }],
+        },
+    });
+    assert_eq!(
+        app.current_model_id.as_deref(),
+        Some("claude-opus-5-5-medium")
+    );
+    assert_eq!(
+        xagy::app::models::load_last_model_from(Some(&lm_path), Some(&set_path), &app.models)
+            .as_deref(),
+        Some("claude-opus-5-5-medium")
+    );
+
+    // Resuming an existing session (where agy load_session resets to gemini-4-neon-high)
+    // must restore the saved recent model instead of staying on agy's default.
+    xagy::app::send::open_now(
+        &mut app,
+        &backend,
+        xagy::app::send::Open::Session {
+            id: "demo-session-001".to_string(),
+            cwd: "/tmp".to_string(),
+            title: "Demo".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(
+        app.current_model_id.as_deref(),
+        Some("claude-opus-5-5-medium")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clicking_files_tab_or_file_row_focuses_and_opens_diff_inspector() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: app.session_id.clone().unwrap(),
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "diff-tc-1".to_string(),
+            name: Some("edit_file".to_string()),
+            title: Some("Update src/main.rs".to_string()),
+            kind: Some("edit".to_string()),
+            status: Some("completed".to_string()),
+            args: None,
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            content: vec![ToolContentBlock::Diff {
+                path: "src/main.rs".to_string(),
+                old_text: Some("fn main() {}\n".to_string()),
+                new_text: "fn main() { println!(\"hi\"); }\n".to_string(),
+            }],
+        }),
+    });
+
+    let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.focus, Focus::Composer);
+
+    // 1. Click Files(2) tab -> focuses sidebar so Enter / d works immediately!
+    let files_tab_rect = app
+        .sidebar_tab_rects
+        .iter()
+        .find(|(t, _)| *t == SidebarTab::Files)
+        .unwrap()
+        .1;
+    click(&mut app, &backend, files_tab_rect.x + 1, files_tab_rect.y).await;
+    assert_eq!(app.sidebar_tab, SidebarTab::Files);
+    assert_eq!(app.focus, Focus::Sidebar);
+
+    // Re-render Files tab to get file row rects and test Enter opens diff & d closes it
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let files_screen = buffer_to_string(&term);
+    assert!(files_screen.contains("inspect diff"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.diff_inspector_open);
+    assert_eq!(app.diff_selected_file, 0);
+
+    // Pressing `d` closes the open diff inspector back to Sidebar
+    press(&mut app, &backend, KeyCode::Char('d')).await;
+    assert!(!app.diff_inspector_open);
+    assert_eq!(app.focus, Focus::Sidebar);
+
+    // Clicking the second file row opens its diff directly
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let second_file_rect = app.sidebar_file_rects[1].1;
+    click(
+        &mut app,
+        &backend,
+        second_file_rect.x + 2,
+        second_file_rect.y,
+    )
+    .await;
+    assert!(app.diff_inspector_open);
+    assert_eq!(app.diff_selected_file, 1);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("DIFF // src/main.rs"));
+
+    // Clicking the composer (Down + Up without drag) returns focus to Focus::Composer
+    let comp_rect = app.composer_rect;
+    click(&mut app, &backend, comp_rect.x + 2, comp_rect.y + 1).await;
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            comp_rect.x + 2,
+            comp_rect.y + 1,
+        ),
+    )
+    .await;
+    assert_eq!(app.focus, Focus::Composer);
+}
+
+#[tokio::test]
+async fn persists_composer_draft_images_and_session_chat_images() {
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_img_persist_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let draft_root = dir.join("drafts");
+    let sess_root = dir.join("sessions");
+
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.draft_images_dir = Some(draft_root.clone());
+    app.session_images_dir = Some(sess_root.clone());
+
+    let img = decode_image_attachment(1, sample_png_bytes(), None).unwrap();
+    app.composer.images.push(img);
+    app.composer.next_image_id = 2;
+    app.sync_draft_images();
+
+    // Fresh instance in the same workspace restores unsent composer image thumbnails
+    let mut restored = AppState::new(Config::default(), "/tmp".to_string());
+    restored.draft_images_dir = Some(draft_root.clone());
+    restored.load_draft_images();
+    assert_eq!(restored.composer.images.len(), 1);
+    assert_eq!(restored.composer.next_image_id, 2);
+
+    // Explicit removal (Alt+X) removes from composer and disk
+    handle_key_event(
+        &mut restored,
+        &backend,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+    )
+    .await;
+    assert!(restored.composer.images.is_empty());
+    assert!(xagy::app::image_store::load_draft_images(Some(&draft_root), "/tmp").is_empty());
+
+    // Sending an image saves it for the session and restores it on /resume even if ACP
+    // replays only text history without image attachments.
+    app.turns.clear();
+    app.prompt_count = 0;
+    app.composer.insert_str("inspect screenshot");
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.composer.images.is_empty());
+    assert!(
+        !xagy::app::image_store::load_session_images(Some(&sess_root), "demo-session-001")
+            .is_empty()
+    );
+
+    // Finish active streaming turn before simulating session reload/resume
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: "demo-session-001".to_string(),
+        result: Ok(xagy::acp::protocol::PromptResult {
+            stop_reason: Some("end_turn".to_string()),
+            usage: None,
+        }),
+    });
+
+    // Reload clean session state (simulates restart / /resume) and replay text chunk
+    let fresh_init = backend
+        .new_session("/tmp")
+        .await
+        .map(|mut s| {
+            s.session_id = "demo-session-001".to_string();
+            s
+        })
+        .unwrap();
+    app.apply_session_init(fresh_init, true);
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: "demo-session-001".to_string(),
+        update: SessionUpdate::UserMessageChunk {
+            content: xagy::acp::protocol::TextChunk {
+                text: "inspect screenshot".to_string(),
+                ..Default::default()
+            },
+        },
+    });
+    match app.turns.last() {
+        Some(Turn::User { images, .. }) => assert_eq!(images.len(), 1),
+        other => panic!("expected User turn with restored image, got {other:?}"),
+    }
+
+    // Clicking the restored chat image opens read-only ImagePreview without [× Remove]
+    let mut term = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let (_, _, chat_img_rect) = app.chat_image_preview_rects[0];
+    click(&mut app, &backend, chat_img_rect.x + 1, chat_img_rect.y + 1).await;
+    assert_eq!(app.modal, ActiveModal::ImagePreview);
+    assert!(app.preview_chat_image.is_some());
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let preview_txt = buffer_to_string(&term);
+    assert!(preview_txt.contains("sent in chat"));
+    assert!(app.preview_remove_rect.is_none());
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert!(app.preview_chat_image.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn notifications_distinguish_done_reply_question_permission_and_error() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let sid = app.session_id.clone().unwrap();
+
+    // Unfocused mode skips when terminal has focus and notifies when unfocused
+    app.focused = Some(true);
+    app.push_user_turn("p1".to_string());
+    app.begin_prompt();
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::AgentMessageChunk {
+            content: xagy::acp::protocol::TextChunk {
+                text: "Finished indexing files.".to_string(),
+                ..Default::default()
+            },
+        },
+    });
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: sid.clone(),
+        result: Ok(xagy::acp::protocol::PromptResult {
+            stop_reason: Some("end_turn".to_string()),
+            usage: None,
+        }),
+    });
+    assert!(app.notify.is_none());
+
+    app.focused = Some(false);
+    app.push_user_turn("p2".to_string());
+    app.begin_prompt();
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::AgentMessageChunk {
+            content: xagy::acp::protocol::TextChunk {
+                text: "Updated config and tests pass.".to_string(),
+                ..Default::default()
+            },
+        },
+    });
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: sid.clone(),
+        result: Ok(xagy::acp::protocol::PromptResult {
+            stop_reason: Some("end_turn".to_string()),
+            usage: None,
+        }),
+    });
+    let n_done = app.notify.take().unwrap();
+    assert_eq!(n_done.kind, xagy::app::notify::NotificationKind::Done);
+    assert_eq!(n_done.title, "xagy (tmp) — Done");
+    assert!(!n_done.title.contains('·'));
+    assert!(n_done.body.contains("Updated config"));
+
+    // Always mode notifies even when focused; trailing question classifies as Reply
+    app.focused = Some(true);
+    app.config.notifications.when = xagy::config::NotificationWhen::Always;
+    app.push_user_turn("p3".to_string());
+    app.begin_prompt();
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::AgentMessageChunk {
+            content: xagy::acp::protocol::TextChunk {
+                text: "Should I apply this migration now?".to_string(),
+                ..Default::default()
+            },
+        },
+    });
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: sid.clone(),
+        result: Ok(xagy::acp::protocol::PromptResult {
+            stop_reason: Some("end_turn".to_string()),
+            usage: None,
+        }),
+    });
+    let n_reply = app.notify.take().unwrap();
+    assert_eq!(n_reply.kind, xagy::app::notify::NotificationKind::Reply);
+    assert!(n_reply.title.contains("Waiting for reply"));
+
+    // QuestionAsked -> NotificationKind::Question
+    let q = xagy::acp::protocol::QuestionRequest::parse(
+        json!("q-notif"),
+        &json!({
+            "mode": "form",
+            "message": "The agent has a question.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "title": "Select deployment environment",
+                        "oneOf": [{ "const": "prod", "title": "Production" }]
+                    }
+                }
+            }
+        }),
+    )
+    .unwrap();
+    app.handle_backend_event(BackendEvent::QuestionAsked(q));
+    let n_q = app.notify.take().unwrap();
+    assert_eq!(n_q.kind, xagy::app::notify::NotificationKind::Question);
+    assert!(n_q.body.contains("Select deployment environment"));
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // PermissionRequested -> NotificationKind::Permission
+    app.handle_backend_event(BackendEvent::PermissionRequested(
+        xagy::acp::protocol::PermissionRequest {
+            rpc_id: json!("p-notif"),
+            session_id: sid.clone(),
+            tool_call: Some(ToolCallData {
+                tool_call_id: "perm-1".to_string(),
+                name: Some("run_shell".to_string()),
+                title: Some("cargo test".to_string()),
+                kind: Some("execute".to_string()),
+                raw_input: Some(json!({ "command": "cargo test" })),
+                ..Default::default()
+            }),
+            options: vec![xagy::acp::protocol::PermissionOption {
+                option_id: "allow".to_string(),
+                name: "Allow once".to_string(),
+                kind: "allow_once".to_string(),
+            }],
+        },
+    ));
+    let n_perm = app.notify.take().unwrap();
+    assert_eq!(n_perm.kind, xagy::app::notify::NotificationKind::Permission);
+    assert!(n_perm.body.contains("cargo test"));
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // Prompt error -> NotificationKind::Error
+    app.begin_prompt();
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: sid,
+        result: Err("backend timed out".to_string()),
+    });
+    let n_err = app.notify.take().unwrap();
+    assert_eq!(n_err.kind, xagy::app::notify::NotificationKind::Error);
+    assert!(n_err.body.contains("backend timed out"));
+
+    // /settings exposes Notifications section, persists config changes, and Test notification works
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_notif_settings_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg_path = dir.join("config.toml");
+    app.config_save_path = Some(cfg_path.clone());
+    command(&mut app, &backend, "/settings").await;
+    let screen = draw(&mut app);
+    assert!(screen.contains("Notifications"));
+    assert!(screen.contains("Delivery"));
+    assert!(screen.contains("Notify when"));
+    assert!(screen.contains("Test notification"));
+
+    // Navigate to notif_mode and change Auto -> Desktop, then run Test notification
+    let mode_idx = app
+        .panel
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .position(|r| r.id == "notif_mode")
+        .unwrap();
+    app.panel.as_mut().unwrap().selected = mode_idx;
+    press(&mut app, &backend, KeyCode::Right).await;
+    assert_eq!(
+        Config::load_from(&cfg_path).unwrap().notifications.mode,
+        xagy::config::NotificationMode::Desktop
+    );
+    let test_idx = app
+        .panel
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .position(|r| r.id == "notif_test")
+        .unwrap();
+    app.panel.as_mut().unwrap().selected = test_idx;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.notify.take().is_some());
+
+    // Explicit agy notifications = false suppresses regular notifications
+    app.agy_settings
+        .values
+        .insert("notifications".to_string(), json!(false));
+    app.queue_notification(
+        xagy::app::notify::NotificationKind::Done,
+        "should be suppressed".to_string(),
+    );
+    assert!(app.notify.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn live_activity_agents_tab_shows_orchestrator_subagents_swarm_and_btw() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let sid = app.session_id.clone().unwrap();
+
+    // Configure Orchestrator + Planner/Executor models
+    app.models.push(xagy::acp::protocol::ModelInfo {
+        model_id: "gemini-pro-orchestrator-neon".to_string(),
+        name: "Orchestrator (Neon)".to_string(),
+    });
+    app.current_model_id = Some("gemini-pro-orchestrator-neon".to_string());
+    app.orch_config = xagy::app::models::OrchestratorConfig {
+        planner: xagy::app::models::ModelChoice {
+            family: "Gemini 4 Neon".to_string(),
+            effort: "Medium".to_string(),
+        },
+        executor: xagy::app::models::ModelChoice {
+            family: "Gemini 4 Hydrogen".to_string(),
+            effort: "Low".to_string(),
+        },
+    };
+
+    let mut term = Terminal::new(TestBackend::new(140, 44)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let agents_tab = app
+        .activity_tab_rects
+        .iter()
+        .find(|(t, _)| *t == xagy::app::ActivityTab::Agents)
+        .unwrap()
+        .1;
+
+    // Click Agents tab -> displays Main + Orchestrator Planner/Executor
+    click(&mut app, &backend, agents_tab.x + 1, agents_tab.y).await;
+    assert_eq!(app.activity_tab, xagy::app::ActivityTab::Agents);
+
+    app.begin_prompt();
+    assert_eq!(
+        app.orchestrator_phase,
+        xagy::app::state::OrchestratorPhase::Planning
+    );
+
+    // Transition to Executing phase + invoke subagent + spawn swarm worker + add /btw
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "exit-plan-1".to_string(),
+            name: Some("exit_plan_mode".to_string()),
+            title: Some("exit_plan_mode".to_string()),
+            kind: Some("other".to_string()),
+            status: Some("completed".to_string()),
+            ..Default::default()
+        }),
+    });
+    assert_eq!(
+        app.orchestrator_phase,
+        xagy::app::state::OrchestratorPhase::Executing
+    );
+
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "sub-1".to_string(),
+            name: Some("invoke_subagent".to_string()),
+            title: Some("Researcher".to_string()),
+            kind: Some("other".to_string()),
+            status: Some("in_progress".to_string()),
+            raw_input: Some(json!({
+                "Role": "Codebase Researcher",
+                "Model": "flash",
+                "Prompt": "Inspect sidebar rendering"
+            })),
+            ..Default::default()
+        }),
+    });
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "swarm-1".to_string(),
+            name: Some("swarm".to_string()),
+            title: Some("swarm add".to_string()),
+            kind: Some("other".to_string()),
+            status: Some("completed".to_string()),
+            raw_input: Some(json!({
+                "action": "add",
+                "name": "worker",
+                "brief": "Add unit tests"
+            })),
+            ..Default::default()
+        }),
+    });
+    app.btw = Some(xagy::app::state::Btw {
+        session_id: "btw-1".to_string(),
+        model: "Claude Opus 5.5 (Medium)".to_string(),
+        question: "Does it compile?".to_string(),
+        answer: String::new(),
+        done: false,
+    });
+
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let txt = buffer_to_string(&term);
+    assert!(txt.contains("Agents(4)"));
+    assert!(txt.contains("Orchestrator (Neon)"));
+    assert!(txt.contains("Planner: Gemini 4 Neon (Medium)"));
+    assert!(txt.contains("Executor: Gemini 4 Hydrogen (Low)"));
+    assert!(txt.contains("Codebase Researcher · Flash"));
+    assert!(txt.contains("worker · Gemini 4 Hydrogen (Low)"));
+    assert!(txt.contains("/btw · Claude Opus 5.5 (Medium)"));
+
+    // Keyboard `a` when focused on Sidebar toggles Activity <-> Agents
+    app.focus = Focus::Sidebar;
+    press(&mut app, &backend, KeyCode::Char('a')).await;
+    assert_eq!(app.activity_tab, xagy::app::ActivityTab::Activity);
+    press(&mut app, &backend, KeyCode::Char('a')).await;
+    assert_eq!(app.activity_tab, xagy::app::ActivityTab::Agents);
 }

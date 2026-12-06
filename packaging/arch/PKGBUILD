@@ -1,6 +1,6 @@
 # Maintainer: Auvryy <https://github.com/Auvryy>
 pkgname=xagy
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc="Alternative TUI for Antigravity CLI (agy) with side panels, a diff view, themes and vim mode"
 arch=('x86_64' 'aarch64')
@@ -37,6 +37,7 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 assets/icon.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/$pkgname.png"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"

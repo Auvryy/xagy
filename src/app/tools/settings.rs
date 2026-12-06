@@ -81,6 +81,42 @@ fn panel(app: &AppState) -> Panel {
     ] {
         rows.push(Row::new(id, text).detail(value).help(help));
     }
+    rows.push(Row::heading("Notifications"));
+    let notif = &app.config.notifications;
+    for (id, text, value, help) in [
+        (
+            "notif_mode",
+            "Delivery",
+            notif.mode.label(),
+            "auto (desktop/terminal), desktop, terminal, bell, or off",
+        ),
+        (
+            "notif_when",
+            "Notify when",
+            notif.when.label(),
+            "Only when the terminal is unfocused, or always",
+        ),
+        (
+            "notif_preview",
+            "Message preview",
+            on_off(notif.preview),
+            "Include what agy finished or asked in the notification",
+        ),
+        (
+            "notif_bell",
+            "Terminal bell",
+            on_off(notif.bell),
+            "Ring the terminal bell alongside notifications",
+        ),
+        (
+            "notif_test",
+            "Test notification",
+            "Enter to send",
+            "Send a sample notification right now",
+        ),
+    ] {
+        rows.push(Row::new(id, text).detail(value).help(help));
+    }
     let mut panel = Panel::new(Tool::Settings, "Settings")
         .button("←→ change", key(KeyCode::Right))
         .button("/ search", letter('/'))
@@ -138,6 +174,27 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: Option<&str>) -> bool {
         }
         Some("thinking") => app.toggle_all_thinking(),
         Some("vim") => app.toggle_vim_mode(),
+        Some("notif_mode") => {
+            app.config.notifications.mode = app.config.notifications.mode.step(forward);
+            app.save_config();
+        }
+        Some("notif_when") => {
+            app.config.notifications.when = app.config.notifications.when.toggle();
+            app.save_config();
+        }
+        Some("notif_preview") => {
+            app.config.notifications.preview = !app.config.notifications.preview;
+            app.save_config();
+        }
+        Some("notif_bell") => {
+            app.config.notifications.bell = !app.config.notifications.bell;
+            app.save_config();
+        }
+        Some("notif_test") => {
+            app.send_test_notification();
+            app.set_toast("Sent test notification");
+            return true;
+        }
         Some(id) => {
             let Some(spec) = find(app, id) else {
                 return false;

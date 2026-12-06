@@ -251,7 +251,7 @@ impl Writer<'_> {
                     ])
                     .into(),
                 );
-                for img in images {
+                for (img_idx, img) in images.iter().enumerate() {
                     let name = format!("🖼 Img #{} ({}×{})", img.id, img.width, img.height);
                     let style = Style::default()
                         .fg(p.accent_secondary)
@@ -261,6 +261,8 @@ impl Writer<'_> {
                             .into(),
                     );
                     part.images.push(ConvImageSlot {
+                        turn_idx: i,
+                        img_idx,
                         line_start: lines.len(),
                         line_height: 6,
                         image_id: img.id,

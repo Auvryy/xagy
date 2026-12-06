@@ -6,7 +6,7 @@ use ratatui::style::Color;
 use serde_json::Value;
 
 use crate::config::{ThemeConfig, ThemeMode, ThemePreset, WatcherSource};
-use crate::theme::contrast::{ensure_contrast, parse_hex_rgb, rgb};
+use crate::theme::contrast::{ensure_contrast, lerp_rgb, parse_hex_rgb, rgb};
 
 pub type RgbTuple = (u8, u8, u8);
 
@@ -259,6 +259,37 @@ impl ThemePalette {
         base.diff_hunk_fg = rgb(clamped_secondary);
         base
     }
+
+    /// Bright theme-derived accent color used for quota bars and high-visibility highlights.
+    pub fn bright_accent(&self) -> Color {
+        if self.is_ansi {
+            return Color::LightCyan;
+        }
+        let lifted = lerp_rgb(self.accent_primary_rgb, (255, 255, 255), 0.28);
+        rgb(ensure_contrast(lifted, self.bg_panel_rgb, 8.5))
+    }
+
+    pub fn bright_warning(&self) -> Color {
+        if self.is_ansi {
+            return Color::LightYellow;
+        }
+        rgb(lerp_rgb((248, 218, 136), (255, 255, 255), 0.18))
+    }
+
+    pub fn bright_error(&self) -> Color {
+        if self.is_ansi {
+            return Color::LightRed;
+        }
+        rgb(lerp_rgb((252, 134, 134), (255, 255, 255), 0.16))
+    }
+
+    pub fn bar_empty(&self) -> Color {
+        if self.is_ansi {
+            Color::DarkGray
+        } else {
+            self.border
+        }
+    }
 }
 
 pub fn extract_accents(source: WatcherSource, raw: &str) -> Option<(RgbTuple, RgbTuple)> {
@@ -470,5 +501,13 @@ mod tests {
         let (p2, s2) = extract_accents(WatcherSource::Matugen, scss).unwrap();
         assert_eq!(p2, (0xa8, 0xc7, 0xfa));
         assert_eq!(s2, (0xa8, 0xc7, 0xfa));
+    }
+
+    #[test]
+    fn bright_accent_tracks_theme_preset_and_ansi_mode() {
+        assert_eq!(ThemePalette::ansi().bright_accent(), Color::LightCyan);
+        let ocean = ThemePalette::from_preset(ThemePreset::OceanBlue, true).bright_accent();
+        let gruvbox = ThemePalette::from_preset(ThemePreset::Gruvbox, true).bright_accent();
+        assert_ne!(ocean, gruvbox);
     }
 }

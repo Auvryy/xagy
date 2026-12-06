@@ -67,9 +67,11 @@ pub async fn execute(
         "voice" => voice::toggle(app, backend).await,
         "model" => match split_model(app, arg) {
             Some((model, text)) => {
+                let images = std::mem::take(&mut app.composer.images);
+                app.sync_draft_images();
                 let prompt = Prompt {
                     text,
-                    images: std::mem::take(&mut app.composer.images),
+                    images,
                     model: Some(model),
                 };
                 send_or_hold(app, backend, prompt).await;
@@ -219,6 +221,15 @@ async fn open_mode(app: &mut AppState, backend: &Arc<dyn AcpBackend>, arg: &str)
 }
 
 pub async fn set_effort(app: &mut AppState, backend: &Arc<dyn AcpBackend>, level: &str) {
+    apply_effort(app, backend, level, true).await;
+}
+
+pub async fn apply_effort(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    level: &str,
+    persist: bool,
+) {
     if level.is_empty() {
         app.open_model_picker("");
         return;
@@ -248,7 +259,39 @@ pub async fn set_effort(app: &mut AppState, backend: &Arc<dyn AcpBackend>, level
         .set_config_option(&sid, &option.id, &choice.value)
         .await
     {
-        Ok(()) => app.set_toast(format!("Thinking level: {}", choice.name)),
+        Ok(()) => {
+            // Update local thought_level & current_model_id if a matching `<base>-<value>` model exists.
+            if let Some(opt) = app.config_options.iter_mut().find(|o| o.id == option.id) {
+                opt.current_value = Some(choice.value.clone());
+            }
+            let base = app
+                .config_options
+                .iter()
+                .find(|o| o.id == "model")
+                .and_then(|o| o.current_value.as_deref())
+                .map(str::to_string)
+                .or_else(|| {
+                    app.current_model_id
+                        .as_deref()
+                        .and_then(|id| id.rsplit_once('-').map(|(b, _)| b.to_string()))
+                });
+            if let Some(base) = base {
+                let candidate = format!("{base}-{}", choice.value);
+                if let Some(found) = app
+                    .models
+                    .iter()
+                    .find(|m| m.model_id.eq_ignore_ascii_case(&candidate))
+                    .map(|m| m.model_id.clone())
+                    && app.current_model_id.as_deref() != Some(found.as_str())
+                {
+                    app.current_model_id = Some(found);
+                    if persist && app.model_back.is_none() {
+                        app.save_current_model();
+                    }
+                }
+            }
+            app.set_toast(format!("Thinking level: {}", choice.name));
+        }
         Err(e) => report_error(app, "Could not change it", &e),
     }
 }
@@ -316,6 +359,7 @@ async fn btw(app: &mut AppState, backend: &Arc<dyn AcpBackend>, question: &str) 
     }
     app.btw = Some(Btw {
         session_id: side.clone(),
+        model: app.current_model_label(),
         question: question.to_string(),
         answer: String::new(),
         done: false,

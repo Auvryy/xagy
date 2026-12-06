@@ -73,6 +73,19 @@ impl ModelChoice {
         let variants = family.into_iter().flat_map(|f| &f.variants);
         variants.map(|v| v.label.clone()).collect()
     }
+
+    pub fn display_label(&self) -> Option<String> {
+        if self.family.is_empty() {
+            return None;
+        }
+        Some(
+            if self.effort.is_empty() || self.effort.eq_ignore_ascii_case("default") {
+                self.family.clone()
+            } else {
+                format!("{} ({})", self.family, self.effort)
+            },
+        )
+    }
 }
 
 pub fn agy_settings_path() -> Option<PathBuf> {
@@ -90,6 +103,11 @@ pub fn save_last_model_to(
     model_id: &str,
     model_name: &str,
 ) -> std::io::Result<()> {
+    // Write agy settings first so xagy's own file stays at least as recent, while later external
+    // switches made directly in agy make settings_path strictly newer.
+    if let Some(sp) = settings_path {
+        write_settings(sp, &[("model", serde_json::json!(model_name))])?;
+    }
     if let Some(p) = last_model_path {
         let text = serde_json::to_string_pretty(&serde_json::json!({
             "model_id": model_id,
@@ -97,10 +115,37 @@ pub fn save_last_model_to(
         }))?;
         write_file(p, &text)?;
     }
-    if let Some(sp) = settings_path {
-        write_settings(sp, &[("model", serde_json::json!(model_name))])?;
-    }
     Ok(())
+}
+
+fn file_modified_time(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn load_model_from_last_file(path: &std::path::Path, models: &[ModelInfo]) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if let Some(id) = val.get("model_id").and_then(|v| v.as_str())
+        && let Some(found) = models.iter().find(|m| m.model_id == id)
+    {
+        return Some(found.model_id.clone());
+    }
+    if let Some(name) = val.get("model_name").and_then(|v| v.as_str())
+        && let Some(found) = models.iter().find(|m| m.name.eq_ignore_ascii_case(name))
+    {
+        return Some(found.model_id.clone());
+    }
+    None
+}
+
+fn load_model_from_settings_file(path: &std::path::Path, models: &[ModelInfo]) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let mname = val.get("model").and_then(|v| v.as_str())?;
+    models
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(mname) || m.model_id == mname)
+        .map(|m| m.model_id.clone())
 }
 
 pub fn load_last_model_from(
@@ -111,32 +156,21 @@ pub fn load_last_model_from(
     if models.is_empty() {
         return None;
     }
-    if let Some(p) = last_model_path
-        && let Ok(raw) = std::fs::read_to_string(p)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        if let Some(id) = val.get("model_id").and_then(|v| v.as_str())
-            && let Some(found) = models.iter().find(|m| m.model_id == id)
-        {
-            return Some(found.model_id.clone());
-        }
-        if let Some(name) = val.get("model_name").and_then(|v| v.as_str())
-            && let Some(found) = models.iter().find(|m| m.name.eq_ignore_ascii_case(name))
-        {
-            return Some(found.model_id.clone());
-        }
+    let prefer_settings = match (
+        last_model_path.and_then(file_modified_time),
+        settings_path.and_then(file_modified_time),
+    ) {
+        (Some(lm_t), Some(sp_t)) => sp_t > lm_t,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let from_last = || last_model_path.and_then(|p| load_model_from_last_file(p, models));
+    let from_settings = || settings_path.and_then(|p| load_model_from_settings_file(p, models));
+    if prefer_settings {
+        from_settings().or_else(from_last)
+    } else {
+        from_last().or_else(from_settings)
     }
-    if let Some(sp) = settings_path
-        && let Ok(raw) = std::fs::read_to_string(sp)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(mname) = val.get("model").and_then(|v| v.as_str())
-        && let Some(found) = models
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(mname) || m.model_id == mname)
-    {
-        return Some(found.model_id.clone());
-    }
-    None
 }
 
 pub fn load_agy_orchestrator_settings(path: Option<&std::path::Path>) -> OrchestratorConfig {
@@ -536,6 +570,32 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&set_path).unwrap()).unwrap();
         assert_eq!(saved["keepKey"], true);
         assert_eq!(saved["model"], "Claude Opus 5.5 (Medium)");
+
+        // External agy change (newer settings.json) wins over older last_model.json
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_settings(
+            &set_path,
+            &[("model", serde_json::json!("Gemini 4 Neon (High)"))],
+        )
+        .unwrap();
+        assert_eq!(
+            load_last_model_from(Some(&lm_path), Some(&set_path), &models).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+
+        // Subsequent save from xagy updates last_model.json and wins again
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        save_last_model_to(
+            Some(&lm_path),
+            Some(&set_path),
+            "claude-opus-5-5-medium",
+            "Claude Opus 5.5 (Medium)",
+        )
+        .unwrap();
+        assert_eq!(
+            load_last_model_from(Some(&lm_path), Some(&set_path), &models).as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
 
         // Fallback via settings.json when last_model.json is absent
         let _ = std::fs::remove_file(&lm_path);

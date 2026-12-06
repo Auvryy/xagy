@@ -13,8 +13,8 @@ use crate::app::run_command;
 use crate::app::send::{Open, Prompt, open_or_ask, send_or_hold};
 use crate::app::session_list::{load_favorites, unix_seconds};
 use crate::app::state::{
-    ActiveModal, AppState, Focus, Job, PopupState, SidebarTab, TextSelection, ThemeCategory,
-    ThemePickerPane,
+    ActiveModal, ActivityTab, AppState, Focus, Job, PopupState, SidebarTab, TextSelection,
+    ThemeCategory, ThemePickerPane,
 };
 use crate::app::tools::{keybindings, rename, settings, voice};
 use crate::app::vim::{self, VimAction, VimMode};
@@ -182,7 +182,9 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             KeyCode::Char('p') => {
                 if app.modal == ActiveModal::ImagePreview {
                     app.modal = ActiveModal::None;
+                    app.preview_chat_image = None;
                 } else if !app.composer.images.is_empty() {
+                    app.preview_chat_image = None;
                     app.image_preview_idx = app.composer.images.len() - 1;
                     app.modal = ActiveModal::ImagePreview;
                 } else {
@@ -194,14 +196,16 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 if shift {
                     if !app.composer.images.is_empty() {
                         app.composer.images.clear();
+                        app.sync_draft_images();
                         app.set_toast("Cleared all attached images");
                     }
-                    if app.modal == ActiveModal::ImagePreview {
+                    if app.modal == ActiveModal::ImagePreview && app.preview_chat_image.is_none() {
                         app.modal = ActiveModal::None;
                     }
                 } else if app.modal == ActiveModal::ImagePreview {
                     remove_previewed_image(app);
                 } else if let Some(img) = app.composer.images.pop() {
+                    app.sync_draft_images();
                     app.set_toast(format!("Removed Img #{}", img.id));
                 }
                 return;
@@ -248,6 +252,20 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => app.modal = ActiveModal::None,
                 KeyCode::Char('r') => app.refresh_usage(0),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.usage_scroll = app.usage_scroll.saturating_add(1).min(app.usage_max_scroll);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.usage_scroll = app.usage_scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    app.usage_scroll = app.usage_scroll.saturating_add(8).min(app.usage_max_scroll);
+                }
+                KeyCode::PageUp => {
+                    app.usage_scroll = app.usage_scroll.saturating_sub(8);
+                }
+                KeyCode::Home | KeyCode::Char('g') => app.usage_scroll = 0,
+                KeyCode::End | KeyCode::Char('G') => app.usage_scroll = app.usage_max_scroll,
                 _ => {}
             }
             return;
@@ -346,7 +364,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     // 4. Diff Inspector focus
     if app.diff_inspector_open && app.focus == Focus::DiffInspector {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Esc | KeyCode::Char('q' | 'd') => {
                 app.diff_inspector_open = false;
                 app.focus = if app.sidebar_rect.is_some() && app.show_inspector {
                     Focus::Sidebar
@@ -420,6 +438,13 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         KeyCode::Char('3') if app.focus == Focus::Sidebar => {
             app.sidebar_tab = SidebarTab::Files;
             app.sidebar_selected = 0;
+        }
+        KeyCode::Char('a') if app.focus == Focus::Sidebar => {
+            app.show_activity = true;
+            app.activity_tab = match app.activity_tab {
+                ActivityTab::Activity => ActivityTab::Agents,
+                ActivityTab::Agents => ActivityTab::Activity,
+            };
         }
         KeyCode::Char('m') => {
             app.open_model_picker("");
@@ -768,6 +793,7 @@ async fn handle_composer_key(
         && !app.composer.has_text()
         && let Some(img) = app.composer.images.pop()
     {
+        app.sync_draft_images();
         app.set_toast(format!("Removed Img #{}", img.id));
         return;
     }
@@ -953,6 +979,7 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         app.composer.history.push(trimmed.clone());
     }
     app.composer.clear();
+    app.sync_draft_images();
     let prompt = Prompt {
         text: trimmed,
         images,
@@ -1449,7 +1476,7 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 return;
             }
             ActiveModal::Confirm | ActiveModal::DeleteSessions => return,
-            ActiveModal::UsageModal | ActiveModal::ImagePreview => return,
+            ActiveModal::ImagePreview => return,
             _ => {}
         }
     }
@@ -1468,6 +1495,9 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             }
             ActiveModal::ThemePicker => {
                 step_theme_picker(app, false);
+            }
+            ActiveModal::UsageModal => {
+                app.usage_scroll = app.usage_scroll.saturating_sub(3);
             }
             ActiveModal::InfoModal => {
                 app.info_modal_scroll = app.info_modal_scroll.saturating_sub(3);
@@ -1496,6 +1526,9 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             ActiveModal::ThemePicker => {
                 step_theme_picker(app, true);
             }
+            ActiveModal::UsageModal => {
+                app.usage_scroll = (app.usage_scroll + 3).min(app.usage_max_scroll);
+            }
             ActiveModal::InfoModal => {
                 app.info_modal_scroll = app
                     .info_modal_scroll
@@ -1511,12 +1544,13 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 mx >= r.x && mx < r.x + r.width && my >= r.y && my < r.y + r.height
             };
             if app.modal == ActiveModal::ImagePreview {
-                if app.preview_remove_rect.is_some_and(hit) {
+                if app.preview_chat_image.is_none() && app.preview_remove_rect.is_some_and(hit) {
                     remove_previewed_image(app);
                 } else if app.preview_close_rect.is_some_and(hit)
                     || !app.preview_modal_rect.is_some_and(hit)
                 {
                     app.modal = ActiveModal::None;
+                    app.preview_chat_image = None;
                 }
                 return;
             }
@@ -1621,18 +1655,53 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             }
             if let Some(&(img_id, _)) = app.image_remove_rects.iter().find(|(_, r)| hit(*r)) {
                 app.composer.images.retain(|img| img.id != img_id);
+                app.sync_draft_images();
                 app.set_toast(format!("Removed Img #{img_id}"));
                 return;
             }
             if let Some(&(idx, _)) = app.image_preview_rects.iter().find(|(_, r)| hit(*r)) {
+                app.preview_chat_image = None;
                 app.image_preview_idx = idx;
                 app.modal = ActiveModal::ImagePreview;
                 return;
             }
+            if let Some(&(turn_idx, img_idx, _)) = app
+                .chat_image_preview_rects
+                .iter()
+                .find(|(_, _, r)| hit(*r))
+            {
+                app.preview_chat_image = Some((turn_idx, img_idx));
+                app.modal = ActiveModal::ImagePreview;
+                return;
+            }
             if let Some(&(tab, _)) = app.sidebar_tab_rects.iter().find(|(_, r)| hit(*r)) {
+                app.focus = Focus::Sidebar;
                 app.sidebar_tab = tab;
                 app.sidebar_selected = 0;
                 app.sidebar_scroll = 0;
+                return;
+            }
+            if let Some(&(file_idx, _)) = app.sidebar_file_rects.iter().find(|(_, r)| hit(*r)) {
+                app.focus = Focus::Sidebar;
+                app.sidebar_tab = SidebarTab::Files;
+                app.sidebar_selected = file_idx;
+                open_diff_inspector(app);
+                return;
+            }
+            if app.sidebar_diff_hint_rect.is_some_and(hit) {
+                app.focus = Focus::Sidebar;
+                app.sidebar_tab = SidebarTab::Files;
+                open_diff_inspector(app);
+                return;
+            }
+            if let Some(&(tool_idx, _)) = app.sidebar_tool_rects.iter().find(|(_, r)| hit(*r)) {
+                app.focus = Focus::Sidebar;
+                app.sidebar_tab = SidebarTab::Tools;
+                app.sidebar_selected = tool_idx;
+                return;
+            }
+            if let Some(&(tab, _)) = app.activity_tab_rects.iter().find(|(_, r)| hit(*r)) {
+                app.activity_tab = tab;
                 return;
             }
             app.selection = Some(TextSelection {
@@ -1665,6 +1734,10 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                         app.set_toast(format!("Copied {chars} chars"));
                         app.selection = Some(sel);
                     }
+                } else if app.modal == ActiveModal::None
+                    && app.composer_rect.contains((mouse.column, mouse.row).into())
+                {
+                    app.focus = Focus::Composer;
                 }
             }
         }
@@ -1747,6 +1820,7 @@ fn paste_image_from_clipboard(app: &mut AppState) {
             );
             let msg = keymap::with_current_keys(&app.config.keys, &msg);
             app.composer.images.push(img);
+            app.sync_draft_images();
             app.set_toast(msg);
         }
         Err(e) => {
@@ -1756,6 +1830,9 @@ fn paste_image_from_clipboard(app: &mut AppState) {
 }
 
 fn remove_previewed_image(app: &mut AppState) {
+    if app.preview_chat_image.is_some() {
+        return;
+    }
     let total = app.composer.images.len();
     if total == 0 {
         app.modal = ActiveModal::None;
@@ -1763,6 +1840,7 @@ fn remove_previewed_image(app: &mut AppState) {
     }
     let idx = app.image_preview_idx.min(total - 1);
     let removed = app.composer.images.remove(idx);
+    app.sync_draft_images();
     app.set_toast(format!("Removed Img #{}", removed.id));
     if app.composer.images.is_empty() {
         app.modal = ActiveModal::None;
@@ -1772,10 +1850,35 @@ fn remove_previewed_image(app: &mut AppState) {
 }
 
 fn handle_image_preview_key(app: &mut AppState, key: KeyEvent) {
+    if let Some((ti, ii)) = app.preview_chat_image {
+        let count = app
+            .turns
+            .get(ti)
+            .and_then(|t| match t {
+                crate::app::state::Turn::User { images, .. } => Some(images.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'Q' | ' ') | KeyCode::Enter => {
+                app.modal = ActiveModal::None;
+                app.preview_chat_image = None;
+            }
+            KeyCode::Left | KeyCode::Char('h') if count > 0 => {
+                app.preview_chat_image = Some((ti, (ii + count - 1) % count));
+            }
+            KeyCode::Right | KeyCode::Char('l') if count > 0 => {
+                app.preview_chat_image = Some((ti, (ii + 1) % count));
+            }
+            _ => {}
+        }
+        return;
+    }
     let total = app.composer.images.len();
     match key.code {
         KeyCode::Esc | KeyCode::Char('q' | 'Q' | ' ') | KeyCode::Enter => {
             app.modal = ActiveModal::None;
+            app.preview_chat_image = None;
         }
         KeyCode::Left | KeyCode::Char('h') if total > 0 => {
             app.image_preview_idx = (app.image_preview_idx + total - 1) % total;
@@ -1813,6 +1916,7 @@ pub async fn restore_last_model(app: &mut AppState, backend: &Arc<dyn AcpBackend
 }
 
 pub(super) fn open_usage_modal(app: &mut AppState) {
+    app.usage_scroll = 0;
     app.modal = ActiveModal::UsageModal;
     app.refresh_usage(0);
 }

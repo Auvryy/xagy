@@ -314,12 +314,119 @@ impl Default for UiConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationMode {
+    #[default]
+    Auto,
+    Desktop,
+    Terminal,
+    Bell,
+    Off,
+}
+
+impl NotificationMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Desktop => "desktop",
+            Self::Terminal => "terminal",
+            Self::Bell => "bell",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn step(self, forward: bool) -> Self {
+        const ALL: [NotificationMode; 5] = [
+            NotificationMode::Auto,
+            NotificationMode::Desktop,
+            NotificationMode::Terminal,
+            NotificationMode::Bell,
+            NotificationMode::Off,
+        ];
+        let idx = ALL.iter().position(|&m| m == self).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % ALL.len()
+        } else {
+            (idx + ALL.len() - 1) % ALL.len()
+        };
+        ALL[next]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NotificationWhen {
+    #[default]
+    Unfocused,
+    Always,
+}
+
+impl NotificationWhen {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unfocused => "unfocused",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Unfocused => Self::Always,
+            Self::Always => Self::Unfocused,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationConfig {
+    pub mode: NotificationMode,
+    pub when: NotificationWhen,
+    #[serde(default = "default_true")]
+    pub bell: bool,
+    #[serde(default = "default_true")]
+    pub preview: bool,
+    #[serde(default = "default_true")]
+    pub on_done: bool,
+    #[serde(default = "default_true")]
+    pub on_reply: bool,
+    #[serde(default = "default_true")]
+    pub on_question: bool,
+    #[serde(default = "default_true")]
+    pub on_permission: bool,
+    #[serde(default = "default_true")]
+    pub on_error: bool,
+    pub command: String,
+    /// Icon path/name: empty uses built-in xagy logo; "default" uses system theme icons.
+    pub icon: String,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            mode: NotificationMode::Auto,
+            when: NotificationWhen::Unfocused,
+            bell: true,
+            preview: true,
+            on_done: true,
+            on_reply: true,
+            on_question: true,
+            on_permission: true,
+            on_error: true,
+            command: String::new(),
+            icon: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub backend: BackendConfig,
     pub theme: ThemeConfig,
     pub ui: UiConfig,
+    pub notifications: NotificationConfig,
     /// Changed shortcuts, see `/keybindings`.
     pub keys: Keys,
 }
@@ -365,7 +472,7 @@ impl Config {
             .parse()
             .with_context(|| format!("{} has a mistake", path.display()))?;
         let mut changed = false;
-        for section in ["backend", "theme", "ui", "keys"] {
+        for section in ["backend", "theme", "ui", "notifications", "keys"] {
             let part = |doc: &toml_edit::DocumentMut| {
                 let table = doc.get(section).and_then(|i| i.as_table_like());
                 let pairs = table.into_iter().flat_map(|t| t.iter());
@@ -435,6 +542,23 @@ window_title = ["conversation", "app"]
 # Commands that print the "script" part of the two
 # status_command = "~/bin/status.sh"
 # title_command = "~/bin/title.sh"
+
+[notifications]
+# Delivery mode: "auto" (notify-send/osascript when available, else terminal OSC), "desktop", "terminal", "bell", or "off"
+mode = "auto"
+# "unfocused" (only when terminal lacks focus) or "always"
+when = "unfocused"
+bell = true
+preview = true
+on_done = true
+on_reply = true
+on_question = true
+on_permission = true
+on_error = true
+# Optional shell command run with XAGY_NOTIFY_{KIND,TITLE,BODY,URGENCY,WORKSPACE,SESSION}
+# command = ""
+# Icon path or theme icon name; leave empty for built-in xagy logo or "default" for system icons
+# icon = ""
 
 # Shortcuts that differ from the built-in ones (/keybindings changes them)
 # [keys]

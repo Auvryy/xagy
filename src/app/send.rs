@@ -8,8 +8,10 @@ use serde_json::Value;
 
 use crate::acp::AcpBackend;
 use crate::acp::protocol::PromptImage;
+use crate::app::actions::restore_last_model;
 use crate::app::commands::split_command;
 use crate::app::editing;
+use crate::app::image_store::save_session_prompt_images;
 use crate::app::requests;
 use crate::app::run_command::{new_session, report_error};
 use crate::app::state::{ActiveModal, AppState, Confirm, Job, Turn};
@@ -70,6 +72,7 @@ impl AppState {
         self.composer.set_text(&texts.join("\n\n"));
         self.composer.images = images;
         editing::move_to_end(&mut self.composer);
+        self.sync_draft_images();
     }
 
     /// `text` starts with a command that agy knows.
@@ -142,6 +145,14 @@ pub async fn send(app: &mut AppState, backend: &Arc<dyn AcpBackend>, prompt: Pro
         app.give_back(vec![prompt]);
         report_error(app, "Send failed", &e);
     } else {
+        if !prompt.images.is_empty() {
+            save_session_prompt_images(
+                app.session_images_dir.as_deref(),
+                &sid,
+                app.prompt_count,
+                &prompt.images,
+            );
+        }
         app.last_sent = Some(prompt);
     }
 }
@@ -234,6 +245,7 @@ pub async fn open_now(app: &mut AppState, backend: &Arc<dyn AcpBackend>, open: O
             Ok(init) => {
                 // The history follows as events
                 app.apply_session_init(init, true);
+                restore_last_model(app, backend).await;
                 app.session_title = title.clone();
                 if Path::new(&cwd).is_dir() {
                     app.set_workspace(cwd);

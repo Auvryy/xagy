@@ -7,13 +7,14 @@ use ratatui::widgets::Clear;
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::agy_data::{format_reset_countdown, short_bucket_name};
+use crate::app::agy_data::format_refresh_countdown;
 use crate::app::commands;
 use crate::app::keymap::with_current_keys;
 use crate::app::models::{ModelChoice, ModelPickerFocus, effort_description};
 use crate::app::session_list::time_ago;
 use crate::app::state::{
-    KittyImagePlacement, PreviewImage, ThemeCategory, ThemePickerPane, display_path, fit, wrap_line,
+    KittyImagePlacement, PreviewImage, ThemeCategory, ThemePickerPane, Turn, display_path, fit,
+    wrap_line,
 };
 use crate::app::{ActiveModal, AppState};
 use crate::config::ThemePreset;
@@ -1179,24 +1180,52 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
     frame.render_widget(Clear, popup);
     app.kitty_placements.clear();
     app.preview_modal_rect = Some(popup);
-    let buf = frame.buffer_mut();
+    app.preview_remove_rect = None;
+    app.preview_close_rect = None;
 
-    let total = app.composer.images.len();
-    let title = if total > 0 {
-        let idx = app.image_preview_idx.min(total - 1);
-        format!(
-            " Image Preview ({}/{}) · ←→ switch · x/Del remove · Esc/Enter close ",
-            idx + 1,
-            total
-        )
+    let chat_target = app.preview_chat_image;
+    let (img_opt, title) = if let Some((turn_idx, img_idx)) = chat_target {
+        let turn_imgs = app.turns.get(turn_idx).and_then(|t| match t {
+            Turn::User { images, .. } => Some(images),
+            _ => None,
+        });
+        let total = turn_imgs.map_or(0, Vec::len);
+        let found = turn_imgs.and_then(|imgs| imgs.get(img_idx)).cloned();
+        let title = match (&found, total) {
+            (Some(_), n) if n > 1 => format!(
+                " Image Preview ({}/{}) · Sent in chat · ←→ switch · Esc/Enter close ",
+                img_idx + 1,
+                n
+            ),
+            (Some(img), _) => format!(
+                " Image Preview · Img #{} (sent in chat) · Esc/Enter close ",
+                img.id
+            ),
+            (None, _) => " Image Preview · Esc close ".to_string(),
+        };
+        (found, title)
     } else {
-        " Image Preview · Esc close ".to_string()
+        let total = app.composer.images.len();
+        if total > 0 {
+            let idx = app.image_preview_idx.min(total - 1);
+            let found = app.composer.images.get(idx).cloned();
+            let title = format!(
+                " Image Preview ({}/{}) · ←→ switch · x/Del remove · Esc/Enter close ",
+                idx + 1,
+                total
+            );
+            (found, title)
+        } else {
+            (None, " Image Preview · Esc close ".to_string())
+        }
     };
+
+    let buf = frame.buffer_mut();
     draw_cinema_modal_box(popup, buf, &title, &p);
 
     let scrim = p.bg_elevated;
     let mw = popup.width.saturating_sub(4);
-    if total == 0 {
+    let Some(img) = img_opt else {
         put_str(
             buf,
             popup.x + 2,
@@ -1206,9 +1235,8 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
             mw,
         );
         return;
-    }
+    };
 
-    let idx = app.image_preview_idx.min(total - 1);
     let inner_w = popup.width.saturating_sub(4);
     let inner_h = popup.height.saturating_sub(4);
     let inner_rect = Rect {
@@ -1218,9 +1246,10 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
         height: inner_h,
     };
 
+    let cache_id = img.id + if chat_target.is_some() { 1_000_000 } else { 0 };
     // Scaling a large image takes long, so only once
-    let img = &app.composer.images[idx];
-    if !matches!(&app.preview_cache, Some((id, rect, _)) if (*id, *rect) == (img.id, inner_rect)) {
+    if !matches!(&app.preview_cache, Some((id, rect, _)) if (*id, *rect) == (cache_id, inner_rect))
+    {
         let drawn = if app.kitty_graphics {
             PreviewImage::Png(
                 encode_resized_png_base64(&img.raw_bytes, 1280, 800)
@@ -1230,15 +1259,19 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
             let pixels = render_image_halfblocks(&img.raw_bytes, inner_w, inner_h);
             PreviewImage::Pixels(pixels.unwrap_or_default())
         };
-        app.preview_cache = Some((img.id, inner_rect, drawn));
+        app.preview_cache = Some((cache_id, inner_rect, drawn));
     }
     let drawn = app.preview_cache.as_ref().map(|(_, _, drawn)| drawn);
     if let Some(PreviewImage::Png(png)) = drawn {
         let fit = fit_kitty_cells(img.width, img.height, inner_rect);
         let png_b64 = png.clone();
-        let id = 10_000 + img.id as u32;
+        let kitty_id = if chat_target.is_some() {
+            30_000 + img.id as u32
+        } else {
+            10_000 + img.id as u32
+        };
         app.kitty_placements.push(KittyImagePlacement {
-            id,
+            id: kitty_id,
             rect: fit,
             png_base64: png_b64,
         });
@@ -1269,25 +1302,11 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
         mw.saturating_sub(24),
     );
 
-    let remove_lbl = "[× Remove]";
     let close_lbl = "[Esc Close]";
     let close_w = close_lbl.chars().count() as u16;
-    let remove_w = remove_lbl.chars().count() as u16;
     let right_x = popup.x + popup.width.saturating_sub(2);
-    if right_x > popup.x + close_w + remove_w + 4 {
+    if right_x > popup.x + close_w + 4 {
         let close_x = right_x - close_w;
-        let remove_x = close_x - 2 - remove_w;
-        put_str(
-            buf,
-            remove_x,
-            footer_y,
-            remove_lbl,
-            Style::default()
-                .fg(p.error)
-                .bg(scrim)
-                .add_modifier(Modifier::BOLD),
-            remove_w,
-        );
         put_str(
             buf,
             close_x,
@@ -1299,26 +1318,78 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
                 .add_modifier(Modifier::BOLD),
             close_w,
         );
-        app.preview_remove_rect = Some(Rect {
-            x: remove_x,
-            y: footer_y,
-            width: remove_w,
-            height: 1,
-        });
         app.preview_close_rect = Some(Rect {
             x: close_x,
             y: footer_y,
             width: close_w,
             height: 1,
         });
+        if chat_target.is_none() {
+            let remove_lbl = "[× Remove]";
+            let remove_w = remove_lbl.chars().count() as u16;
+            if close_x > popup.x + remove_w + 4 {
+                let remove_x = close_x - 2 - remove_w;
+                put_str(
+                    buf,
+                    remove_x,
+                    footer_y,
+                    remove_lbl,
+                    Style::default()
+                        .fg(p.error)
+                        .bg(scrim)
+                        .add_modifier(Modifier::BOLD),
+                    remove_w,
+                );
+                app.preview_remove_rect = Some(Rect {
+                    x: remove_x,
+                    y: footer_y,
+                    width: remove_w,
+                    height: 1,
+                });
+            }
+        }
     }
 }
 
-fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
+fn put_spans(buf: &mut Buffer, x: u16, y: u16, spans: &[(String, Style)], max_w: u16) {
+    let mut cx = x;
+    let limit = x.saturating_add(max_w);
+    for (text, style) in spans {
+        let rem = limit.saturating_sub(cx);
+        if rem == 0 {
+            break;
+        }
+        put_str(buf, cx, y, text, *style, rem);
+        cx = cx.saturating_add(text_width(text).min(rem));
+    }
+}
+
+fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     const SPIN: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
-    let p = &app.palette;
-    let box_w = area.width.saturating_sub(2).clamp(56, 80);
-    let box_h = area.height.saturating_sub(2).clamp(16, 24);
+    let p = app.palette.clone();
+    let scrim = p.bg_elevated;
+    let accent_bar = p.bright_accent();
+    let warn_bar = p.bright_warning();
+    let err_bar = p.bright_error();
+    let empty_bar = p.bar_empty();
+
+    let content_rows = match &app.usage_data {
+        Some(data) if !data.groups.is_empty() => data
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(gi, g)| usize::from(gi > 0) + 1 + g.buckets.len() * 3)
+            .sum::<usize>()
+            .max(1),
+        _ => 1,
+    };
+    let box_w = area.width.saturating_sub(2).clamp(56, 84).min(area.width);
+    let max_box_h = area.height.saturating_sub(2).min(area.height);
+    let desired_h = (content_rows + 10).min(u16::MAX as usize) as u16;
+    let box_h = desired_h.min(max_box_h);
+    if box_w < 12 || box_h < 6 {
+        return;
+    }
     let popup = Rect {
         x: area.x + area.width.saturating_sub(box_w) / 2,
         y: area.y + area.height.saturating_sub(box_h) / 2,
@@ -1326,42 +1397,139 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         height: box_h,
     };
     frame.render_widget(Clear, popup);
-    let buf = frame.buffer_mut();
 
-    draw_cinema_modal_box(
-        popup,
-        buf,
-        " Usage & Account Quota · r refresh · Esc close ",
-        p,
-    );
-    let scrim = p.bg_elevated;
     let mw = popup.width.saturating_sub(4);
+    let header_h: u16 = 6; // Session header (3 lines) + divider (1) + Account hdr (1) + spacer (1)
+    let quota_y = popup.y + 2 + header_h;
+    let bottom_pad = u16::from(box_h >= 11);
+    let max_y = popup.y + popup.height.saturating_sub(1 + bottom_pad);
+    let quota_view_h = max_y.saturating_sub(quota_y) as usize;
+    let scrolling = quota_view_h > 0 && content_rows > quota_view_h;
+    let row_w = if scrolling { mw.saturating_sub(2) } else { mw };
+
+    let mut quota_lines: Vec<Vec<(String, Style)>> = Vec::new();
+    if let Some(data) = &app.usage_data {
+        // Reserve 12 fixed cols (`  [` + `] 100.00%`) so the bar fills all remaining width.
+        let bar_w = (row_w as usize).saturating_sub(12).max(10);
+        for (gi, group) in data.groups.iter().enumerate() {
+            if gi > 0 {
+                quota_lines.push(Vec::new());
+            }
+            let mut grp_spans = vec![(
+                group.name.clone(),
+                Style::default()
+                    .fg(p.accent_secondary)
+                    .bg(scrim)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            let desc = group
+                .description
+                .strip_prefix("Models within this group:")
+                .unwrap_or(&group.description)
+                .trim();
+            if !desc.is_empty() {
+                let left = (row_w as usize).saturating_sub(group.name.chars().count() + 2);
+                if left >= 10 {
+                    grp_spans.push((
+                        format!("  {}", fit(desc, left)),
+                        Style::default().fg(p.fg_dim).bg(scrim),
+                    ));
+                }
+            }
+            quota_lines.push(grp_spans);
+
+            for b in &group.buckets {
+                let pct = (b.remaining_fraction * 100.0).clamp(0.0, 100.0);
+                let (bar_fg, sub_fg) = if pct <= 20.0 {
+                    (err_bar, p.error)
+                } else if pct <= 50.0 {
+                    (warn_bar, p.warning)
+                } else {
+                    (accent_bar, p.accent_primary)
+                };
+                let filled = ((b.remaining_fraction * bar_w as f64).round() as usize).min(bar_w);
+                let empty = bar_w.saturating_sub(filled);
+
+                quota_lines.push(vec![(
+                    format!("  {}", b.name),
+                    Style::default().fg(p.fg_primary).bg(scrim),
+                )]);
+                quota_lines.push(vec![
+                    (
+                        "  [".to_string(),
+                        Style::default().fg(p.fg_secondary).bg(scrim),
+                    ),
+                    ("█".repeat(filled), Style::default().fg(bar_fg).bg(scrim)),
+                    ("░".repeat(empty), Style::default().fg(empty_bar).bg(scrim)),
+                    (
+                        format!("] {pct:.2}%"),
+                        Style::default().fg(p.fg_muted).bg(scrim),
+                    ),
+                ]);
+                let refresh = format_refresh_countdown(&b.reset_time, &b.description);
+                let sub_line = if !refresh.is_empty() {
+                    (
+                        format!("  {refresh}"),
+                        Style::default().fg(sub_fg).bg(scrim),
+                    )
+                } else if pct >= 99.995 {
+                    (
+                        "  Full quota available".to_string(),
+                        Style::default().fg(p.fg_muted).bg(scrim),
+                    )
+                } else {
+                    (
+                        "  Active rolling window".to_string(),
+                        Style::default().fg(p.fg_dim).bg(scrim),
+                    )
+                };
+                quota_lines.push(vec![sub_line]);
+            }
+        }
+    }
+
+    let total_quota_lines = quota_lines.len();
+    app.usage_max_scroll = total_quota_lines.saturating_sub(quota_view_h);
+    app.usage_scroll = app.usage_scroll.min(app.usage_max_scroll);
+
+    let title = if scrolling {
+        " Usage & Account Quota · ↑↓ scroll · r refresh · Esc close "
+    } else {
+        " Usage & Account Quota · r refresh · Esc close "
+    };
+
+    let buf = frame.buffer_mut();
+    draw_cinema_modal_box(popup, buf, title, &p);
 
     let mut y = popup.y + 2;
     let total_tok = app.total_input_tokens + app.total_output_tokens;
-    put_str(
-        buf,
-        popup.x + 2,
-        y,
-        "Session Token Usage",
-        Style::default()
-            .fg(p.accent_primary)
-            .bg(scrim)
-            .add_modifier(Modifier::BOLD),
-        mw,
-    );
+    if y < max_y {
+        put_str(
+            buf,
+            popup.x + 2,
+            y,
+            "Session Token Usage",
+            Style::default()
+                .fg(p.accent_primary)
+                .bg(scrim)
+                .add_modifier(Modifier::BOLD),
+            mw,
+        );
+    }
     y += 1;
-    put_str(
-        buf,
-        popup.x + 2,
-        y,
-        &format!(
-            "Input: {:<10} Output: {:<10} Total: {}",
-            app.total_input_tokens, app.total_output_tokens, total_tok
-        ),
-        Style::default().fg(p.fg_primary).bg(scrim),
-        mw,
-    );
+    if y < max_y {
+        put_str(
+            buf,
+            popup.x + 2,
+            y,
+            &format!(
+                "Input: {:<10} Output: {:<10} Total: {}",
+                app.total_input_tokens, app.total_output_tokens, total_tok
+            ),
+            Style::default().fg(p.fg_primary).bg(scrim),
+            mw,
+        );
+    }
     y += 1;
 
     let ctx_frac = if app.context_size > 0 {
@@ -1369,36 +1537,56 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
     } else {
         0.0
     };
-    let ctx_bar_w = 20usize;
-    let filled = ((ctx_frac * ctx_bar_w as f64).round() as usize).min(ctx_bar_w);
-    let bar = format!(
-        "{}{}",
-        "░".repeat(filled),
-        "━".repeat(ctx_bar_w.saturating_sub(filled))
-    );
-    put_str(
-        buf,
-        popup.x + 2,
-        y,
-        &if app.context_size == 0 {
-            "Context Window  known after the first answer".to_string()
+    if y < max_y {
+        if app.context_size == 0 {
+            put_str(
+                buf,
+                popup.x + 2,
+                y,
+                "Context Window  known after the first answer",
+                Style::default().fg(p.fg_secondary).bg(scrim),
+                mw,
+            );
         } else {
-            format!(
-                "Context Window  [{bar}] {:>3.0}% ({}/{})",
-                ctx_frac * 100.0,
-                app.context_used,
-                app.context_size
-            )
-        },
-        Style::default().fg(p.fg_secondary).bg(scrim),
-        mw,
-    );
+            let ctx_bar_w = 20usize;
+            let filled = ((ctx_frac * ctx_bar_w as f64).round() as usize).min(ctx_bar_w);
+            let empty = ctx_bar_w.saturating_sub(filled);
+            put_spans(
+                buf,
+                popup.x + 2,
+                y,
+                &[
+                    (
+                        "Context Window  [".to_string(),
+                        Style::default().fg(p.fg_secondary).bg(scrim),
+                    ),
+                    (
+                        "█".repeat(filled),
+                        Style::default().fg(accent_bar).bg(scrim),
+                    ),
+                    ("░".repeat(empty), Style::default().fg(empty_bar).bg(scrim)),
+                    (
+                        format!(
+                            "] {:>3.0}% ({}/{})",
+                            ctx_frac * 100.0,
+                            app.context_used,
+                            app.context_size
+                        ),
+                        Style::default().fg(p.fg_secondary).bg(scrim),
+                    ),
+                ],
+                mw,
+            );
+        }
+    }
     y += 2;
 
-    for x in popup.x + 1..popup.x + popup.width.saturating_sub(1) {
-        if let Some(c) = buf.cell_mut((x, y - 1)) {
-            c.set_char('─')
-                .set_style(Style::default().fg(p.divider).bg(scrim));
+    if y - 1 < max_y {
+        for x in popup.x + 1..popup.x + popup.width.saturating_sub(1) {
+            if let Some(c) = buf.cell_mut((x, y - 1)) {
+                c.set_char('─')
+                    .set_style(Style::default().fg(p.divider).bg(scrim));
+            }
         }
     }
 
@@ -1418,46 +1606,50 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         String::new()
     };
     let hdr_title = "Account quota of agy";
-    put_str(
-        buf,
-        popup.x + 2,
-        y,
-        hdr_title,
-        Style::default()
-            .fg(p.accent_secondary)
-            .bg(scrim)
-            .add_modifier(Modifier::BOLD),
-        mw,
-    );
-    if !status_note.is_empty() {
-        let sx = popup.x + 2 + hdr_title.chars().count() as u16;
-        let rem = (popup.x + popup.width.saturating_sub(2)).saturating_sub(sx);
-        if rem > 2 {
-            put_str(
-                buf,
-                sx,
-                y,
-                &status_note,
-                Style::default()
-                    .fg(if app.usage_loading {
-                        p.warning
-                    } else {
-                        p.fg_dim
-                    })
-                    .bg(scrim),
-                rem,
-            );
+    if y < max_y {
+        put_str(
+            buf,
+            popup.x + 2,
+            y,
+            hdr_title,
+            Style::default()
+                .fg(p.accent_secondary)
+                .bg(scrim)
+                .add_modifier(Modifier::BOLD),
+            mw,
+        );
+        if !status_note.is_empty() {
+            let sx = popup.x + 2 + hdr_title.chars().count() as u16;
+            let rem = (popup.x + popup.width.saturating_sub(2)).saturating_sub(sx);
+            if rem > 2 {
+                put_str(
+                    buf,
+                    sx,
+                    y,
+                    &status_note,
+                    Style::default()
+                        .fg(if app.usage_loading {
+                            p.warning
+                        } else {
+                            p.fg_dim
+                        })
+                        .bg(scrim),
+                    rem,
+                );
+            }
         }
     }
-    y += 1;
 
-    let max_y = popup.y + popup.height.saturating_sub(2);
+    if quota_y >= max_y {
+        return;
+    }
+
     if app.usage_data.is_none() && app.usage_loading {
         let sp = SPIN[app.spinner_tick % SPIN.len()];
         put_str(
             buf,
             popup.x + 2,
-            y,
+            quota_y,
             &format!("{sp} Fetching account quota..."),
             Style::default().fg(p.warning).bg(scrim),
             mw,
@@ -1468,63 +1660,37 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         put_str(
             buf,
             popup.x + 2,
-            y,
+            quota_y,
             &format!("Error: {err}"),
             Style::default().fg(p.error).bg(scrim),
             mw,
         );
-    } else if let Some(data) = &app.usage_data {
-        for group in &data.groups {
-            if y >= max_y {
-                break;
+    } else {
+        for (i, spans) in quota_lines
+            .iter()
+            .skip(app.usage_scroll)
+            .take(quota_view_h)
+            .enumerate()
+        {
+            if !spans.is_empty() {
+                put_spans(buf, popup.x + 2, quota_y + i as u16, spans, row_w);
             }
-            put_str(
-                buf,
-                popup.x + 2,
-                y,
-                &group.name,
-                Style::default()
-                    .fg(p.fg_primary)
-                    .bg(scrim)
-                    .add_modifier(Modifier::BOLD),
-                mw,
+        }
+        if scrolling {
+            let sb_area = Rect {
+                x: popup.x + popup.width.saturating_sub(2),
+                y: quota_y,
+                width: 1,
+                height: quota_view_h as u16,
+            };
+            render_sleek_scrollbar(
+                frame,
+                sb_area,
+                total_quota_lines,
+                quota_view_h,
+                app.usage_scroll,
+                &p,
             );
-            y += 1;
-            for b in &group.buckets {
-                if y >= max_y {
-                    break;
-                }
-                let pct = (b.remaining_fraction * 100.0).clamp(0.0, 100.0);
-                let short_name = short_bucket_name(&b.name);
-                let reset = format_reset_countdown(&b.reset_time, &b.description);
-                let reset_suffix = if reset.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {reset}")
-                };
-                let fixed_w = 26 + reset_suffix.chars().count();
-                let bw = (mw as usize).saturating_sub(fixed_w).clamp(6, 20);
-                let bf = ((b.remaining_fraction * bw as f64).round() as usize).min(bw);
-                let bbar = format!("{}{}", "░".repeat(bf), "━".repeat(bw.saturating_sub(bf)));
-                let col = if pct <= 20.0 {
-                    p.error
-                } else if pct <= 50.0 {
-                    p.warning
-                } else {
-                    p.success
-                };
-                let line = format!("  {short_name:<13} [{bbar}] {pct:>6.2}%{reset_suffix}");
-                put_str(
-                    buf,
-                    popup.x + 2,
-                    y,
-                    &line,
-                    Style::default().fg(col).bg(scrim),
-                    mw,
-                );
-                y += 1;
-            }
-            y += 1;
         }
     }
 }

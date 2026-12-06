@@ -55,33 +55,65 @@ pub fn format_reset_countdown(reset_time: &str, description: &str) -> String {
     format_reset_countdown_from(reset_time, description, now_secs)
 }
 
-pub fn format_reset_countdown_from(reset_time: &str, description: &str, now_secs: i64) -> String {
+pub fn format_refresh_countdown(reset_time: &str, description: &str) -> String {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    format_refresh_countdown_from(reset_time, description, now_secs)
+}
+
+fn format_duration_countdown_from(reset_time: &str, description: &str, now_secs: i64) -> String {
     if let Some(target_secs) = parse_rfc3339_utc_secs(reset_time) {
         let diff = target_secs - now_secs;
         if diff > 0 {
             let days = diff / 86_400;
             let hours = (diff % 86_400) / 3_600;
             let mins = (diff % 3_600) / 60;
-            return if days > 0 && hours > 0 {
-                format!("resets in {days}d {hours}h")
-            } else if days > 0 {
-                format!("resets in {days}d")
-            } else if hours > 0 && mins > 0 {
-                format!("resets in {hours}h {mins}m")
-            } else if hours > 0 {
-                format!("resets in {hours}h")
-            } else {
-                format!("resets in {}m", mins.max(1))
-            };
+            let mut parts = Vec::new();
+            if days > 0 {
+                parts.push(format!("{days}d"));
+            }
+            if hours > 0 {
+                parts.push(format!("{hours}h"));
+            }
+            if (days == 0 && hours == 0) || mins > 0 {
+                parts.push(format!(
+                    "{}m",
+                    if days == 0 && hours == 0 {
+                        mins.max(1)
+                    } else {
+                        mins
+                    }
+                ));
+            }
+            return parts.join(" ");
         }
     }
     if let Some(pos) = description.find(" in ") {
         let tail = description[pos + 4..].trim_end_matches('.').trim();
         if !tail.is_empty() && tail.len() <= 24 {
-            return format!("resets in {tail}");
+            return tail.to_string();
         }
     }
     String::new()
+}
+
+pub fn format_reset_countdown_from(reset_time: &str, description: &str, now_secs: i64) -> String {
+    let dur = format_duration_countdown_from(reset_time, description, now_secs);
+    if dur.is_empty() {
+        dur
+    } else {
+        format!("resets in {dur}")
+    }
+}
+
+pub fn format_refresh_countdown_from(reset_time: &str, description: &str, now_secs: i64) -> String {
+    let dur = format_duration_countdown_from(reset_time, description, now_secs);
+    if dur.is_empty() {
+        dur
+    } else {
+        format!("Refreshes in {dur}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -433,6 +465,10 @@ fn remove_rest(ids: &[String]) {
     if let Some(home) = dirs::home_dir() {
         remove_rest_in(&home.join(".gemini/antigravity-cli"), ids);
     }
+    crate::app::image_store::delete_session_images(
+        crate::app::image_store::session_images_root().as_deref(),
+        ids,
+    );
 }
 
 fn remove_rest_in(agy_dir: &Path, ids: &[String]) {
@@ -696,6 +732,10 @@ mod tests {
         assert_eq!(
             format_reset_countdown_from("2026-12-03T07:12:00Z", "", now),
             "resets in 12m"
+        );
+        assert_eq!(
+            format_refresh_countdown_from("2026-12-10T06:06:00Z", "", now),
+            "Refreshes in 6d 23h 6m"
         );
     }
 

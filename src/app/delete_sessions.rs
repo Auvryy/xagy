@@ -132,10 +132,16 @@ impl AppState {
 
     pub fn sessions_deleted(&mut self, ids: &[String], result: Result<(), String>) {
         match result {
-            Ok(()) => self.set_toast(match ids.len() {
-                1 => "Deleted 1 conversation".to_string(),
-                n => format!("Deleted {n} conversations"),
-            }),
+            Ok(()) => {
+                crate::app::image_store::delete_session_images(
+                    self.session_images_dir.as_deref(),
+                    ids,
+                );
+                self.set_toast(match ids.len() {
+                    1 => "Deleted 1 conversation".to_string(),
+                    n => format!("Deleted {n} conversations"),
+                });
+            }
             Err(e) => {
                 // Show them again
                 self.deleted_sessions.retain(|d| !ids.contains(d));
