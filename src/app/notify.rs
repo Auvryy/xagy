@@ -399,7 +399,6 @@ fn spawn_desktop_notification(n: &Notification, body: &str, configured_icon: &st
                 .stderr(Stdio::null())
                 .status();
             let _ = (&configured_icon, urgency, category, sync_hint, critical);
-            return;
         }
         #[cfg(not(target_os = "macos"))]
         {
