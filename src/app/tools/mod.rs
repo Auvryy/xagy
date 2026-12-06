@@ -252,6 +252,7 @@ fn test_app() -> AppState {
     app.last_model_path = None;
     app.favorites_path = None;
     app.orch_settings_path = None;
+    app.usage_cache_path = None;
     app.agy_settings = crate::app::agy_settings::AgySettings::load(None, None);
     assert!(app.ui_tx.is_none());
     app

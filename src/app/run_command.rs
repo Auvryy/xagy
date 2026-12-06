@@ -33,6 +33,33 @@ pub async fn execute(
         app.set_toast(format!("Type it like this: /{} <text>", command.name));
         return;
     }
+    if app.connecting
+        && matches!(
+            command.name,
+            "new"
+                | "resume"
+                | "fork"
+                | "rename"
+                | "rewind"
+                | "artifact"
+                | "voice"
+                | "btw"
+                | "add-dir"
+                | "tasks"
+                | "permissions"
+                | "projects"
+                | "reconnect"
+                | "update"
+                | "agy"
+                | "logout"
+                | "model"
+                | "mode"
+                | "effort"
+        )
+    {
+        app.set_toast("Starting agy… one moment");
+        return;
+    }
     match command.name {
         "usage" => open_usage_modal(app),
         "settings" => settings::open(app),

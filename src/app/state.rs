@@ -15,7 +15,10 @@ use crate::acp::protocol::{
     SessionStateInit, SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
     is_sign_in_error,
 };
-use crate::app::agy_data::{UsageData, fetch_agy_usage, mock_usage_data};
+use crate::app::agy_data::{
+    UsageData, fetch_agy_usage, load_cached_usage, mock_usage_data, save_cached_usage,
+    usage_cache_path,
+};
 use crate::app::agy_settings::{AgySettings, schema_cache_path};
 use crate::app::commands::COMMANDS;
 use crate::app::delete_sessions::DeleteRequest;
@@ -837,6 +840,9 @@ pub struct AppState {
     pub preview_cache: Option<(usize, Rect, PreviewImage)>,
     pub usage_data: Option<UsageData>,
     pub usage_loading: bool,
+    pub usage_refresh_queued: bool,
+    pub usage_post_turn_refresh_at: Option<Instant>,
+    pub usage_cache_path: Option<std::path::PathBuf>,
     /// Of the agy that is running. It knows the quota.
     pub agy_server: Option<Arc<AgyApi>>,
     pub usage_error: Option<String>,
@@ -845,6 +851,7 @@ pub struct AppState {
     pub job: Option<Job>,
     pub confirm: Option<Confirm>,
     pub question: Option<QuestionState>,
+    pub question_row_rects: Vec<(usize, Rect)>,
     /// Requests from agy that arrived while another one was on screen.
     pub waiting_requests: std::collections::VecDeque<AgentRequest>,
     pub btw: Option<Btw>,
@@ -878,6 +885,8 @@ pub struct AppState {
     pub extra_dirs: Vec<String>,
     /// Mode given on the command line.
     pub start_mode: Option<String>,
+    /// Background startup (`agy` spawn + initialize + session open) is still in progress.
+    pub connecting: bool,
     /// agy stopped. Holds the reason.
     pub agent_lost: Option<String>,
     /// Whether the terminal window has focus, if the terminal tells.
@@ -1031,6 +1040,9 @@ impl AppState {
             preview_cache: None,
             usage_data: None,
             usage_loading: false,
+            usage_refresh_queued: false,
+            usage_post_turn_refresh_at: None,
+            usage_cache_path: usage_cache_path(),
             agy_server: None,
             usage_error: None,
             agy_settings: AgySettings::load(
@@ -1041,6 +1053,7 @@ impl AppState {
             job: None,
             confirm: None,
             question: None,
+            question_row_rects: Vec::new(),
             waiting_requests: std::collections::VecDeque::new(),
             btw: None,
             finished_btw: None,
@@ -1062,6 +1075,7 @@ impl AppState {
             title_script: Default::default(),
             extra_dirs: Vec::new(),
             start_mode: None,
+            connecting: false,
             agent_lost: None,
             focused: None,
             notify: None,
@@ -1117,16 +1131,39 @@ impl AppState {
         }
     }
 
+    /// Show last saved quota immediately at startup while live quota loads.
+    pub fn load_cached_usage(&mut self) {
+        if self.usage_data.is_none()
+            && let Some(data) = load_cached_usage(self.usage_cache_path.as_deref())
+        {
+            self.usage_data = Some(data);
+        }
+    }
+
     /// Get the quota in the background, unless it is newer than this.
     pub fn refresh_usage(&mut self, seconds: u64) {
         let recent = |t: Instant| t.elapsed() < Duration::from_secs(seconds);
-        if self.usage_loading || self.usage_fetched_at.is_some_and(recent) {
+        if self.is_demo {
+            if !self.usage_fetched_at.is_some_and(recent) {
+                self.usage_data = Some(mock_usage_data());
+                self.usage_fetched_at = Some(Instant::now());
+            }
             return;
         }
-        if self.is_demo {
-            self.usage_data = Some(mock_usage_data());
-            self.usage_fetched_at = Some(Instant::now());
-        } else if let Some(tx) = self.ui_tx.clone() {
+        if self.connecting {
+            self.usage_loading = true;
+            return;
+        }
+        if self.usage_loading {
+            if seconds == 0 {
+                self.usage_refresh_queued = true;
+            }
+            return;
+        }
+        if self.usage_fetched_at.is_some_and(recent) {
+            return;
+        }
+        if let Some(tx) = self.ui_tx.clone() {
             self.usage_loading = true;
             self.usage_error = None;
             let server = self.agy_server.clone();
@@ -1378,7 +1415,8 @@ impl AppState {
     /// Show a request from agy, or keep it until the one on screen is answered.
     fn receive_request(&mut self, req: AgentRequest) {
         let id = Some(req.session_id());
-        let known = self.session_id.as_deref() == id
+        let known = req.session_id().is_empty()
+            || self.session_id.as_deref() == id
             || self.btw.as_ref().map(|b| b.session_id.as_str()) == id
             || self.session_id.is_none();
         if !known {
@@ -1812,7 +1850,7 @@ impl AppState {
             .tool_calls
             .iter()
             .any(|t| matches!(t.status, ToolStatus::Pending | ToolStatus::InProgress));
-        self.streaming || has_running_tool || self.usage_loading
+        self.streaming || has_running_tool || self.usage_loading || self.connecting
     }
 
     pub fn toast_remaining(&self) -> Option<std::time::Duration> {
@@ -1847,6 +1885,7 @@ impl AppState {
                 self.usage_loading = false;
                 match res {
                     Ok(data) => {
+                        save_cached_usage(self.usage_cache_path.as_deref(), &data);
                         self.usage_data = Some(data);
                         self.usage_error = None;
                         self.usage_fetched_at = Some(Instant::now());
@@ -1854,6 +1893,10 @@ impl AppState {
                     Err(e) => {
                         self.usage_error = Some(e);
                     }
+                }
+                if self.usage_refresh_queued {
+                    self.usage_refresh_queued = false;
+                    self.refresh_usage(0);
                 }
             }
             UiAsyncEvent::InfoLoaded { title, content } => {
@@ -2114,7 +2157,10 @@ impl AppState {
                         }
                     }
                 }
-                self.refresh_usage(5);
+                self.refresh_usage(0);
+                if !self.is_demo {
+                    self.usage_post_turn_refresh_at = Some(Instant::now() + Duration::from_secs(3));
+                }
                 self.render_dirty = true;
             }
             BackendEvent::StderrLine(line) => {

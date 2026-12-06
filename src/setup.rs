@@ -28,14 +28,8 @@ pub fn install_hint() -> &'static str {
     }
 }
 
-/// Start the agent and greet it, with an explanation if that fails.
-pub async fn connect(
-    cfg: &BackendConfig,
-) -> Result<(
-    StdioAcpBackend,
-    InitializeResult,
-    mpsc::UnboundedReceiver<crate::acp::BackendEvent>,
-)> {
+/// Check that the configured backend program exists on PATH.
+pub fn check_command(cfg: &BackendConfig) -> Result<std::path::PathBuf> {
     let program = resolve_command(&cfg.command);
     if find_on_path(&program.to_string_lossy()).is_none() {
         let hint = if cfg.command == "agy" {
@@ -45,6 +39,18 @@ pub async fn connect(
         };
         bail!("`{}` was not found.\n\n{hint}", cfg.command);
     }
+    Ok(program)
+}
+
+/// Start the agent and greet it, with an explanation if that fails.
+pub async fn connect(
+    cfg: &BackendConfig,
+) -> Result<(
+    StdioAcpBackend,
+    InitializeResult,
+    mpsc::UnboundedReceiver<crate::acp::BackendEvent>,
+)> {
+    check_command(cfg)?;
     let (tx, rx) = mpsc::unbounded_channel();
     let backend = StdioAcpBackend::spawn(cfg, tx).await?;
     let init = tokio::time::timeout(START_TIMEOUT, backend.initialize())

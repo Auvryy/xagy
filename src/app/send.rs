@@ -81,6 +81,11 @@ impl AppState {
 
 /// Send a message, or hold it until agy is done.
 pub async fn send_or_hold(app: &mut AppState, backend: &Arc<dyn AcpBackend>, prompt: Prompt) {
+    if app.connecting {
+        app.queued.push(prompt);
+        app.set_toast("Starting agy… message queued");
+        return;
+    }
     let hold = !app.queued.is_empty()
         || prompt.model.is_some()
         || app.agy_settings.text("queuedMessages") == "queue";
@@ -143,7 +148,7 @@ pub async fn send(app: &mut AppState, backend: &Arc<dyn AcpBackend>, prompt: Pro
 
 /// agy may be done: go back to the user's model, and send what was held.
 pub async fn send_queued(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
-    if app.streaming || app.agent_lost.is_some() {
+    if app.connecting || app.streaming || app.agent_lost.is_some() {
         return;
     }
     restore_model(app, backend).await;

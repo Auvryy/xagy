@@ -50,7 +50,7 @@ pub fn item(app: &AppState, id: &str) -> String {
             .usage_data
             .as_ref()
             .and_then(|u| u.lowest_remaining())
-            .map(|p| format!("{p:.0}% quota"))
+            .map(|p| format!("{p:.2}% quota"))
             .unwrap_or_default(),
         "tasks" => match app.running_tasks() {
             0 => String::new(),

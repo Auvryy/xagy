@@ -41,6 +41,7 @@ async fn setup_demo_app() -> (
     app.last_model_path = None;
     app.favorites_path = None;
     app.config_save_path = None;
+    app.usage_cache_path = None;
     app.apply_session_init(sess, false);
     app.session_title = "Demo session".to_string();
     app.workspace_files = vec![
@@ -3031,4 +3032,217 @@ async fn the_start_screen_has_a_tab_chip_and_the_activity_graph() {
     assert!(app.tab_chip_rect.is_none());
     press(&mut app, &backend, KeyCode::Tab).await;
     assert!(!app.sidebar_open && app.toast.is_some());
+}
+
+#[tokio::test]
+async fn connecting_startup_renders_immediately_and_queues_prompts_until_ready() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.session_id = None;
+    app.connecting = true;
+    app.is_demo = false;
+    assert!(app.is_animating());
+
+    let screen = draw(&mut app);
+    assert!(screen.contains("Connecting…"));
+
+    // Usage refresh while connecting records loading state without spawning fallback
+    app.refresh_usage(0);
+    assert!(app.usage_loading);
+
+    // Submitting a prompt while connecting queues it instead of triggering Job::Reconnect
+    type_keys(&mut app, &backend, "hello while starting").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.job.is_none());
+    assert_eq!(app.queued.len(), 1);
+    assert_eq!(app.queued[0].text, "hello while starting");
+}
+
+#[tokio::test]
+async fn usage_shows_decimal_percentages_reversed_bars_and_refreshes_immediately() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.context_used = 500;
+    app.context_size = 1000;
+    app.usage_data = Some(xagy::app::agy_data::UsageData {
+        description: "Quota".to_string(),
+        groups: vec![xagy::app::agy_data::QuotaGroup {
+            name: "Gemini Models".to_string(),
+            description: String::new(),
+            buckets: vec![
+                xagy::app::agy_data::QuotaBucket {
+                    id: "gemini-weekly".to_string(),
+                    name: "Weekly Limit Remaining".to_string(),
+                    description: String::new(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: 0.9964,
+                    reset_time: String::new(),
+                },
+                xagy::app::agy_data::QuotaBucket {
+                    id: "gemini-5h".to_string(),
+                    name: "Five Hour Limit Remaining".to_string(),
+                    description: String::new(),
+                    window: "5h".to_string(),
+                    remaining_fraction: 0.25,
+                    reset_time: String::new(),
+                },
+            ],
+        }],
+    });
+    app.usage_fetched_at = Some(std::time::Instant::now());
+
+    // Status line quota shows 2 decimals, never rounding 99.64% to 100%
+    assert_eq!(xagy::app::status::item(&app, "quota"), "25.00% quota");
+    app.usage_data.as_mut().unwrap().groups[0].buckets[1].remaining_fraction = 0.9964;
+    assert_eq!(xagy::app::status::item(&app, "quota"), "99.64% quota");
+
+    // Opening /usage updates even if data was fetched 1s ago (demo updates to mock immediately)
+    app.usage_fetched_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    app.modal = ActiveModal::UsageModal;
+    let txt = draw(&mut app);
+    assert!(txt.contains("99.64%"));
+    assert!(!txt.contains("100%"));
+    // Reversed bars: remaining/filled uses ░ on the left, empty uses ━ on the right
+    assert!(txt.contains("[░░░░░░░░░░━━━━━━━━━━]  50%"));
+
+    app.usage_data.as_mut().unwrap().groups[0].buckets[1].remaining_fraction = 0.25;
+    let txt = draw(&mut app);
+    assert!(txt.contains("[░░░░░━━━━━━━━━━━━━━━]  25.00%"));
+
+    // Queued forced refresh triggers again once the in-flight refresh completes
+    let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+    app.ui_tx = Some(ui_tx);
+    app.is_demo = false;
+    app.usage_loading = true;
+    app.refresh_usage(0);
+    assert!(app.usage_refresh_queued);
+    app.connecting = true;
+    app.handle_ui_async_event(xagy::app::state::UiAsyncEvent::UsageLoaded(Ok(
+        xagy::app::agy_data::mock_usage_data(),
+    )));
+    assert!(!app.usage_refresh_queued);
+    assert!(app.usage_loading);
+    app.connecting = false;
+
+    // Opening /usage via Alt+U always starts a fresh fetch in demo mode
+    app.is_demo = true;
+    app.usage_loading = false;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT),
+    )
+    .await;
+    assert!(draw(&mut app).contains("72.00%"));
+}
+
+#[tokio::test]
+async fn question_modal_supports_numbered_other_clicks_multiselect_and_back() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mock = Arc::new(MockAcpBackend::new(tx));
+    let backend: Arc<dyn AcpBackend> = mock.clone();
+    let (mut app, _, _rx2) = setup_demo_app().await;
+
+    // Empty session_id question must not be dropped as stale
+    let q = xagy::acp::protocol::QuestionRequest::parse(
+        serde_json::json!("9"),
+        &serde_json::json!({
+            "mode": "form",
+            "message": "The agent has 2 questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Pick framework",
+                        "description": "Used for the scaffold",
+                        "oneOf": [
+                            { "const": "1", "title": "Axum" },
+                            { "const": "2", "title": "Actix" }
+                        ]
+                    },
+                    "q1_other": { "type": "string", "title": "Other" },
+                    "q2": {
+                        "type": "array",
+                        "title": "Enable features",
+                        "items": {
+                            "oneOf": [
+                                { "const": "tls", "title": "TLS" },
+                                { "const": "log", "title": "Logging" }
+                            ]
+                        }
+                    },
+                    "q2_other": { "type": "string", "title": "Other" }
+                }
+            }
+        }),
+    )
+    .unwrap();
+    app.handle_backend_event(BackendEvent::QuestionAsked(q));
+    app.request_guard.clear();
+
+    let screen = draw(&mut app);
+    assert!(!screen.contains("The agent has 2 questions."));
+    assert!(screen.contains("Pick framework"));
+    assert!(screen.contains("Used for the scaffold"));
+    assert!(screen.contains("3. Other: type your own answer"));
+
+    // Click option 2 ("Actix") -> immediately confirms Q1 and advances to Q2
+    let opt2 = app
+        .question_row_rects
+        .iter()
+        .find(|(r, _)| *r == 1)
+        .unwrap()
+        .1;
+    click(&mut app, &backend, opt2.x + 2, opt2.y).await;
+    assert_eq!(app.question.as_ref().unwrap().step, 1);
+
+    let screen2 = draw(&mut app);
+    assert!(screen2.contains("Enable features"));
+    assert!(screen2.contains("Shift+Tab back"));
+
+    // Click option 1 ("TLS") to check it, then click Other row and type custom feature, then submit
+    let m_opt1 = app
+        .question_row_rects
+        .iter()
+        .find(|(r, _)| *r == 0)
+        .unwrap()
+        .1;
+    click(&mut app, &backend, m_opt1.x + 2, m_opt1.y).await;
+    let m_other = app
+        .question_row_rects
+        .iter()
+        .find(|(r, _)| *r == 2)
+        .unwrap()
+        .1;
+    click(&mut app, &backend, m_other.x + 2, m_other.y).await;
+    type_keys(&mut app, &backend, "metrics").await;
+
+    // Step back to Q1 and verify choice 2 is remembered, then return and submit
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+    )
+    .await;
+    assert_eq!(app.question.as_ref().unwrap().step, 0);
+    assert_eq!(app.question.as_ref().unwrap().selected, 1);
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.question.as_ref().unwrap().step, 1);
+    assert_eq!(app.question.as_ref().unwrap().checked, vec![true, false]);
+    assert_eq!(app.question.as_ref().unwrap().text, "metrics");
+
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.modal, ActiveModal::None);
+    let answers = mock.answers.lock().await;
+    let want = serde_json::json!({
+        "q1": "2",
+        "q2": ["tls"],
+        "q2_other": "metrics"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    assert_eq!(
+        *answers,
+        [xagy::acp::protocol::QuestionAnswer::Accept(want)]
+    );
 }

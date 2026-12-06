@@ -1370,11 +1370,11 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         0.0
     };
     let ctx_bar_w = 20usize;
-    let filled = (ctx_frac * ctx_bar_w as f64).round() as usize;
+    let filled = ((ctx_frac * ctx_bar_w as f64).round() as usize).min(ctx_bar_w);
     let bar = format!(
         "{}{}",
-        "━".repeat(filled),
-        "░".repeat(ctx_bar_w.saturating_sub(filled))
+        "░".repeat(filled),
+        "━".repeat(ctx_bar_w.saturating_sub(filled))
     );
     put_str(
         buf,
@@ -1412,6 +1412,8 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
         } else {
             format!("  updated {secs}s ago")
         }
+    } else if app.usage_data.is_some() {
+        "  cached".to_string()
     } else {
         String::new()
     };
@@ -1492,7 +1494,7 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
                 if y >= max_y {
                     break;
                 }
-                let pct = (b.remaining_fraction * 100.0).round() as u32;
+                let pct = (b.remaining_fraction * 100.0).clamp(0.0, 100.0);
                 let short_name = short_bucket_name(&b.name);
                 let reset = format_reset_countdown(&b.reset_time, &b.description);
                 let reset_suffix = if reset.is_empty() {
@@ -1500,18 +1502,18 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &AppState) {
                 } else {
                     format!(" · {reset}")
                 };
-                let fixed_w = 23 + reset_suffix.chars().count();
+                let fixed_w = 26 + reset_suffix.chars().count();
                 let bw = (mw as usize).saturating_sub(fixed_w).clamp(6, 20);
-                let bf = (b.remaining_fraction * bw as f64).round() as usize;
-                let bbar = format!("{}{}", "━".repeat(bf), "░".repeat(bw.saturating_sub(bf)));
-                let col = if pct <= 20 {
+                let bf = ((b.remaining_fraction * bw as f64).round() as usize).min(bw);
+                let bbar = format!("{}{}", "░".repeat(bf), "━".repeat(bw.saturating_sub(bf)));
+                let col = if pct <= 20.0 {
                     p.error
-                } else if pct <= 50 {
+                } else if pct <= 50.0 {
                     p.warning
                 } else {
                     p.success
                 };
-                let line = format!("  {short_name:<13} [{bbar}] {pct:>3}%{reset_suffix}");
+                let line = format!("  {short_name:<13} [{bbar}] {pct:>6.2}%{reset_suffix}");
                 put_str(
                     buf,
                     popup.x + 2,
@@ -1611,6 +1613,7 @@ fn render_confirm_modal(frame: &mut Frame, area: Rect, app: &AppState) {
 }
 
 fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    app.question_row_rects.clear();
     let Some(q) = app.question.as_mut() else {
         return;
     };
@@ -1624,16 +1627,16 @@ fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             .collect()
     };
 
-    let mut lines: Vec<(String, Style)> = Vec::new();
+    let mut lines: Vec<(String, Style, Option<usize>)> = Vec::new();
     let mut cursor_line = 0;
     let Some(field) = q.field() else {
         // A form without fields only needs a yes or no
         lines.extend(
             wrap(&q.request.message, 0)
                 .into_iter()
-                .map(|l| (l, base.fg(p.fg_primary))),
+                .map(|l| (l, base.fg(p.fg_primary), None)),
         );
-        draw_question_box(
+        let rects = draw_question_box(
             frame,
             area,
             p,
@@ -1642,22 +1645,34 @@ fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             0,
             &mut q.scroll_up,
         );
+        app.question_row_rects = rects;
         return;
     };
-    if q.request.message != "The agent has a question." {
+    let msg = q.request.message.trim();
+    let generic_msg = msg.is_empty()
+        || msg == "The agent has a question."
+        || (msg.starts_with("The agent has ") && msg.ends_with(" questions."));
+    if !generic_msg {
         lines.extend(
-            wrap(&q.request.message, 0)
+            wrap(msg, 0)
                 .into_iter()
-                .map(|l| (l, base.fg(p.fg_secondary))),
+                .map(|l| (l, base.fg(p.fg_secondary), None)),
         );
-        lines.push((String::new(), base));
+        lines.push((String::new(), base, None));
     }
     lines.extend(
         wrap(&field.title, 0)
             .into_iter()
-            .map(|l| (l, base.fg(p.fg_primary).add_modifier(Modifier::BOLD))),
+            .map(|l| (l, base.fg(p.fg_primary).add_modifier(Modifier::BOLD), None)),
     );
-    lines.push((String::new(), base));
+    if let Some(desc) = &field.description {
+        lines.extend(
+            wrap(desc, 0)
+                .into_iter()
+                .map(|l| (l, base.fg(p.fg_secondary), None)),
+        );
+    }
+    lines.push((String::new(), base, None));
 
     let typed = format!("{}▏", q.text);
     for (i, (_, label)) in field.choices.iter().enumerate() {
@@ -1671,13 +1686,16 @@ fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             cursor_line = lines.len();
         }
         let style = if here { strong } else { base.fg(p.fg_primary) };
-        for (n, part) in wrap(label, 10).into_iter().enumerate() {
+        let prefix = format!("  {}. {mark}", i + 1);
+        let prefix_w = prefix.chars().count();
+        let pad = " ".repeat(prefix_w);
+        for (n, part) in wrap(label, prefix_w).into_iter().enumerate() {
             let head = if n == 0 {
                 format!("{} {}. {mark}", if here { "▸" } else { " " }, i + 1)
             } else {
-                " ".repeat(5 + mark.len())
+                pad.clone()
             };
-            lines.push((format!("{head}{part}"), style));
+            lines.push((format!("{head}{part}"), style, Some(i)));
         }
     }
     if field.choices.is_empty() {
@@ -1685,7 +1703,7 @@ fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         lines.extend(
             wrap(&typed, 2)
                 .into_iter()
-                .map(|l| (format!("▸ {l}"), strong)),
+                .map(|l| (format!("▸ {l}"), strong, None)),
         );
     } else if field.other_key.is_some() {
         let here = q.on_other();
@@ -1697,19 +1715,23 @@ fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             (false, true) => "type your own answer".to_string(),
             (false, false) => q.text.clone(),
         };
+        let other_num = field.choices.len() + 1;
+        let prefix = format!("  {other_num}. Other: ");
+        let prefix_w = prefix.chars().count();
+        let pad = " ".repeat(prefix_w);
         let style = if here { strong } else { base.fg(p.fg_muted) };
-        for (n, part) in wrap(&text, 12).into_iter().enumerate() {
-            let head = match (n, here) {
-                (0, true) => "▸ Other: ",
-                (0, false) => "  Other: ",
-                _ => "         ",
+        for (n, part) in wrap(&text, prefix_w).into_iter().enumerate() {
+            let head = if n == 0 {
+                format!("{} {other_num}. Other: ", if here { "▸" } else { " " })
+            } else {
+                pad.clone()
             };
-            lines.push((format!("{head}{part}"), style));
+            lines.push((format!("{head}{part}"), style, Some(field.choices.len())));
         }
     }
     if let Some(problem) = &q.problem {
-        lines.push((String::new(), base));
-        lines.push((problem.clone(), base.fg(p.error)));
+        lines.push((String::new(), base, None));
+        lines.push((problem.clone(), base.fg(p.error), None));
     }
     let total = q.request.fields.len();
     let title = if total > 1 {
@@ -1717,13 +1739,19 @@ fn render_question_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     } else {
         " agy asks ".to_string()
     };
-    let hint = match (field.choices.is_empty(), field.multiple) {
-        (true, _) => "Enter answer · Esc skip",
-        (_, true) => "↑↓ move · Space select · Enter answer · Esc skip",
-        _ => "↑↓ move · Enter answer · Esc skip",
+    let base_hint = match (field.choices.is_empty(), field.multiple) {
+        (true, _) => "Type answer · Enter submit · Esc cancel",
+        (_, true) => "Space/1-N toggle · ↑↓ move · Enter submit · Esc cancel",
+        _ => "1-N pick · ↑↓ move · Enter confirm · Esc cancel",
+    };
+    let hint = if q.step > 0 {
+        format!("{base_hint} · Shift+Tab back")
+    } else {
+        base_hint.to_string()
     };
     let up = &mut q.scroll_up;
-    draw_question_box(frame, area, p, (&title, hint), &lines, cursor_line, up);
+    let rects = draw_question_box(frame, area, p, (&title, &hint), &lines, cursor_line, up);
+    app.question_row_rects = rects;
 }
 
 fn draw_question_box(
@@ -1731,10 +1759,10 @@ fn draw_question_box(
     area: Rect,
     p: &ThemePalette,
     (title, hint): (&str, &str),
-    lines: &[(String, Style)],
+    lines: &[(String, Style, Option<usize>)],
     cursor_line: usize,
     scroll_up: &mut usize,
-) {
+) -> Vec<(usize, Rect)> {
     let popup = dialog_rect(area, 76, lines.len() + 2);
     frame.render_widget(Clear, popup);
     let buf = frame.buffer_mut();
@@ -1751,15 +1779,21 @@ fn draw_question_box(
     } else {
         hint.to_string()
     };
-    for (i, (line, style)) in lines.iter().skip(scroll).take(view).enumerate() {
-        put_str(
-            buf,
-            popup.x + 2,
-            popup.y + 2 + i as u16,
-            line,
-            *style,
-            inner,
-        );
+    let mut row_rects = Vec::new();
+    for (i, (line, style, row_idx)) in lines.iter().skip(scroll).take(view).enumerate() {
+        let y = popup.y + 2 + i as u16;
+        put_str(buf, popup.x + 2, y, line, *style, inner);
+        if let Some(row_idx) = row_idx {
+            row_rects.push((
+                *row_idx,
+                Rect {
+                    x: popup.x + 2,
+                    y,
+                    width: inner,
+                    height: 1,
+                },
+            ));
+        }
     }
     put_str(
         buf,
@@ -1769,6 +1803,7 @@ fn draw_question_box(
         Style::default().fg(p.fg_muted).bg(p.bg_elevated),
         inner,
     );
+    row_rects
 }
 
 fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {

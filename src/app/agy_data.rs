@@ -84,7 +84,7 @@ pub fn format_reset_countdown_from(reset_time: &str, description: &str, now_secs
     String::new()
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QuotaBucket {
     pub id: String,
     pub name: String,
@@ -94,17 +94,56 @@ pub struct QuotaBucket {
     pub reset_time: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QuotaGroup {
     pub name: String,
     pub description: String,
     pub buckets: Vec<QuotaBucket>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UsageData {
     pub description: String,
     pub groups: Vec<QuotaGroup>,
+}
+
+pub fn usage_cache_path() -> Option<PathBuf> {
+    dirs::cache_dir().map(|c| c.join("xagy/usage.json"))
+}
+
+pub fn load_cached_usage(path: Option<&std::path::Path>) -> Option<UsageData> {
+    let text = std::fs::read_to_string(path?).ok()?;
+    let data: UsageData = serde_json::from_str(&text).ok()?;
+    (!data.groups.is_empty()).then_some(data)
+}
+
+pub fn save_cached_usage(path: Option<&std::path::Path>, data: &UsageData) {
+    let Some(path) = path else {
+        return;
+    };
+    if data.groups.is_empty() {
+        return;
+    }
+    let Ok(text) = serde_json::to_string(data) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, text).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+pub fn clear_cached_usage(path: Option<&std::path::Path>) {
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 impl UsageData {
@@ -658,5 +697,27 @@ mod tests {
             format_reset_countdown_from("2026-12-03T07:12:00Z", "", now),
             "resets in 12m"
         );
+    }
+
+    #[test]
+    fn usage_cache_roundtrip_saves_loads_and_clears() {
+        let dir = std::env::temp_dir().join(format!(
+            "xagy_usage_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("usage.json");
+        assert!(load_cached_usage(Some(&path)).is_none());
+
+        let data = mock_usage_data();
+        save_cached_usage(Some(&path), &data);
+        assert_eq!(load_cached_usage(Some(&path)), Some(data));
+
+        clear_cached_usage(Some(&path));
+        assert!(load_cached_usage(Some(&path)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

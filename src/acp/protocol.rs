@@ -334,6 +334,7 @@ pub struct QuestionRequest {
 pub struct QuestionField {
     pub key: String,
     pub title: String,
+    pub description: Option<String>,
     pub required: bool,
     /// Answer value and label. Empty for a field the user types into.
     pub choices: Vec<(Value, String)>,
@@ -348,6 +349,10 @@ pub struct QuestionField {
 pub enum QuestionAnswer {
     Accept(serde_json::Map<String, Value>),
     Cancel,
+}
+
+fn q_index(key: &str) -> Option<usize> {
+    key.strip_prefix('q')?.parse::<usize>().ok()
 }
 
 impl QuestionRequest {
@@ -368,8 +373,18 @@ impl QuestionRequest {
             .unwrap_or_default();
         let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
 
+        let mut ordered: Vec<(usize, &String, &Value)> = props
+            .iter()
+            .enumerate()
+            .map(|(i, (k, v))| (i, k, v))
+            .collect();
+        ordered.sort_by_key(|(i, k, _)| {
+            let q = q_index(k);
+            (q.is_none(), q.unwrap_or(0), *i)
+        });
+
         let mut fields: Vec<QuestionField> = Vec::new();
-        for (key, spec) in props {
+        for (_, key, spec) in ordered {
             if key
                 .strip_suffix("_other")
                 .is_some_and(|base| props.contains_key(base))
@@ -408,10 +423,15 @@ impl QuestionRequest {
                 ];
             }
             let other = format!("{key}_other");
+            let spec_title = text(spec, "title");
+            let spec_desc = text(spec, "description").filter(|d| !d.is_empty());
+            let title = spec_title
+                .or_else(|| spec_desc.clone())
+                .unwrap_or_else(|| key.clone());
+            let description = spec_desc.filter(|d| d != &title);
             fields.push(QuestionField {
-                title: text(spec, "title")
-                    .or_else(|| text(spec, "description"))
-                    .unwrap_or_else(|| key.clone()),
+                title,
+                description,
                 required: required.contains(&key.as_str()),
                 multiple: kind == "array",
                 number: matches!(kind, "number" | "integer"),
@@ -423,7 +443,9 @@ impl QuestionRequest {
         }
         Some(Self {
             rpc_id,
-            session_id: text(params, "sessionId").unwrap_or_default(),
+            session_id: text(params, "sessionId")
+                .or_else(|| text(params, "session_id"))
+                .unwrap_or_default(),
             message: text(params, "message").unwrap_or_default(),
             fields,
         })
@@ -545,5 +567,31 @@ mod tests {
         assert!(by("many").multiple && by("many").choices.len() == 2);
         assert_eq!(by("ok").choices.len(), 2);
         assert!(by("n").required && by("n").number && by("n").choices.is_empty());
+    }
+
+    #[test]
+    fn sorts_numbered_questions_numerically_and_reads_snake_case_session() {
+        let q = QuestionRequest::parse(
+            serde_json::json!(2),
+            &serde_json::json!({
+                "session_id": "sess-123",
+                "mode": "form",
+                "message": "The agent has 10 questions.",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": { "type": "string", "title": "First", "description": "Extra detail" },
+                        "q10": { "type": "string", "title": "Tenth" },
+                        "q2": { "type": "string", "title": "Second", "description": "Second" }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(q.session_id, "sess-123");
+        let keys: Vec<&str> = q.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["q1", "q2", "q10"]);
+        assert_eq!(q.fields[0].description.as_deref(), Some("Extra detail"));
+        assert_eq!(q.fields[1].description, None);
     }
 }

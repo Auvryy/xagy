@@ -20,14 +20,16 @@ use crossterm::terminal::{
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use xagy::acp::protocol::{InitializeResult, SessionStateInit, SessionSummary, is_sign_in_error};
-use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend};
+use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend, PendingAcpBackend};
 use xagy::app::actions::{
     handle_key_event, handle_mouse_input, handle_paste_event, restore_last_model,
 };
-use xagy::app::agy_data::{agy_program, delete_in_background, remember_agy, resolve_command};
+use xagy::app::agy_data::{
+    agy_program, clear_cached_usage, delete_in_background, remember_agy, resolve_command,
+};
 use xagy::app::agy_settings::AgySettings;
 use xagy::app::commands::split_args;
 use xagy::app::editing;
@@ -38,7 +40,7 @@ use xagy::app::run_command::{
 };
 use xagy::app::send::{leave_session, open_now, send_queued};
 use xagy::app::session_list::unix_seconds;
-use xagy::app::state::{AppState, Job, Turn, UiAsyncEvent};
+use xagy::app::state::{ActiveModal, AppState, Job, Turn, UiAsyncEvent};
 use xagy::app::status::window_title;
 use xagy::app::tools::{artifacts, hooks, tasks};
 use xagy::app::vim::{self, VimMode};
@@ -272,21 +274,9 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     }
 
     let offline = cli.demo || cli.snapshot;
-    let (mut backend, mut backend_rx, init_res): (Arc<dyn AcpBackend>, _, _) = if offline {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let mock = MockAcpBackend::new(tx);
-        let init = mock.initialize().await?;
-        (Arc::new(mock), rx, init)
-    } else {
-        let (stdio, init, rx) = setup::connect(&config.backend).await?;
-        stdio.set_extra_dirs(extra_dirs.clone()).await;
-        (Arc::new(stdio), rx, init)
-    };
-
     let mut app = AppState::new(config.clone(), cwd_str.clone());
     app.sidebar_open &= !cli.no_sidebar;
-    app.agy_server = backend.local_server();
-    app.extra_dirs = extra_dirs;
+    app.extra_dirs = extra_dirs.clone();
     app.start_mode = cli.mode;
     app.config_before_flags = Some((file_config, config));
     app.is_demo = offline;
@@ -296,78 +286,75 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         app.last_model_path = None;
         app.favorites_path = None;
         app.orch_settings_path = None;
+        app.usage_cache_path = None;
         app.agy_settings = AgySettings::load(None, None);
     }
     app.kitty_graphics = !cli.snapshot && supports_kitty_graphics();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiAsyncEvent>();
     app.ui_tx = Some(ui_tx);
-    if let Some(info) = init_res.agent_info {
-        app.agent_name = info.name;
-    }
 
-    if cli.demo {
-        let sess = backend.load_session("demo-session-001", &cwd_str).await?;
-        app.apply_session_init(sess, false);
-        app.session_title = "Demo session".to_string();
-        while let Ok(ev) = backend_rx.try_recv() {
-            app.handle_backend_event(ev);
+    let (mut backend, mut backend_rx, startup_rx, startup_handle, start_opts): (
+        Arc<dyn AcpBackend>,
+        _,
+        _,
+        _,
+        _,
+    ) = if offline {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mock = MockAcpBackend::new(tx);
+        let init = mock.initialize().await?;
+        if let Some(info) = init.agent_info {
+            app.agent_name = info.name;
         }
-    } else if cli.snapshot {
-        let sess = backend.new_session(&cwd_str).await?;
-        app.apply_session_init(sess, true);
+        let backend: Arc<dyn AcpBackend> = Arc::new(mock);
+        app.agy_server = backend.local_server();
+        if cli.demo {
+            let sess = backend.load_session("demo-session-001", &cwd_str).await?;
+            app.apply_session_init(sess, false);
+            app.session_title = "Demo session".to_string();
+            while let Ok(ev) = rx.try_recv() {
+                app.handle_backend_event(ev);
+            }
+            app.refresh_usage(0);
+        } else {
+            let sess = backend.new_session(&cwd_str).await?;
+            app.apply_session_init(sess, true);
+        }
+        (backend, rx, None, None, StartOptions::default())
     } else {
-        let first = open_first_session(
-            backend.as_ref(),
-            &cwd_str,
-            chosen_dir,
-            cli.session.clone(),
-            cli.continue_last,
+        setup::check_command(&app.config.backend)?;
+        app.connecting = true;
+        app.load_cached_usage();
+        let (pending, rx) = PendingAcpBackend::new();
+        let backend: Arc<dyn AcpBackend> = Arc::new(pending);
+        let (startup_tx, startup_rx) = oneshot::channel();
+        let backend_cfg = app.config.backend.clone();
+        let task_cwd = cwd_str.clone();
+        let task_session = cli.session;
+        let task_continue = cli.continue_last;
+        let handle = tokio::spawn(async move {
+            let outcome = start_backend(
+                &backend_cfg,
+                extra_dirs,
+                &task_cwd,
+                chosen_dir,
+                task_session,
+                task_continue,
+            )
+            .await;
+            let _ = startup_tx.send(outcome);
+        });
+        (
+            backend,
+            rx,
+            Some(startup_rx),
+            Some(AbortOnDrop(Some(handle))),
+            StartOptions {
+                model: cli.model,
+                effort: cli.effort,
+            },
         )
-        .await;
-        let first = match first {
-            Err(e) if is_sign_in_error(&format!("{e:#}")) && io::stdin().is_terminal() => {
-                println!("Welcome to xagy. agy is not signed in yet.");
-                setup::login(&app.config.backend).await?;
-                let conn = connect(&app).await?;
-                backend = conn.backend;
-                backend_rx = conn.events;
-                if let Some(info) = conn.init.agent_info {
-                    app.agent_name = info.name;
-                }
-                open_first_session(
-                    backend.as_ref(),
-                    &cwd_str,
-                    chosen_dir,
-                    cli.session,
-                    cli.continue_last,
-                )
-                .await?
-            }
-            Err(e) if is_sign_in_error(&format!("{e:#}")) => {
-                anyhow::bail!("agy is not signed in. Run: xagy login")
-            }
-            other => other?,
-        };
-        let is_new = first.is_new;
-        app.apply_session_init(first.init, is_new);
-        if let Some(past) = first.past {
-            app.session_title = past.display_title().to_string();
-            app.set_workspace(past.cwd);
-            app.shell_previous_cwd = None;
-        }
-        if is_new {
-            restore_last_model(&mut app, &backend).await;
-        }
-        let options = apply_start_options(&mut app, &backend, cli.model, cli.effort, is_new).await;
-        if options.is_err() {
-            delete_unused_sessions(backend.as_ref(), None).await;
-        }
-        options?;
-    }
-
-    if !cli.snapshot {
-        app.refresh_usage(0);
-    }
+    };
 
     if cli.snapshot {
         let test_backend = ratatui::backend::TestBackend::new(cli.width, cli.height);
@@ -386,10 +373,12 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
 
     if let Some(text) = cli.prompt.filter(|t| !t.trim().is_empty()) {
         app.queued.push(text.into());
-        while let Ok(ev) = backend_rx.try_recv() {
-            app.handle_backend_event(ev);
+        if !app.connecting {
+            while let Ok(ev) = backend_rx.try_recv() {
+                app.handle_backend_event(ev);
+            }
+            send_queued(&mut app, &backend).await;
         }
-        send_queued(&mut app, &backend).await;
     }
 
     app.index_files();
@@ -404,6 +393,9 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         &mut backend,
         &mut backend_rx,
         &mut ui_rx,
+        startup_rx,
+        startup_handle,
+        start_opts,
     )
     .await;
 
@@ -423,6 +415,68 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         println!("Resume this conversation with: xagy -r {id}");
     }
     Ok(OK)
+}
+
+struct StartupReady {
+    backend: Arc<dyn AcpBackend>,
+    events: mpsc::UnboundedReceiver<BackendEvent>,
+    init: InitializeResult,
+    first: First,
+}
+
+enum StartupOutcome {
+    Ready(Box<StartupReady>),
+    NeedsSignIn,
+    Failed(anyhow::Error),
+}
+
+#[derive(Default)]
+struct StartOptions {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn start_backend(
+    cfg: &xagy::config::BackendConfig,
+    extra_dirs: Vec<String>,
+    cwd: &str,
+    chosen_dir: bool,
+    session: Option<String>,
+    continue_last: bool,
+) -> StartupOutcome {
+    let (stdio, init, events) = match setup::connect(cfg).await {
+        Ok(res) => res,
+        Err(e) if is_sign_in_error(&format!("{e:#}")) => return StartupOutcome::NeedsSignIn,
+        Err(e) => return StartupOutcome::Failed(e),
+    };
+    stdio.set_extra_dirs(extra_dirs).await;
+    let backend: Arc<dyn AcpBackend> = Arc::new(stdio);
+    match open_first_session(backend.as_ref(), cwd, chosen_dir, session, continue_last).await {
+        Ok(first) => StartupOutcome::Ready(Box::new(StartupReady {
+            backend,
+            events,
+            init,
+            first,
+        })),
+        Err(e) if is_sign_in_error(&format!("{e:#}")) => StartupOutcome::NeedsSignIn,
+        Err(e) => StartupOutcome::Failed(e),
+    }
 }
 
 /// Model, thinking level and mode given on the command line. Not saved.
@@ -512,16 +566,14 @@ async fn open_first_session(
 struct Connection {
     backend: Arc<dyn AcpBackend>,
     events: mpsc::UnboundedReceiver<BackendEvent>,
-    init: InitializeResult,
 }
 
 async fn connect(app: &AppState) -> Result<Connection> {
-    let (backend, init, events) = setup::connect(&app.config.backend).await?;
+    let (backend, _init, events) = setup::connect(&app.config.backend).await?;
     backend.set_extra_dirs(app.extra_dirs.clone()).await;
     Ok(Connection {
         backend: Arc::new(backend),
         events,
-        init,
     })
 }
 
@@ -685,13 +737,16 @@ async fn run_job(
         Job::Logout => {
             backend.logout().await?;
             app.usage_data = None;
+            app.usage_fetched_at = None;
+            app.usage_post_turn_refresh_at = None;
+            clear_cached_usage(app.usage_cache_path.as_deref());
             app.ask_to_sign_in();
         }
         Job::Doctor => {
             setup::doctor(&cfg).await;
             println!("\nPress Enter to go back to xagy.");
             let _ = io::stdin().read_line(&mut String::new());
-            if app.agent_lost.is_some() {
+            if app.agent_lost.is_some() || (!app.is_demo && app.session_id.is_none()) {
                 reconnect(app, backend, backend_rx, None).await?;
             }
         }
@@ -735,12 +790,31 @@ fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn usage_refresh_interval(app: &AppState) -> Option<Duration> {
+    if app.is_demo || app.connecting || app.agent_lost.is_some() {
+        return None;
+    }
+    if app.modal == ActiveModal::UsageModal {
+        Some(Duration::from_secs(10))
+    } else if app.streaming {
+        Some(Duration::from_secs(15))
+    } else if app.config.ui.status_line.iter().any(|s| s == "quota") {
+        Some(Duration::from_secs(30))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut AppState,
     backend: &mut Arc<dyn AcpBackend>,
     backend_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
     ui_rx: &mut mpsc::UnboundedReceiver<UiAsyncEvent>,
+    mut startup_rx: Option<oneshot::Receiver<StartupOutcome>>,
+    mut startup_handle: Option<AbortOnDrop>,
+    mut start_opts: StartOptions,
 ) -> Result<()> {
     let (theme_tx, mut theme_rx) = mpsc::unbounded_channel::<()>();
     let mut _accent_watcher =
@@ -815,6 +889,11 @@ async fn run_event_loop(
         delete_unused_sessions(backend.as_ref(), app.session_id.as_deref()).await;
 
         if let Some(job) = app.job.take() {
+            if matches!(job, Job::Login | Job::Doctor | Job::Reconnect) {
+                startup_handle = None;
+                startup_rx = None;
+                app.connecting = false;
+            }
             let needs_terminal = !matches!(job, Job::Reconnect | Job::Logout | Job::Open(_));
             // Stop reading keys first, or the other program would miss some
             drop(reader);
@@ -843,6 +922,8 @@ async fn run_event_loop(
                     app.turns.push(Turn::Notice(text));
                     app.conv_follow_tail = true;
                 }
+            } else {
+                send_queued(app, backend).await;
             }
             app.focused = None;
             app.render_dirty = true;
@@ -850,16 +931,34 @@ async fn run_event_loop(
             continue;
         }
 
-        let animating = app.is_animating();
-        let tick_sleep = if animating {
-            tokio::time::sleep(Duration::from_millis(36))
-        } else if let Some(rem) = app.toast_remaining() {
-            // One-shot wake when toast expires instead of 28 FPS spin
-            tokio::time::sleep(rem + Duration::from_millis(16))
+        let now = Instant::now();
+        let mut sleep_dur = if app.is_animating() {
+            Duration::from_millis(36)
         } else {
             // Zero-CPU idle: no cursor blink or background redraws
-            tokio::time::sleep(Duration::from_secs(300))
+            Duration::from_secs(300)
         };
+        if let Some(rem) = app.toast_remaining() {
+            // One-shot wake when toast expires instead of 28 FPS spin
+            sleep_dur = sleep_dur.min(rem + Duration::from_millis(16));
+        }
+        if let Some(at) = app.usage_post_turn_refresh_at {
+            sleep_dur =
+                sleep_dur.min(at.saturating_duration_since(now) + Duration::from_millis(16));
+        }
+        if app.modal == ActiveModal::UsageModal {
+            sleep_dur = sleep_dur.min(Duration::from_secs(1));
+        }
+        if !app.usage_loading
+            && let Some(interval) = usage_refresh_interval(app)
+        {
+            let rem = match app.usage_fetched_at {
+                Some(ts) => interval.saturating_sub(ts.elapsed()),
+                None => Duration::ZERO,
+            };
+            sleep_dur = sleep_dur.min(rem + Duration::from_millis(16));
+        }
+        let tick_sleep = tokio::time::sleep(sleep_dur);
         tokio::pin!(tick_sleep);
 
         tokio::select! {
@@ -867,7 +966,15 @@ async fn run_event_loop(
                 match maybe_ev {
                     // Windows also reports when a key is released
                     Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Release => {}
-                    Some(Ok(Event::FocusGained)) => app.focused = Some(true),
+                    Some(Ok(Event::FocusGained)) => {
+                        app.focused = Some(true);
+                        if !app.connecting {
+                            app.refresh_usage(2);
+                            if app.usage_loading {
+                                dirty = true;
+                            }
+                        }
+                    }
                     Some(Ok(Event::FocusLost)) => app.focused = Some(false),
                     Some(Ok(Event::Key(key))) => {
                         handle_key_event(app, backend, key).await;
@@ -887,6 +994,68 @@ async fn run_event_loop(
                         dirty = true;
                     }
                     Some(Err(_)) | None => break,
+                }
+            }
+            res = async { startup_rx.as_mut().unwrap().await }, if startup_rx.is_some() => {
+                startup_rx = None;
+                if let Some(mut guard) = startup_handle.take() {
+                    guard.disarm();
+                }
+                app.connecting = false;
+                match res {
+                    Ok(StartupOutcome::Ready(ready)) => {
+                        let StartupReady {
+                            backend: real,
+                            events,
+                            init,
+                            first,
+                        } = *ready;
+                        *backend = real;
+                        *backend_rx = events;
+                        app.agy_server = backend.local_server();
+                        if let Some(info) = init.agent_info {
+                            app.agent_name = info.name;
+                        }
+                        let is_new = first.is_new;
+                        app.apply_session_init(first.init, is_new);
+                        if let Some(past) = first.past {
+                            app.session_title = past.display_title().to_string();
+                            app.set_workspace(past.cwd);
+                            app.shell_previous_cwd = None;
+                        }
+                        app.usage_loading = false;
+                        app.refresh_usage(0);
+                        if is_new && start_opts.model.is_none() {
+                            restore_last_model(app, backend).await;
+                        }
+                        let options = apply_start_options(
+                            app,
+                            backend,
+                            start_opts.model.take(),
+                            start_opts.effort.take(),
+                            is_new,
+                        )
+                        .await;
+                        if options.is_err() {
+                            delete_unused_sessions(backend.as_ref(), None).await;
+                        }
+                        options?;
+                        while let Ok(ev) = backend_rx.try_recv() {
+                            app.handle_backend_event(ev);
+                        }
+                        send_queued(app, backend).await;
+                        dirty = true;
+                    }
+                    Ok(StartupOutcome::NeedsSignIn) => {
+                        app.usage_loading = false;
+                        if io::stdin().is_terminal() {
+                            app.job = Some(Job::Login);
+                        } else {
+                            anyhow::bail!("agy is not signed in. Run: xagy login");
+                        }
+                    }
+                    Ok(StartupOutcome::Failed(e)) => return Err(e),
+                    Err(_) => anyhow::bail!("Startup task stopped unexpectedly"),
                 }
             }
             Some(bev) = backend_rx.recv() => {
@@ -930,6 +1099,20 @@ async fn run_event_loop(
                     dirty = true;
                 }
                 if app.toast.take_if(|t| t.expires_at <= now).is_some() {
+                    dirty = true;
+                }
+                if app.usage_post_turn_refresh_at.take_if(|t| *t <= now).is_some() {
+                    app.refresh_usage(0);
+                    dirty = true;
+                }
+                if !app.usage_loading
+                    && let Some(interval) = usage_refresh_interval(app)
+                    && app.usage_fetched_at.is_none_or(|t| t.elapsed() >= interval)
+                {
+                    app.refresh_usage(0);
+                    dirty = true;
+                }
+                if app.modal == ActiveModal::UsageModal {
                     dirty = true;
                 }
             }

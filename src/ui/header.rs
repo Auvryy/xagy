@@ -10,10 +10,19 @@ use crate::app::{AppState, status};
 use crate::ui::conversation::{pulse_level, pulse_style};
 
 pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
+    const SPIN: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
     let p = &app.palette;
     let bg = p.bg_base;
-    let dot = if app.streaming { "◉" } else { "●" };
-    let dot_style = if let Some(since) = app.working_since {
+    let dot = if app.connecting {
+        SPIN[app.spinner_tick % SPIN.len()]
+    } else if app.streaming {
+        '◉'
+    } else {
+        '●'
+    };
+    let dot_style = if app.connecting {
+        Style::default().fg(p.warning).bg(bg)
+    } else if let Some(since) = app.working_since {
         pulse_style(p, pulse_level(since.elapsed().as_secs_f32()))
     } else if app.agent_lost.is_some() {
         Style::default().fg(p.error).bg(bg)
@@ -51,6 +60,11 @@ pub fn render_header(frame: &mut Frame, area: Rect, app: &AppState) {
                 .fg(p.accent_primary)
                 .bg(bg)
                 .add_modifier(Modifier::BOLD),
+        ));
+    } else if app.connecting {
+        spans.push(Span::styled(
+            "  ·  Connecting…",
+            Style::default().fg(p.fg_muted).bg(bg),
         ));
     }
 

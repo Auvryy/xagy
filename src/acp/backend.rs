@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::acp::agy_api::AgyApi;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use tokio::sync::mpsc;
 
 use crate::acp::protocol::{
     InitializeResult, PermissionDecision, PermissionRequest, PromptImage, PromptResult,
@@ -112,5 +113,79 @@ pub trait AcpBackend: Send + Sync {
 
     async fn logout(&self) -> Result<()> {
         bail!("this agent has no sign-out")
+    }
+}
+
+/// Placeholder backend used while `agy` is still starting up in the background.
+/// Retains `_event_tx` so `backend_rx.recv()` stays pending instead of busy-looping.
+pub struct PendingAcpBackend {
+    _event_tx: mpsc::UnboundedSender<BackendEvent>,
+}
+
+impl PendingAcpBackend {
+    pub fn new() -> (Self, mpsc::UnboundedReceiver<BackendEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { _event_tx: tx }, rx)
+    }
+}
+
+#[async_trait]
+impl AcpBackend for PendingAcpBackend {
+    async fn initialize(&self) -> Result<InitializeResult> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn list_sessions(&self, _cwd: &str) -> Result<Vec<SessionSummary>> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn new_session(&self, _cwd: &str) -> Result<SessionStateInit> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn load_session(&self, _session_id: &str, _cwd: &str) -> Result<SessionStateInit> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn close_session(&self, _session_id: &str) -> Result<()> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn start_prompt(
+        &self,
+        _session_id: &str,
+        _text: &str,
+        _images: &[PromptImage],
+    ) -> Result<()> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn cancel(&self, _session_id: &str) -> Result<()> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn set_model(&self, _session_id: &str, _model_id: &str) -> Result<()> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn set_mode(&self, _session_id: &str, _mode_id: &str) -> Result<()> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn set_config_option(
+        &self,
+        _session_id: &str,
+        _config_id: &str,
+        _value: &str,
+    ) -> Result<()> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn respond_permission(
+        &self,
+        _request: &PermissionRequest,
+        _decision: PermissionDecision,
+    ) -> Result<()> {
+        bail!("Starting agy… one moment")
     }
 }

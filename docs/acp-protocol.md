@@ -259,7 +259,7 @@ Observed in the `initialize` result of agy 1.5.23:
 
 Some features bypass the protocol (`src/app/agy_data.rs`, `src/app/models.rs`):
 
-- `/usage` calls `RetrieveUserQuotaSummary` on agy's local server. If that fails, it runs `agy usage --json`, which takes seconds. Both also happen at startup, and after a turn if the data is more than 5 seconds old.
+- `/usage` calls `RetrieveUserQuotaSummary` on agy's local server (showing the last cached quota at startup until the live call finishes). If that fails, it runs `agy usage --json`, which takes seconds. It refreshes immediately when `/usage` opens, after each turn (plus a short follow-up), when the terminal window regains focus, and periodically while open or shown in the status bar.
 - `/rename`, `/rewind`, `/artifact`, `/projects`, the background commands in `/tasks` and voice input also use agy's local server (`src/acp/agy_api.rs`). It listens on `127.0.0.1` and only accepts requests with a token that xagy makes at each start. Google does not document it.
 - `/mcp`, `/plugins`, `/agents` and `/changelog` run the `agy` command with that name.
 - `/agy` runs `agy --conversation <id>` in the terminal.

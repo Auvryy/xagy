@@ -943,7 +943,7 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         }
     }
 
-    if app.agent_lost.is_some() || app.session_id.is_none() {
+    if app.agent_lost.is_some() || (!app.connecting && app.session_id.is_none()) {
         // The prompt stays in the editor until agy is back
         app.job = Some(Job::Reconnect);
         return;
@@ -983,6 +983,10 @@ pub(super) async fn open_session_switcher(
     backend: &Arc<dyn AcpBackend>,
     query: &str,
 ) {
+    if app.connecting {
+        app.set_toast("Starting agy… one moment");
+        return;
+    }
     match backend.list_sessions(&app.cwd).await {
         Ok(mut list) => {
             // Newest first. agy sends them in another order.
@@ -1575,6 +1579,24 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
                 return;
             }
+            if app.modal == ActiveModal::Question {
+                if let Some(&(row_idx, _)) = app.question_row_rects.iter().find(|(_, r)| hit(*r))
+                    && let Some(q) = app.question.as_mut()
+                {
+                    app.request_guard.clear();
+                    q.selected = row_idx;
+                    if q.field().is_some_and(|f| f.multiple) {
+                        if !q.on_other()
+                            && let Some(on) = q.checked.get_mut(row_idx)
+                        {
+                            *on = !*on;
+                        }
+                    } else if !q.on_other() {
+                        app.clicked_key = Some(ENTER);
+                    }
+                }
+                return;
+            }
             if app.modal != ActiveModal::None {
                 return;
             }
@@ -1792,7 +1814,7 @@ pub async fn restore_last_model(app: &mut AppState, backend: &Arc<dyn AcpBackend
 
 pub(super) fn open_usage_modal(app: &mut AppState) {
     app.modal = ActiveModal::UsageModal;
-    app.refresh_usage(5);
+    app.refresh_usage(0);
 }
 
 fn jump_prompt(app: &mut AppState, forward: bool) {
