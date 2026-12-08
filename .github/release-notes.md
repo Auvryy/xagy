@@ -1,11 +1,10 @@
-xagy now displays pasted and sent images in a compact horizontal strip with `+N` overflow badges and interactive navigation, and keeps the side `Tab` chip visible whenever the side panels are closed.
+xagy now lets non-glass users customize the solid background color with theme-matched surfaces, 13 curated presets (including OLED black and light Soft Paper), or any `#rrggbb` hex color with automatic contrast adaptation, and syncs upstream `agy` color-scheme settings.
 
 ## Changed
 
-- **Horizontal chat image strips & `+N` overflow badges:** multi-image messages now lay out thumbnails side-by-side on one compact row instead of stacking vertically, with a `+N` badge on the last fitted thumbnail (rendered as a composited PNG pill in Kitty Graphics mode and as a dimmed half-block tile with an accent pill in fallback terminals) and clickable `[‹]`/`[›]` paging controls on the message header.
-- **Composer attachment strip paging & overflow badges:** pasting more images than fit in the composer now shows `+N` on the last fitted thumbnail and clickable `[‹]`/`[›]` range controls (`start–end/total`) in the attachment header.
-- **Clickable & scrollable `ImagePreview` navigation:** the zoomed preview modal adds clickable `‹`/`›` side arrows, a centered `[← Prev]` / page numbers / `[Next →]` bar clear of the image rect, mouse wheel stepping, and `Home`/`End`/`1`–`9` keyboard jumps.
-- **Persistent side `Tab` chip:** the right-edge `Tab` handle stays visible whenever the sidebar is closed (on the welcome screen, `/new` chats, active/scrolled conversations, and diff view).
+- **Customizable solid background colors:** non-glass users (`glass = false`) can pick from 13 background presets (`auto`, `pitch-black`, `midnight`, `obsidian`, `slate`, `tokyo-indigo`, `catppuccin-mocha`, `rose-plum`, `deep-forest`, `gruvbox-warm`, `nord-polar`, `warm-espresso`, `soft-paper`) or any `#rrggbb` custom hex via the new `Background` category or `[b]` cycle in `/theme` (`Alt+T`), `Solid background` in `/settings`, `/background` (alias `/bg`), `--background <COLOR>`, or `[theme] background` in `config.toml`.
+- **Theme-matched surfaces & automatic WCAG contrast:** `background = "auto"` adapts the solid backdrop to match the active built-in theme (and synced Matugen/Caelestia/Pywal background colors), while dark, mid-gray, and light surfaces (including `Soft Paper`) automatically compute panel elevation, muted tones, activity graph cells, and WCAG-compliant foreground and syntax contrast.
+- **Upstream `agy` settings sync:** added `darkColorScheme` and `lightColorScheme` to `assets/agy-settings.json` and documented them in `docs/agy-features.md` (fixes #1).
 
 ## Install or update
 
