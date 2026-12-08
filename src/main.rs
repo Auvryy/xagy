@@ -831,7 +831,7 @@ async fn run_event_loop(
         AccentWatcher::start(&app.config.theme.resolved_watcher_path(), theme_tx.clone());
     let mut reader = EventStream::new();
     let mut dirty = true;
-    let mut last_kitty_keys: Vec<(u32, ratatui::layout::Rect)> = Vec::new();
+    let mut last_kitty_keys: Vec<(u32, ratatui::layout::Rect, usize)> = Vec::new();
     let mut kitty_resized = false;
     let mut last_cursor: Option<VimMode> = None;
     let mut last_title = String::new();
@@ -856,10 +856,10 @@ async fn run_event_loop(
             let _ = io::stdout().write_all(b"\x1b[?2026h");
             let draw_res = terminal.draw(|f| ui::draw(f, app));
             if app.kitty_graphics {
-                let cur_keys: Vec<(u32, ratatui::layout::Rect)> = app
+                let cur_keys: Vec<(u32, ratatui::layout::Rect, usize)> = app
                     .kitty_placements
                     .iter()
-                    .map(|p| (p.id, p.rect))
+                    .map(|p| (p.id, p.rect, p.badge))
                     .collect();
                 if cur_keys != last_kitty_keys || (kitty_resized && !cur_keys.is_empty()) {
                     let mut stdout = io::stdout();

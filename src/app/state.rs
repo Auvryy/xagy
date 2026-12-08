@@ -105,6 +105,7 @@ pub struct KittyImagePlacement {
     pub id: u32,
     pub rect: Rect,
     pub png_base64: String,
+    pub badge: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,11 +369,27 @@ pub struct ConvImageSlot {
     pub img_idx: usize,
     pub line_start: usize,
     pub line_height: usize,
+    pub col_offset: u16,
+    pub col_width: u16,
+    pub overflow_more: usize,
     pub image_id: usize,
     pub width: u32,
     pub height: u32,
     pub thumb_rgb: Vec<Vec<(u8, u8, u8)>>,
     pub png_base64: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConvImageNav {
+    pub turn_idx: usize,
+    pub line_offset: usize,
+    pub prev_col: u16,
+    pub prev_width: u16,
+    pub next_col: u16,
+    pub next_width: u16,
+    pub can_prev: bool,
+    pub can_next: bool,
+    pub max_offset: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -430,6 +447,7 @@ pub struct ComposerState {
     pub cmd_popup: PopupState,
     pub images: Vec<ImageAttachment>,
     pub next_image_id: usize,
+    pub image_offset: usize,
     pub vim: VimState,
 }
 
@@ -446,6 +464,7 @@ impl Default for ComposerState {
             cmd_popup: PopupState::default(),
             images: Vec::new(),
             next_image_id: 1,
+            image_offset: 0,
             vim: VimState::default(),
         }
     }
@@ -473,6 +492,7 @@ impl ComposerState {
         self.file_popup.active = false;
         self.cmd_popup.active = false;
         self.images.clear();
+        self.image_offset = 0;
         self.vim.on_clear();
     }
 
@@ -903,7 +923,10 @@ pub struct AppState {
     pub orchestrator_phase: OrchestratorPhase,
     pub image_remove_rects: Vec<(usize, Rect)>,
     pub image_preview_rects: Vec<(usize, Rect)>,
+    pub composer_image_nav_rects: Vec<(i32, usize, Rect)>,
     pub chat_image_preview_rects: Vec<(usize, usize, Rect)>,
+    pub chat_image_offsets: HashMap<usize, usize>,
+    pub chat_image_nav_rects: Vec<(usize, i32, usize, Rect)>,
     pub image_preview_idx: usize,
     pub preview_chat_image: Option<(usize, usize)>,
     pub draft_images_dir: Option<std::path::PathBuf>,
@@ -911,6 +934,7 @@ pub struct AppState {
     pub cached_session_images: HashMap<usize, Vec<ImageAttachment>>,
     /// The enlarged image, with its number and size in cells.
     pub preview_cache: Option<(usize, Rect, PreviewImage)>,
+    pub overflow_thumb_cache: HashMap<(usize, usize), String>,
     pub usage_data: Option<UsageData>,
     pub usage_loading: bool,
     pub usage_refresh_queued: bool,
@@ -985,6 +1009,9 @@ pub struct AppState {
     pub preview_modal_rect: Option<Rect>,
     pub preview_remove_rect: Option<Rect>,
     pub preview_close_rect: Option<Rect>,
+    pub preview_prev_rects: Vec<Rect>,
+    pub preview_next_rects: Vec<Rect>,
+    pub preview_index_rects: Vec<(usize, Rect)>,
     pub config_save_path: Option<std::path::PathBuf>,
     /// Config as read from the file, and after command line flags were applied.
     pub config_before_flags: Option<(Config, Config)>,
@@ -1118,13 +1145,17 @@ impl AppState {
             orchestrator_phase: OrchestratorPhase::Idle,
             image_remove_rects: Vec::new(),
             image_preview_rects: Vec::new(),
+            composer_image_nav_rects: Vec::new(),
             chat_image_preview_rects: Vec::new(),
+            chat_image_offsets: HashMap::new(),
+            chat_image_nav_rects: Vec::new(),
             image_preview_idx: 0,
             preview_chat_image: None,
             draft_images_dir: None,
             session_images_dir: None,
             cached_session_images: HashMap::new(),
             preview_cache: None,
+            overflow_thumb_cache: HashMap::new(),
             usage_data: None,
             usage_loading: false,
             usage_refresh_queued: false,
@@ -1182,6 +1213,9 @@ impl AppState {
             preview_modal_rect: None,
             preview_remove_rect: None,
             preview_close_rect: None,
+            preview_prev_rects: Vec::new(),
+            preview_next_rects: Vec::new(),
+            preview_index_rects: Vec::new(),
             config_save_path: Some(Config::config_path()),
             config_before_flags: None,
             saved_config: None,
@@ -2044,6 +2078,8 @@ impl AppState {
         }
         if clear_turns {
             self.turns.clear();
+            self.chat_image_offsets.clear();
+            self.overflow_thumb_cache.clear();
             self.shell_context.clear();
             self.tool_calls.clear();
             self.tool_index.clear();

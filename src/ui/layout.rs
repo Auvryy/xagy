@@ -26,6 +26,9 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     app.preview_modal_rect = None;
     app.preview_remove_rect = None;
     app.preview_close_rect = None;
+    app.preview_prev_rects.clear();
+    app.preview_next_rects.clear();
+    app.preview_index_rects.clear();
     app.session_modal_rect = None;
     app.session_rows_rect = None;
     app.key_buttons.clear();
@@ -101,11 +104,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
         }
         app.main_pane_rect = root[2];
         app.sidebar_rect = None;
-        if app.turns.is_empty()
-            && !app.sidebar_open
-            && !app.diff_inspector_open
-            && root[2].width >= SIDEBAR_MIN_WIDTH
-        {
+        if !app.sidebar_open && root[2].width >= SIDEBAR_MIN_WIDTH {
             app.tab_chip_rect = render_tab_chip(root[2], frame.buffer_mut(), &app.palette);
         }
         None

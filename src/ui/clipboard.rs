@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, Cursor, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -7,6 +8,9 @@ use base64::engine::general_purpose::STANDARD;
 use image::ImageFormat;
 use image::imageops::FilterType;
 use ratatui::layout::Rect;
+
+pub const OVERFLOW_TILE_PX_W: u32 = 320;
+pub const OVERFLOW_TILE_PX_H: u32 = 160;
 
 #[derive(Debug, Clone)]
 pub struct ImageAttachment {
@@ -45,6 +49,171 @@ pub fn encode_resized_png_base64(raw_bytes: &[u8], max_w: u32, max_h: u32) -> Op
         .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
         .ok()?;
     Some(STANDARD.encode(&buf))
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        _ => [0; 7],
+    }
+}
+
+fn blend_rgba(dst: &mut image::Rgba<u8>, src: [u8; 4]) {
+    let a = src[3] as f32 / 255.0;
+    let inv = 1.0 - a;
+    dst[0] = (src[0] as f32 * a + dst[0] as f32 * inv).round() as u8;
+    dst[1] = (src[1] as f32 * a + dst[1] as f32 * inv).round() as u8;
+    dst[2] = (src[2] as f32 * a + dst[2] as f32 * inv).round() as u8;
+    dst[3] = 255;
+}
+
+/// Render a dimmed thumbnail PNG with a crisp centered `+N` pill badge for Kitty Graphics mode.
+pub fn encode_overflow_thumb_png_base64(thumb_png_b64: &str, overflow: usize) -> Option<String> {
+    if overflow == 0 {
+        return Some(thumb_png_b64.to_string());
+    }
+    let raw = STANDARD.decode(thumb_png_b64).ok()?;
+    let dyn_img = image::load_from_memory(&raw).ok()?;
+    let (ow, oh) = (dyn_img.width().max(1), dyn_img.height().max(1));
+    let scale = (OVERFLOW_TILE_PX_W as f32 / ow as f32).min(OVERFLOW_TILE_PX_H as f32 / oh as f32);
+    let tw = ((ow as f32 * scale).round() as u32).clamp(1, OVERFLOW_TILE_PX_W);
+    let th = ((oh as f32 * scale).round() as u32).clamp(1, OVERFLOW_TILE_PX_H);
+
+    let rgba = dyn_img.to_rgba8();
+    let resized = image::imageops::resize(&rgba, tw, th, FilterType::Triangle);
+
+    let scrim = [20u8, 24u8, 34u8, 255u8];
+    let mut canvas =
+        image::RgbaImage::from_pixel(OVERFLOW_TILE_PX_W, OVERFLOW_TILE_PX_H, image::Rgba(scrim));
+    let off_x = (OVERFLOW_TILE_PX_W - tw) / 2;
+    let off_y = (OVERFLOW_TILE_PX_H - th) / 2;
+    for y in 0..th {
+        for x in 0..tw {
+            let p = resized.get_pixel(x, y);
+            let a = (p[3] as f32 / 255.0) * 0.42;
+            let inv = 1.0 - a;
+            let r = (p[0] as f32 * a + scrim[0] as f32 * inv).round() as u8;
+            let g = (p[1] as f32 * a + scrim[1] as f32 * inv).round() as u8;
+            let b = (p[2] as f32 * a + scrim[2] as f32 * inv).round() as u8;
+            canvas.put_pixel(off_x + x, off_y + y, image::Rgba([r, g, b, 255]));
+        }
+    }
+
+    let label = format!("+{overflow}");
+    let chars: Vec<char> = label.chars().collect();
+    let glyph_units = (chars.len() as u32 * 6).saturating_sub(1);
+    let px_scale = ((OVERFLOW_TILE_PX_W - 64) / glyph_units.max(1))
+        .min((OVERFLOW_TILE_PX_H - 48) / 7)
+        .clamp(2, 7);
+    let text_w = glyph_units * px_scale;
+    let text_h = 7 * px_scale;
+    let pad_x = (px_scale * 3).min((OVERFLOW_TILE_PX_W.saturating_sub(text_w)) / 2);
+    let pad_y = (px_scale * 2).min((OVERFLOW_TILE_PX_H.saturating_sub(text_h)) / 2);
+    let pill_w = (text_w + pad_x * 2).min(OVERFLOW_TILE_PX_W);
+    let pill_h = (text_h + pad_y * 2).min(OVERFLOW_TILE_PX_H);
+    let pill_x0 = (OVERFLOW_TILE_PX_W - pill_w) / 2;
+    let pill_y0 = (OVERFLOW_TILE_PX_H - pill_h) / 2;
+    let pill_x1 = pill_x0 + pill_w;
+    let pill_y1 = pill_y0 + pill_h;
+
+    let pill_fill = [12u8, 16u8, 26u8, 215u8];
+    let pill_border = [220u8, 230u8, 245u8, 220u8];
+    for y in pill_y0..pill_y1 {
+        let dy_edge = (y - pill_y0).min(pill_y1 - 1 - y);
+        for x in pill_x0..pill_x1 {
+            let dx_edge = (x - pill_x0).min(pill_x1 - 1 - x);
+            if (dx_edge == 0 && dy_edge <= 1) || (dy_edge == 0 && dx_edge <= 1) {
+                continue;
+            }
+            let src = if dx_edge == 0 || dy_edge == 0 || (dx_edge == 1 && dy_edge == 1) {
+                pill_border
+            } else {
+                pill_fill
+            };
+            blend_rgba(canvas.get_pixel_mut(x, y), src);
+        }
+    }
+
+    let text_x0 = pill_x0 + (pill_w.saturating_sub(text_w)) / 2;
+    let text_y0 = pill_y0 + (pill_h.saturating_sub(text_h)) / 2;
+    for (ci, ch) in chars.into_iter().enumerate() {
+        let rows = glyph_5x7(ch);
+        let gx0 = text_x0 + (ci as u32 * 6) * px_scale;
+        for (ry, row_bits) in rows.into_iter().enumerate() {
+            for rx in 0..5u32 {
+                if (row_bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..px_scale {
+                        for sx in 0..px_scale {
+                            let px = gx0 + rx * px_scale + sx;
+                            let py = text_y0 + ry as u32 * px_scale + sy;
+                            if px < OVERFLOW_TILE_PX_W && py < OVERFLOW_TILE_PX_H {
+                                canvas.put_pixel(px, py, image::Rgba([255, 255, 255, 255]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    canvas
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .ok()?;
+    Some(STANDARD.encode(&out))
+}
+
+pub fn cached_overflow_thumb_png(
+    cache: &mut HashMap<(usize, usize), String>,
+    img_id: usize,
+    thumb_png_b64: &str,
+    overflow: usize,
+) -> String {
+    if overflow == 0 {
+        return thumb_png_b64.to_string();
+    }
+    if let Some(cached) = cache.get(&(img_id, overflow)) {
+        return cached.clone();
+    }
+    let encoded = encode_overflow_thumb_png_base64(thumb_png_b64, overflow)
+        .unwrap_or_else(|| thumb_png_b64.to_string());
+    if cache.len() > 64 {
+        cache.clear();
+    }
+    cache.insert((img_id, overflow), encoded.clone());
+    encoded
 }
 
 /// Compute aspect-ratio-preserving cell bounds centered within `area` (assuming cell W:H ≈ 1:2).
@@ -411,5 +580,29 @@ mod tests {
         assert!(s.contains("C=1,q=2,m=1;"));
         assert!(s.contains("\x1b_Gm=0,q=2;"));
         assert!(s.ends_with("\x1b[u"));
+    }
+
+    #[test]
+    fn overflow_thumb_badge_produces_scaled_png_overlay() {
+        let img = image::RgbImage::from_fn(8, 8, |x, y| {
+            image::Rgb([(x * 30) as u8, (y * 30) as u8, 210])
+        });
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        let att = decode_image_attachment(1, png_bytes, None).unwrap();
+
+        for overflow in [2usize, 12usize] {
+            let badge_b64 = encode_overflow_thumb_png_base64(&att.thumb_png_base64, overflow)
+                .expect("overlay PNG encoding should succeed");
+            assert_ne!(badge_b64, att.thumb_png_base64);
+            let decoded_bytes = STANDARD.decode(&badge_b64).unwrap();
+            let badge_img = image::load_from_memory(&decoded_bytes).unwrap();
+            assert_eq!(
+                (badge_img.width(), badge_img.height()),
+                (OVERFLOW_TILE_PX_W, OVERFLOW_TILE_PX_H)
+            );
+        }
     }
 }

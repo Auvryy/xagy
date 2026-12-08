@@ -5,15 +5,21 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::keymap;
-use crate::app::state::{AppState, ConvImageSlot, Turn, display_path, expand_tabs, wrap_line};
+use crate::app::state::{
+    AppState, ConvImageNav, ConvImageSlot, Turn, display_path, expand_tabs, fit, wrap_line,
+};
 use crate::app::tools::tasks::duration;
 use crate::markdown::{CodeBlock, Join, MarkdownLook, Row, render_markdown};
 use crate::theme::ThemePalette;
 
 /// Longer lines of command output are cut on screen.
 const LONGEST_LINE: usize = 2000;
+const CHAT_THUMB_W: usize = 16;
+const CHAT_THUMB_H: usize = 4;
+const CHAT_THUMB_GAP: usize = 2;
 
 #[derive(Debug, Default)]
 struct Part {
@@ -22,6 +28,7 @@ struct Part {
     /// Their lines count from the start of the part.
     code: Vec<CodeBlock>,
     images: Vec<ConvImageSlot>,
+    image_nav: Option<ConvImageNav>,
     is_prompt: bool,
     /// The line where it starts in the chat.
     start: usize,
@@ -76,6 +83,12 @@ impl Transcript {
     pub fn images(&self) -> impl Iterator<Item = (usize, &ConvImageSlot)> {
         let parts = self.parts.iter();
         parts.flat_map(|p| p.images.iter().map(|i| (p.start + i.line_start, i)))
+    }
+
+    /// Inline horizontal carousel navigation controls for multi-image turns.
+    pub fn image_navs(&self) -> impl Iterator<Item = (usize, &ConvImageNav)> {
+        let parts = self.parts.iter();
+        parts.flat_map(|p| p.image_nav.iter().map(|n| (p.start + n.line_offset, n)))
     }
 
     /// The last code block that starts above this line, or else the first one.
@@ -195,8 +208,9 @@ impl Writer<'_> {
                 text,
                 images,
             } => {
+                let img_offset = self.app.chat_image_offsets.get(&i).copied().unwrap_or(0);
                 let images: Vec<usize> = images.iter().map(|i| i.id).collect();
-                hash(&(0, prompt_index, text, images))
+                hash(&(0, prompt_index, text, images, img_offset))
             }
             Turn::Interrupted => 1,
             Turn::Notice(text) => hash(&(2, text)),
@@ -241,17 +255,34 @@ impl Writer<'_> {
                 images,
             } => {
                 part.is_prompt = true;
-                lines.push(
-                    Line::from(vec![
-                        Span::styled("┃ ", accent),
-                        Span::styled(
-                            format!("YOU #{prompt_index}"),
-                            accent.add_modifier(Modifier::BOLD),
-                        ),
-                    ])
-                    .into(),
-                );
-                for (img_idx, img) in images.iter().enumerate() {
+                let avail_w = if self.width >= 24 {
+                    self.width - 4
+                } else {
+                    self.width.saturating_sub(2).max(4)
+                };
+                if images.is_empty() {
+                    lines.push(
+                        Line::from(vec![
+                            Span::styled("┃ ", accent),
+                            Span::styled(
+                                format!("YOU #{prompt_index}"),
+                                accent.add_modifier(Modifier::BOLD),
+                            ),
+                        ])
+                        .into(),
+                    );
+                } else if images.len() == 1 {
+                    let img = &images[0];
+                    lines.push(
+                        Line::from(vec![
+                            Span::styled("┃ ", accent),
+                            Span::styled(
+                                format!("YOU #{prompt_index}"),
+                                accent.add_modifier(Modifier::BOLD),
+                            ),
+                        ])
+                        .into(),
+                    );
                     let name = format!("🖼 Img #{} ({}×{})", img.id, img.width, img.height);
                     let style = Style::default()
                         .fg(p.accent_secondary)
@@ -262,16 +293,177 @@ impl Writer<'_> {
                     );
                     part.images.push(ConvImageSlot {
                         turn_idx: i,
-                        img_idx,
+                        img_idx: 0,
                         line_start: lines.len(),
-                        line_height: 6,
+                        line_height: CHAT_THUMB_H,
+                        col_offset: 0,
+                        col_width: CHAT_THUMB_W.min(avail_w).max(4) as u16,
+                        overflow_more: 0,
                         image_id: img.id,
                         width: img.width,
                         height: img.height,
                         thumb_rgb: img.thumb_rgb.clone(),
                         png_base64: img.thumb_png_base64.clone(),
                     });
-                    lines.extend((0..6).map(|_| Row::from(Line::from(Span::styled("┃ ", accent)))));
+                    lines.extend(
+                        (0..CHAT_THUMB_H)
+                            .map(|_| Row::from(Line::from(Span::styled("┃ ", accent)))),
+                    );
+                } else {
+                    let tile_w = CHAT_THUMB_W.min(avail_w).max(4);
+                    let cap = ((avail_w + CHAT_THUMB_GAP) / (tile_w + CHAT_THUMB_GAP)).max(1);
+                    let visible_count = images.len().min(cap);
+                    let max_offset = images.len().saturating_sub(visible_count);
+                    let offset = self
+                        .app
+                        .chat_image_offsets
+                        .get(&i)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(max_offset);
+                    let hidden_after = images.len().saturating_sub(offset + visible_count);
+
+                    let header_line_idx = lines.len();
+                    let you_label = format!("YOU #{prompt_index}");
+                    let you_w = you_label.width();
+                    let mut header_spans = vec![
+                        Span::styled("┃ ", accent),
+                        Span::styled(you_label, accent.add_modifier(Modifier::BOLD)),
+                    ];
+                    if images.len() <= visible_count {
+                        header_spans.push(Span::styled(
+                            format!("  · {} images", images.len()),
+                            Style::default().fg(p.fg_muted),
+                        ));
+                    } else {
+                        let start_1 = offset + 1;
+                        let end_1 = offset + visible_count;
+                        let long_info =
+                            format!("  · {start_1}–{end_1} of {} images  ", images.len());
+                        let short_info = format!("  {start_1}–{end_1}/{} ", images.len());
+                        let info = if you_w + long_info.width() + 7 <= avail_w {
+                            long_info
+                        } else {
+                            short_info
+                        };
+                        let nav_prev_col = if you_w + info.width() + 7 <= avail_w {
+                            header_spans
+                                .push(Span::styled(info.clone(), Style::default().fg(p.fg_muted)));
+                            Some((you_w + info.width()) as u16)
+                        } else if you_w + 8 <= avail_w {
+                            header_spans.push(Span::raw(" "));
+                            Some((you_w + 1) as u16)
+                        } else {
+                            header_spans.push(Span::styled(
+                                format!("  {start_1}–{end_1}/{}", images.len()),
+                                Style::default().fg(p.fg_muted),
+                            ));
+                            None
+                        };
+                        if let Some(prev_col) = nav_prev_col {
+                            let can_prev = offset > 0;
+                            let can_next = hidden_after > 0;
+                            let prev_style = if can_prev {
+                                accent.add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(p.fg_dim)
+                            };
+                            let next_style = if can_next {
+                                accent.add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(p.fg_dim)
+                            };
+                            header_spans.push(Span::styled("[‹]", prev_style));
+                            header_spans.push(Span::raw(" "));
+                            header_spans.push(Span::styled("[›]", next_style));
+                            part.image_nav = Some(ConvImageNav {
+                                turn_idx: i,
+                                line_offset: header_line_idx,
+                                prev_col,
+                                prev_width: 3,
+                                next_col: prev_col + 4,
+                                next_width: 3,
+                                can_prev,
+                                can_next,
+                                max_offset,
+                            });
+                        }
+                    }
+                    lines.push(Line::from(header_spans).into());
+
+                    // Keep multi-image caption labels ASCII so cell widths stay exact across terminals.
+                    let cap_style = Style::default()
+                        .fg(p.accent_secondary)
+                        .add_modifier(Modifier::BOLD);
+                    let badge_style = accent.add_modifier(Modifier::BOLD);
+                    let mut cap_spans = vec![Span::styled("┃ ", accent)];
+                    for (slot_idx, img) in images[offset..offset + visible_count].iter().enumerate()
+                    {
+                        if slot_idx > 0 {
+                            cap_spans.push(Span::raw(" ".repeat(CHAT_THUMB_GAP)));
+                        }
+                        let overflow_more = if slot_idx + 1 == visible_count {
+                            hidden_after
+                        } else {
+                            0
+                        };
+                        if overflow_more > 0 {
+                            let badge = format!("+{overflow_more}");
+                            let bw = badge.width();
+                            if tile_w >= bw + 2 {
+                                let left = fit(&format!("Img #{}", img.id), tile_w - bw - 1);
+                                let pad = tile_w.saturating_sub(left.width() + bw);
+                                cap_spans.push(Span::styled(left, cap_style));
+                                if pad > 0 {
+                                    cap_spans.push(Span::raw(" ".repeat(pad)));
+                                }
+                                cap_spans.push(Span::styled(badge, badge_style));
+                            } else {
+                                let txt = fit(&badge, tile_w);
+                                let pad = tile_w.saturating_sub(txt.width());
+                                cap_spans.push(Span::styled(
+                                    format!("{txt}{}", " ".repeat(pad)),
+                                    badge_style,
+                                ));
+                            }
+                        } else {
+                            let left = fit(&format!("Img #{}", img.id), tile_w);
+                            let pad = tile_w.saturating_sub(left.width());
+                            cap_spans.push(Span::styled(
+                                format!("{left}{}", " ".repeat(pad)),
+                                cap_style,
+                            ));
+                        }
+                    }
+                    lines.push(Line::from(cap_spans).into());
+
+                    let thumb_line_start = lines.len();
+                    lines.extend(
+                        (0..CHAT_THUMB_H)
+                            .map(|_| Row::from(Line::from(Span::styled("┃ ", accent)))),
+                    );
+                    for (slot_idx, img) in images[offset..offset + visible_count].iter().enumerate()
+                    {
+                        let overflow_more = if slot_idx + 1 == visible_count {
+                            hidden_after
+                        } else {
+                            0
+                        };
+                        part.images.push(ConvImageSlot {
+                            turn_idx: i,
+                            img_idx: offset + slot_idx,
+                            line_start: thumb_line_start,
+                            line_height: CHAT_THUMB_H,
+                            col_offset: (slot_idx * (tile_w + CHAT_THUMB_GAP)) as u16,
+                            col_width: tile_w as u16,
+                            overflow_more,
+                            image_id: img.id,
+                            width: img.width,
+                            height: img.height,
+                            thumb_rgb: img.thumb_rgb.clone(),
+                            png_base64: img.thumb_png_base64.clone(),
+                        });
+                    }
                 }
                 for (line, join) in wrap_text(text, self.width - 6) {
                     let mut spans = vec![Span::styled("┃ ", accent)];

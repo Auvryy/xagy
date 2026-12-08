@@ -8,8 +8,10 @@ use crate::app::state::KittyImagePlacement;
 use crate::app::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
 use crate::theme::contrast::lerp_rgb;
-use crate::ui::clipboard::fit_kitty_cells;
-use crate::ui::composer::render_halfblock_pixels;
+use crate::ui::clipboard::{
+    OVERFLOW_TILE_PX_H, OVERFLOW_TILE_PX_W, cached_overflow_thumb_png, fit_kitty_cells,
+};
+use crate::ui::composer::render_halfblock_tile;
 use crate::ui::layout::render_sleek_scrollbar;
 use crate::ui::welcome::render_welcome;
 
@@ -147,32 +149,97 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
 
     // Render attached images inside scroll-safe conversation slots
     app.chat_image_preview_rects.clear();
+    app.chat_image_nav_rects.clear();
     if app.modal == ActiveModal::None && !app.diff_inspector_open {
+        for (line_idx, nav) in app.transcript.image_navs() {
+            if line_idx >= app.conv_scroll && line_idx < app.conv_scroll + view_h {
+                let y = inner.y + (line_idx - app.conv_scroll) as u16;
+                let px = inner.x + 2 + nav.prev_col;
+                if nav.can_prev && px + nav.prev_width <= inner.right() {
+                    app.chat_image_nav_rects.push((
+                        nav.turn_idx,
+                        -1,
+                        nav.max_offset,
+                        Rect::new(px, y, nav.prev_width, 1),
+                    ));
+                }
+                let nx = inner.x + 2 + nav.next_col;
+                if nav.can_next && nx + nav.next_width <= inner.right() {
+                    app.chat_image_nav_rects.push((
+                        nav.turn_idx,
+                        1,
+                        nav.max_offset,
+                        Rect::new(nx, y, nav.next_width, 1),
+                    ));
+                }
+            }
+        }
+        let bg = app.palette.bg_base;
         for (line_start, slot) in app.transcript.images() {
             if line_start >= app.conv_scroll
                 && line_start + slot.line_height <= app.conv_scroll + view_h
             {
+                let x = inner.x + 2 + slot.col_offset;
                 let y = inner.y + (line_start - app.conv_scroll) as u16;
-                let slot_w = inner.width.saturating_sub(4).min(28);
+                let w = slot.col_width.min(inner.right().saturating_sub(x));
                 let slot_rect = Rect {
-                    x: inner.x + 2,
+                    x,
                     y,
-                    width: slot_w,
+                    width: w,
                     height: slot.line_height as u16,
                 };
                 if slot_rect.width >= 4 && slot_rect.height >= 2 {
                     if app.kitty_graphics {
-                        let fit = fit_kitty_cells(slot.width, slot.height, slot_rect);
+                        let buf = frame.buffer_mut();
+                        for ry in slot_rect.y..slot_rect.y + slot_rect.height {
+                            for rx in slot_rect.x..slot_rect.x + slot_rect.width {
+                                if let Some(c) = buf.cell_mut((rx, ry)) {
+                                    c.set_char(' ').set_style(Style::default().bg(bg));
+                                }
+                            }
+                        }
+                        let (png_base64, fit) = if slot.overflow_more > 0 {
+                            (
+                                cached_overflow_thumb_png(
+                                    &mut app.overflow_thumb_cache,
+                                    slot.image_id,
+                                    &slot.png_base64,
+                                    slot.overflow_more,
+                                ),
+                                fit_kitty_cells(OVERFLOW_TILE_PX_W, OVERFLOW_TILE_PX_H, slot_rect),
+                            )
+                        } else {
+                            (
+                                slot.png_base64.clone(),
+                                fit_kitty_cells(slot.width, slot.height, slot_rect),
+                            )
+                        };
                         app.kitty_placements.push(KittyImagePlacement {
                             id: 20_000 + slot.image_id as u32,
                             rect: fit,
-                            png_base64: slot.png_base64.clone(),
+                            png_base64,
+                            badge: slot.overflow_more,
                         });
                     } else {
-                        render_halfblock_pixels(frame.buffer_mut(), slot_rect, &slot.thumb_rgb);
+                        render_halfblock_tile(
+                            frame.buffer_mut(),
+                            slot_rect,
+                            &slot.thumb_rgb,
+                            slot.overflow_more,
+                            &app.palette,
+                        );
                     }
+                    let hit_rect = if line_start > app.conv_scroll {
+                        Rect {
+                            y: slot_rect.y - 1,
+                            height: slot_rect.height + 1,
+                            ..slot_rect
+                        }
+                    } else {
+                        slot_rect
+                    };
                     app.chat_image_preview_rects
-                        .push((slot.turn_idx, slot.img_idx, slot_rect));
+                        .push((slot.turn_idx, slot.img_idx, hit_rect));
                 }
             }
         }

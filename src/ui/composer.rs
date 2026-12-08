@@ -7,11 +7,14 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::keymap::with_current_keys;
-use crate::app::state::{ComposerState, KittyImagePlacement, display_path};
+use crate::app::state::{ComposerState, KittyImagePlacement, display_path, fit};
 use crate::app::vim::{self, VimMode};
 use crate::app::{ActiveModal, AppState, Focus};
 use crate::markdown::Join;
-use crate::ui::clipboard::fit_kitty_cells;
+use crate::theme::ThemePalette;
+use crate::ui::clipboard::{
+    OVERFLOW_TILE_PX_H, OVERFLOW_TILE_PX_W, cached_overflow_thumb_png, fit_kitty_cells,
+};
 use crate::ui::layout::{adjust_scroll, draw_hline, render_sleek_scrollbar};
 use crate::ui::modals::{put_str, text_width};
 
@@ -40,6 +43,75 @@ pub fn render_halfblock_pixels(
             }
         }
     }
+}
+
+/// Draw a half-block thumbnail tile, overlaying a centered `+N` badge when `overflow > 0`.
+pub fn render_halfblock_tile(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    pixels: &[Vec<(u8, u8, u8)>],
+    overflow: usize,
+    p: &ThemePalette,
+) {
+    if overflow == 0 {
+        render_halfblock_pixels(buf, area, pixels);
+        return;
+    }
+    let scrim = if p.is_ansi {
+        p.bg_elevated
+    } else {
+        Color::Rgb(20, 24, 34)
+    };
+    for ry in area.y..area.y + area.height {
+        for rx in area.x..area.x + area.width {
+            if let Some(c) = buf.cell_mut((rx, ry)) {
+                c.set_char(' ').set_style(Style::default().bg(scrim));
+            }
+        }
+    }
+    let pw = pixels.first().map_or(0, Vec::len) as u16;
+    let dx = area.width.saturating_sub(pw) / 2;
+    let pair_rows = pixels.len() / 2;
+    let dim = |v: u8| (v as f32 * 0.42).round() as u8;
+    for ry in 0..pair_rows.min(area.height as usize) {
+        let top = &pixels[ry * 2];
+        let bot = &pixels[ry * 2 + 1];
+        let cols = top
+            .len()
+            .min(bot.len())
+            .min(area.width.saturating_sub(dx) as usize);
+        for cx in 0..cols {
+            let (tr, tg, tb) = top[cx];
+            let (br, bgc, bb) = bot[cx];
+            if let Some(c) = buf.cell_mut((area.x + dx + cx as u16, area.y + ry as u16)) {
+                c.set_char('▀').set_style(
+                    Style::default()
+                        .fg(Color::Rgb(dim(tr), dim(tg), dim(tb)))
+                        .bg(Color::Rgb(dim(br), dim(bgc), dim(bb))),
+                );
+            }
+        }
+    }
+
+    let padded = format!(" +{overflow} ");
+    let badge = if text_width(&padded) <= area.width {
+        padded
+    } else {
+        format!("+{overflow}")
+    };
+    let bw = text_width(&badge).min(area.width);
+    let bx = area.x + area.width.saturating_sub(bw) / 2;
+    let by = area.y + area.height / 2;
+    let inv_fg = if p.is_ansi {
+        Color::Black
+    } else {
+        Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
+    };
+    let badge_style = Style::default()
+        .fg(inv_fg)
+        .bg(p.accent_primary)
+        .add_modifier(Modifier::BOLD);
+    put_str(buf, bx, by, &badge, badge_style, bw);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +300,7 @@ pub fn render_composer(
 ) {
     app.image_remove_rects.clear();
     app.image_preview_rects.clear();
+    app.composer_image_nav_rects.clear();
     app.popup_rows_rect = None;
 
     let chunks = Layout::default()
@@ -587,104 +660,291 @@ fn rects_intersect(a: Rect, b: Rect) -> bool {
         && b.y < a.y + a.height
 }
 
-fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
-    let p = app.palette.clone();
-    let bg = p.bg_base;
-    let buf = frame.buffer_mut();
-
-    let keys = |text| with_current_keys(&app.config.keys, text);
-    let hdr = format!(
-        "Attachments ({}) · {} add · {} zoom · {} remove",
-        app.composer.images.len(),
-        keys("Ctrl+V"),
-        keys("Alt+P"),
-        keys("Alt+X")
-    );
-    let muted = Style::default().fg(p.fg_muted).bg(bg);
-    let hdr_w = area.width.saturating_sub(4);
-    put_str(buf, area.x + 2, area.y, &hdr, muted, hdr_w);
-
-    let card_y = area.y + 1;
-    let mut cur_x = area.x + 2;
-    let right_edge = area.x + area.width.saturating_sub(2);
-    let mut remove_rects = Vec::new();
-    let mut preview_rects = Vec::new();
-    let mut kitty_out = Vec::new();
-    let use_kitty = app.kitty_graphics && app.modal == ActiveModal::None;
-
-    for (idx, img) in app.composer.images.iter().enumerate() {
-        let thumb_w = if use_kitty {
-            16u16
-        } else {
-            img.thumb_rgb.first().map_or(8, |r| r.len()).clamp(4, 16) as u16
-        };
-        let info_w = 15u16;
-        if cur_x + thumb_w + 1 + info_w > right_edge {
-            let more = format!("+{} more", app.composer.images.len() - idx);
-            let x = cur_x.min(right_edge.saturating_sub(text_width(&more)));
-            put_str(buf, x, card_y, &more, muted, right_edge.saturating_sub(x));
+fn composer_visible_window(
+    card_widths: &[u16],
+    avail_w: u16,
+    gap: u16,
+    requested_offset: usize,
+) -> (usize, usize, usize) {
+    let total = card_widths.len();
+    if total == 0 {
+        return (0, 0, 0);
+    }
+    let mut used = 0u16;
+    let mut tail_start = total;
+    for i in (0..total).rev() {
+        let add = card_widths[i] + if tail_start < total { gap } else { 0 };
+        if tail_start < total && used + add > avail_w {
             break;
         }
+        used = used.saturating_add(add);
+        tail_start = i;
+    }
+    let max_offset = tail_start;
+    let offset = requested_offset.min(max_offset);
 
-        let thumb_rect = Rect {
-            x: cur_x,
-            y: card_y,
-            width: thumb_w,
-            height: 4,
-        };
-        if use_kitty {
-            for ry in thumb_rect.y..thumb_rect.y + thumb_rect.height {
-                for rx in thumb_rect.x..thumb_rect.x + thumb_rect.width {
-                    if let Some(c) = buf.cell_mut((rx, ry)) {
-                        c.set_char(' ').set_style(Style::default().bg(bg));
-                    }
+    let mut used_fwd = 0u16;
+    let mut visible_count = 0usize;
+    for &w in &card_widths[offset..] {
+        let add = w + if visible_count > 0 { gap } else { 0 };
+        if visible_count > 0 && used_fwd + add > avail_w {
+            break;
+        }
+        used_fwd = used_fwd.saturating_add(add);
+        visible_count += 1;
+    }
+    (offset, visible_count.max(1), max_offset)
+}
+
+fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    let total = app.composer.images.len();
+    if total == 0 {
+        return;
+    }
+
+    let p = app.palette.clone();
+    let bg = p.bg_base;
+    let avail_w = area.width.saturating_sub(4);
+    let right_edge = area.x + area.width.saturating_sub(2);
+    let use_kitty = app.kitty_graphics && app.modal == ActiveModal::None;
+    let keys = |text| with_current_keys(&app.config.keys, text);
+
+    let card_dims: Vec<(u16, u16)> = app
+        .composer
+        .images
+        .iter()
+        .map(|img| {
+            let thumb_w = if use_kitty {
+                16u16
+            } else {
+                img.thumb_rgb.first().map_or(8, Vec::len).clamp(4, 16) as u16
+            };
+            (thumb_w, 15u16)
+        })
+        .collect();
+    let card_widths: Vec<u16> = card_dims.iter().map(|&(tw, iw)| tw + 1 + iw).collect();
+    let (offset, visible_count, max_offset) =
+        composer_visible_window(&card_widths, avail_w, 2, app.composer.image_offset);
+    app.composer.image_offset = offset;
+    let hidden_after = total.saturating_sub(offset + visible_count);
+
+    let mut remove_rects = Vec::new();
+    let mut preview_rects = Vec::new();
+    let mut nav_rects = Vec::new();
+    let mut kitty_out = Vec::new();
+
+    {
+        let buf = frame.buffer_mut();
+        let hdr = format!(
+            "Attachments ({total}) · {} add · {} zoom · {} remove",
+            keys("Ctrl+V"),
+            keys("Alt+P"),
+            keys("Alt+X")
+        );
+        let muted = Style::default().fg(p.fg_muted).bg(bg);
+        let accent_bold = Style::default()
+            .fg(p.accent_primary)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(p.fg_dim).bg(bg);
+
+        if visible_count < total && avail_w >= 7 {
+            let count_lbl = format!("{}–{}/{} ", offset + 1, offset + visible_count, total);
+            let nav_w = text_width(&count_lbl) + 7;
+            let (show_count, nav_total_w) = if avail_w >= nav_w + 16 {
+                (true, nav_w)
+            } else {
+                (false, 7)
+            };
+            let hdr_w = avail_w.saturating_sub(nav_total_w + 1);
+            if hdr_w > 0 {
+                put_str(buf, area.x + 2, area.y, &hdr, muted, hdr_w);
+            }
+            let nav_x = right_edge.saturating_sub(nav_total_w);
+            let prev_x = if show_count {
+                put_str(
+                    buf,
+                    nav_x,
+                    area.y,
+                    &count_lbl,
+                    muted,
+                    text_width(&count_lbl),
+                );
+                nav_x + text_width(&count_lbl)
+            } else {
+                nav_x
+            };
+            let next_x = prev_x + 4;
+            let can_prev = offset > 0;
+            let can_next = hidden_after > 0;
+            put_str(
+                buf,
+                prev_x,
+                area.y,
+                "[‹]",
+                if can_prev { accent_bold } else { dim },
+                3,
+            );
+            put_str(
+                buf,
+                next_x,
+                area.y,
+                "[›]",
+                if can_next { accent_bold } else { dim },
+                3,
+            );
+            if app.modal == ActiveModal::None {
+                if can_prev {
+                    nav_rects.push((-1, max_offset, Rect::new(prev_x, area.y, 3, 1)));
+                }
+                if can_next {
+                    nav_rects.push((1, max_offset, Rect::new(next_x, area.y, 3, 1)));
                 }
             }
-            let fit = fit_kitty_cells(img.width, img.height, thumb_rect);
-            kitty_out.push(KittyImagePlacement {
-                id: img.id as u32,
-                rect: fit,
-                png_base64: img.thumb_png_base64.clone(),
-            });
         } else {
-            render_halfblock_pixels(buf, thumb_rect, &img.thumb_rgb);
-        }
-        preview_rects.push((idx, thumb_rect));
-
-        let info_x = cur_x + thumb_w + 1;
-        let id_str = format!("Img #{}", img.id);
-        let bold = Style::default().bg(bg).add_modifier(Modifier::BOLD);
-        put_str(buf, info_x, card_y, &id_str, bold.fg(p.fg_primary), info_w);
-        let x_btn_x = info_x + id_str.chars().count() as u16 + 1;
-        if x_btn_x + 3 <= right_edge {
-            put_str(buf, x_btn_x, card_y, "[×]", bold.fg(p.error), 3);
-            remove_rects.push((
-                img.id,
-                Rect {
-                    x: x_btn_x,
-                    y: card_y,
-                    width: 3,
-                    height: 1,
-                },
-            ));
+            put_str(buf, area.x + 2, area.y, &hdr, muted, avail_w);
         }
 
-        let kb = (img.byte_len as f64 / 1024.0).max(0.1);
-        let rows = [
-            (format!("{}×{}", img.width, img.height), p.fg_secondary),
-            (format!("{kb:.1} KB"), p.fg_muted),
-            (format!("[{}] zoom", keys("Alt+P")), p.accent_primary),
-        ];
-        for (y, (text, color)) in (card_y + 1..).zip(rows) {
-            put_str(buf, info_x, y, &text, muted.fg(color), info_w);
-        }
+        let card_y = area.y + 1;
+        let mut cur_x = area.x + 2;
 
-        cur_x += thumb_w + 1 + info_w + 2;
+        for (slot_i, img_idx) in (offset..offset + visible_count).enumerate() {
+            let avail_card = right_edge.saturating_sub(cur_x);
+            if avail_card < 4 {
+                break;
+            }
+            let img = &app.composer.images[img_idx];
+            let (base_tw, base_iw) = card_dims[img_idx];
+            let thumb_w = base_tw.min(avail_card);
+            let info_w = avail_card.saturating_sub(thumb_w + 1).min(base_iw);
+            let overflow_more = if slot_i + 1 == visible_count {
+                hidden_after
+            } else {
+                0
+            };
+
+            let thumb_rect = Rect {
+                x: cur_x,
+                y: card_y,
+                width: thumb_w,
+                height: 4,
+            };
+            if use_kitty {
+                for ry in thumb_rect.y..thumb_rect.y + thumb_rect.height {
+                    for rx in thumb_rect.x..thumb_rect.x + thumb_rect.width {
+                        if let Some(c) = buf.cell_mut((rx, ry)) {
+                            c.set_char(' ').set_style(Style::default().bg(bg));
+                        }
+                    }
+                }
+                let (png_base64, fit_rect) = if overflow_more > 0 {
+                    (
+                        cached_overflow_thumb_png(
+                            &mut app.overflow_thumb_cache,
+                            img.id,
+                            &img.thumb_png_base64,
+                            overflow_more,
+                        ),
+                        fit_kitty_cells(OVERFLOW_TILE_PX_W, OVERFLOW_TILE_PX_H, thumb_rect),
+                    )
+                } else {
+                    (
+                        img.thumb_png_base64.clone(),
+                        fit_kitty_cells(img.width, img.height, thumb_rect),
+                    )
+                };
+                kitty_out.push(KittyImagePlacement {
+                    id: img.id as u32,
+                    rect: fit_rect,
+                    png_base64,
+                    badge: overflow_more,
+                });
+            } else {
+                render_halfblock_tile(buf, thumb_rect, &img.thumb_rgb, overflow_more, &p);
+            }
+            preview_rects.push((img_idx, thumb_rect));
+
+            if info_w >= 4 {
+                let info_x = cur_x + thumb_w + 1;
+                let id_str = format!("Img #{}", img.id);
+                let id_max = if info_w >= 8 {
+                    info_w.saturating_sub(4)
+                } else {
+                    info_w
+                };
+                let id_shown = fit(&id_str, id_max as usize);
+                let bold = Style::default().bg(bg).add_modifier(Modifier::BOLD);
+                put_str(
+                    buf,
+                    info_x,
+                    card_y,
+                    &id_shown,
+                    bold.fg(p.fg_primary),
+                    info_w,
+                );
+                let x_btn_x = info_x + text_width(&id_shown) + 1;
+                if x_btn_x + 3 <= info_x + info_w && x_btn_x + 3 <= right_edge {
+                    put_str(buf, x_btn_x, card_y, "[×]", bold.fg(p.error), 3);
+                    remove_rects.push((
+                        img.id,
+                        Rect {
+                            x: x_btn_x,
+                            y: card_y,
+                            width: 3,
+                            height: 1,
+                        },
+                    ));
+                }
+
+                let kb = (img.byte_len as f64 / 1024.0).max(0.1);
+                put_str(
+                    buf,
+                    info_x,
+                    card_y + 1,
+                    &format!("{}×{}", img.width, img.height),
+                    muted.fg(p.fg_secondary),
+                    info_w,
+                );
+                put_str(
+                    buf,
+                    info_x,
+                    card_y + 2,
+                    &format!("{kb:.1} KB"),
+                    muted,
+                    info_w,
+                );
+                if overflow_more > 0 {
+                    let more_lbl = format!("+{overflow_more} more · zoom");
+                    put_str(buf, info_x, card_y + 3, &more_lbl, accent_bold, info_w);
+                    preview_rects.push((
+                        img_idx,
+                        Rect {
+                            x: info_x,
+                            y: card_y + 3,
+                            width: text_width(&more_lbl).min(info_w),
+                            height: 1,
+                        },
+                    ));
+                } else {
+                    put_str(
+                        buf,
+                        info_x,
+                        card_y + 3,
+                        &format!("[{}] zoom", keys("Alt+P")),
+                        muted.fg(p.accent_primary),
+                        info_w,
+                    );
+                }
+            }
+
+            cur_x += thumb_w + 1 + info_w + 2;
+        }
     }
 
     if app.modal == ActiveModal::None {
         app.image_remove_rects = remove_rects;
         app.image_preview_rects = preview_rects;
+        app.composer_image_nav_rects = nav_rects;
     }
     app.kitty_placements.extend(kitty_out);
 }

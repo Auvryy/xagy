@@ -3018,10 +3018,31 @@ async fn the_start_screen_has_a_tab_chip_and_the_activity_graph() {
     draw(&mut app);
     assert!(!app.sidebar_open && app.tab_chip_rect.is_some());
 
-    // Gone once there is a chat
+    // Stays visible during active chat (including scrolled), opens/closes sidebar on click & Tab, and survives /new
     app.push_user_turn("hi".into());
     let screen = draw(&mut app);
-    assert!(app.tab_chip_rect.is_none() && !screen.contains("active day"));
+    assert!(app.tab_chip_rect.is_some() && !screen.contains("active day"));
+    let chip = app.tab_chip_rect.unwrap();
+    click(&mut app, &backend, chip.x, chip.y + 1).await;
+    draw(&mut app);
+    assert!(app.sidebar_open && app.tab_chip_rect.is_none());
+    press(&mut app, &backend, KeyCode::Tab).await;
+    draw(&mut app);
+    assert!(!app.sidebar_open && app.tab_chip_rect.is_some());
+    for i in 0..40 {
+        app.push_user_turn(format!("turn {i}"));
+    }
+    let scrolled = draw(&mut app);
+    assert!(
+        app.conv_max_scroll > 0
+            && app.tab_chip_rect.is_some()
+            && scrolled.contains("│T")
+            && scrolled.contains("│a")
+            && scrolled.contains("│b")
+    );
+    command(&mut app, &backend, "/new").await;
+    draw(&mut app);
+    assert!(!app.sidebar_open && app.tab_chip_rect.is_some());
 
     // Every size, with a graph, one line, or neither
     app.turns.clear();
@@ -3888,4 +3909,272 @@ async fn live_activity_agents_tab_shows_orchestrator_subagents_swarm_and_btw() {
     assert_eq!(app.activity_tab, xagy::app::ActivityTab::Activity);
     press(&mut app, &backend, KeyCode::Char('a')).await;
     assert_eq!(app.activity_tab, xagy::app::ActivityTab::Agents);
+}
+
+#[tokio::test]
+async fn chat_images_render_horizontally_with_overflow_badge_and_click_navigation() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.turns.clear();
+    app.prompt_count = 0;
+    app.sidebar_open = false;
+
+    for id in 1..=6 {
+        app.composer
+            .images
+            .push(decode_image_attachment(id, sample_png_bytes(), None).unwrap());
+    }
+    app.composer.next_image_id = 7;
+    app.composer.insert_str("check all 6 images");
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.composer.images.is_empty());
+
+    // 80x32 without sidebar gives 72 inner cols -> fits 4 horizontal tiles (16x4 with 2-col gap) and +2
+    let mut term = Terminal::new(TestBackend::new(80, 32)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let screen = buffer_to_string(&term);
+
+    assert!(
+        app.transcript.len() < 12,
+        "expected compact horizontal layout, got {} lines",
+        app.transcript.len()
+    );
+    assert_eq!(app.chat_image_preview_rects.len(), 4);
+    let first_y = app.chat_image_preview_rects[0].2.y;
+    for w in app.chat_image_preview_rects.windows(2) {
+        assert_eq!(w[0].2.y, first_y);
+        assert_eq!(w[1].2.y, first_y);
+        assert!(w[0].2.x < w[1].2.x, "expected strictly left-to-right tiles");
+    }
+    assert!(screen.contains("1–4 of 6 images"));
+    assert!(screen.contains("Img #1"));
+    assert!(screen.contains("Img #4"));
+    assert!(screen.contains("+2"));
+    assert!(!screen.contains("Img #5"));
+
+    // Click inline [›] nav button to slide right -> 2–5 of 6 with +1, then 3–6 of 6 without overflow
+    let next_btn = app
+        .chat_image_nav_rects
+        .iter()
+        .find(|(_, delta, _, _)| *delta == 1)
+        .unwrap()
+        .3;
+    click(&mut app, &backend, next_btn.x, next_btn.y).await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let screen = buffer_to_string(&term);
+    assert!(screen.contains("2–5 of 6 images"));
+    assert!(screen.contains("Img #5"));
+    assert!(screen.contains("+1"));
+
+    let next_btn = app
+        .chat_image_nav_rects
+        .iter()
+        .find(|(_, delta, _, _)| *delta == 1)
+        .unwrap()
+        .3;
+    click(&mut app, &backend, next_btn.x, next_btn.y).await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let screen = buffer_to_string(&term);
+    assert!(screen.contains("3–6 of 6 images"));
+    assert!(screen.contains("Img #6"));
+    assert!(!screen.contains("+1"));
+    assert!(!screen.contains("+2"));
+
+    // Click [‹] twice to slide back to start (1–4 of 6 with +2)
+    for _ in 0..2 {
+        let prev_btn = app
+            .chat_image_nav_rects
+            .iter()
+            .find(|(_, delta, _, _)| *delta == -1)
+            .unwrap()
+            .3;
+        click(&mut app, &backend, prev_btn.x, prev_btn.y).await;
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    }
+    assert!(buffer_to_string(&term).contains("1–4 of 6 images"));
+
+    // Enable Kitty Graphics mode and verify horizontal placements + +2 PNG overlay badge
+    app.kitty_graphics = true;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.kitty_placements.len(), 4);
+    let kitty_y = app.kitty_placements[0].rect.y;
+    for w in app.kitty_placements.windows(2) {
+        assert_eq!(w[0].rect.y, kitty_y);
+        assert_eq!(w[1].rect.y, kitty_y);
+        assert!(w[0].rect.x < w[1].rect.x);
+    }
+    assert_eq!(app.kitty_placements[0].badge, 0);
+    assert_eq!(app.kitty_placements[3].id, 20_004);
+    assert_eq!(app.kitty_placements[3].badge, 2);
+    let plain_img4 = match &app.turns[0] {
+        Turn::User { images, .. } => images[3].thumb_png_base64.clone(),
+        _ => unreachable!(),
+    };
+    assert_ne!(app.kitty_placements[3].png_base64, plain_img4);
+
+    // Click the last fitted (+2) thumbnail -> opens ImagePreview at image 4/6
+    let last_tile = app.chat_image_preview_rects[3].2;
+    click(&mut app, &backend, last_tile.x + 1, last_tile.y + 1).await;
+    assert_eq!(app.modal, ActiveModal::ImagePreview);
+    assert_eq!(app.preview_chat_image, Some((0, 3)));
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let modal_screen = buffer_to_string(&term);
+    assert!(modal_screen.contains("Image Preview (4/6)"));
+    assert!(modal_screen.contains("[← Prev]"));
+    assert!(modal_screen.contains("[Next →]"));
+    assert_eq!(app.kitty_placements.len(), 1);
+    let modal_img_rect = app.kitty_placements[0].rect;
+    for &r in app
+        .preview_prev_rects
+        .iter()
+        .chain(app.preview_next_rects.iter())
+        .chain(app.preview_index_rects.iter().map(|(_, r)| r))
+    {
+        let overlaps = modal_img_rect.x < r.x + r.width
+            && r.x < modal_img_rect.x + modal_img_rect.width
+            && modal_img_rect.y < r.y + r.height
+            && r.y < modal_img_rect.y + modal_img_rect.height;
+        assert!(!overlaps, "Kitty modal image must not overlap nav controls");
+    }
+
+    // Navigate via clickable Next arrow, side Prev arrow, numbered pill, wheel, and number keys
+    let next_bar_rect = *app.preview_next_rects.last().unwrap();
+    click(&mut app, &backend, next_bar_rect.x, next_bar_rect.y).await;
+    assert_eq!(app.preview_chat_image, Some((0, 4)));
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    let prev_side_rect = app.preview_prev_rects[0];
+    click(
+        &mut app,
+        &backend,
+        prev_side_rect.x + 1,
+        prev_side_rect.y + 1,
+    )
+    .await;
+    assert_eq!(app.preview_chat_image, Some((0, 3)));
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    let pill_6 = app
+        .preview_index_rects
+        .iter()
+        .find(|(idx, _)| *idx == 5)
+        .unwrap()
+        .1;
+    click(&mut app, &backend, pill_6.x, pill_6.y).await;
+    assert_eq!(app.preview_chat_image, Some((0, 5)));
+
+    handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 40, 16));
+    assert_eq!(app.preview_chat_image, Some((0, 0)));
+    handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollUp, 40, 16));
+    assert_eq!(app.preview_chat_image, Some((0, 5)));
+
+    press(&mut app, &backend, KeyCode::Char('2')).await;
+    assert_eq!(app.preview_chat_image, Some((0, 1)));
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(app.preview_chat_image, None);
+}
+
+#[tokio::test]
+async fn composer_attachment_strip_overflow_badge_and_click_navigation() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    for id in 1..=6 {
+        app.composer
+            .images
+            .push(decode_image_attachment(id, sample_png_bytes(), None).unwrap());
+    }
+    app.composer.next_image_id = 7;
+
+    // Half-block mode at 110 cols: 4 cards fit (8+1+15 = 24 cols each), 2 overflow (+2)
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let screen = buffer_to_string(&term);
+    assert!(screen.contains("Attachments (6)"));
+    assert!(screen.contains("1–4/6"));
+    assert!(screen.contains("+2"));
+    assert!(screen.contains("+2 more · zoom"));
+
+    // Page forward twice in composer strip via clickable [›]
+    let next_btn = app
+        .composer_image_nav_rects
+        .iter()
+        .find(|(delta, _, _)| *delta == 1)
+        .unwrap()
+        .2;
+    click(&mut app, &backend, next_btn.x, next_btn.y).await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("2–5/6"));
+    assert!(buffer_to_string(&term).contains("+1"));
+
+    let next_btn = app
+        .composer_image_nav_rects
+        .iter()
+        .find(|(delta, _, _)| *delta == 1)
+        .unwrap()
+        .2;
+    click(&mut app, &backend, next_btn.x, next_btn.y).await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let end_screen = buffer_to_string(&term);
+    assert!(end_screen.contains("3–6/6"));
+    assert!(!end_screen.contains("more · zoom"));
+
+    // Kitty mode at 110 cols: 3 cards fit (16+1+15 = 32 cols each), reset to offset 0 -> +3 badge
+    app.composer.image_offset = 0;
+    app.kitty_graphics = true;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert_eq!(app.kitty_placements.len(), 3);
+    assert_eq!(app.kitty_placements[2].id, 3);
+    assert_eq!(app.kitty_placements[2].badge, 3);
+    assert_ne!(
+        app.kitty_placements[2].png_base64,
+        app.composer.images[2].thumb_png_base64
+    );
+
+    // Click the overflow card's zoom/thumbnail -> opens ImagePreview at image 3/6
+    let last_card = app.image_preview_rects.last().unwrap().1;
+    click(&mut app, &backend, last_card.x, last_card.y).await;
+    assert_eq!(app.modal, ActiveModal::ImagePreview);
+    assert_eq!(app.image_preview_idx, 2);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("Image Preview (3/6)"));
+
+    let next_rect = app.preview_next_rects[0];
+    click(&mut app, &backend, next_rect.x + 1, next_rect.y + 1).await;
+    assert_eq!(app.image_preview_idx, 3);
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    // Remove via [× Remove] and close modal
+    let rm_rect = app.preview_remove_rect.unwrap();
+    click(&mut app, &backend, rm_rect.x, rm_rect.y).await;
+    assert_eq!(app.composer.images.len(), 5);
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.modal, ActiveModal::None);
+}
+
+#[tokio::test]
+async fn multi_image_strip_and_preview_never_panic_on_tiny_viewports() {
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    app.turns.clear();
+    let imgs: Vec<_> = (1..=6)
+        .map(|id| decode_image_attachment(id, sample_png_bytes(), None).unwrap())
+        .collect();
+    app.push_user_turn_with_images("tiny viewport test".to_string(), imgs.clone());
+    app.composer.images = imgs;
+    app.composer.next_image_id = 7;
+
+    for kitty in [false, true] {
+        app.kitty_graphics = kitty;
+        for (w, h) in [(24, 8), (28, 10), (40, 14), (60, 20)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            app.modal = ActiveModal::None;
+            app.preview_chat_image = None;
+            term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+            app.modal = ActiveModal::ImagePreview;
+            app.image_preview_idx = 2;
+            term.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+            app.preview_chat_image = Some((0, 4));
+            term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        }
+    }
 }

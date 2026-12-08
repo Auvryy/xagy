@@ -1476,7 +1476,10 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 return;
             }
             ActiveModal::Confirm | ActiveModal::DeleteSessions => return,
-            ActiveModal::ImagePreview => return,
+            ActiveModal::ImagePreview => {
+                step_image_preview(app, step);
+                return;
+            }
             _ => {}
         }
     }
@@ -1546,6 +1549,14 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             if app.modal == ActiveModal::ImagePreview {
                 if app.preview_chat_image.is_none() && app.preview_remove_rect.is_some_and(hit) {
                     remove_previewed_image(app);
+                } else if app.preview_prev_rects.iter().copied().any(hit) {
+                    step_image_preview(app, -1);
+                } else if app.preview_next_rects.iter().copied().any(hit) {
+                    step_image_preview(app, 1);
+                } else if let Some(&(idx, _)) =
+                    app.preview_index_rects.iter().find(|(_, r)| hit(*r))
+                {
+                    jump_image_preview(app, idx);
                 } else if app.preview_close_rect.is_some_and(hit)
                     || !app.preview_modal_rect.is_some_and(hit)
                 {
@@ -1653,8 +1664,35 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
                 return;
             }
+            if let Some(&(turn_idx, delta, max_offset, _)) =
+                app.chat_image_nav_rects.iter().find(|(_, _, _, r)| hit(*r))
+            {
+                let cur = app.chat_image_offsets.get(&turn_idx).copied().unwrap_or(0);
+                let next = (cur as isize + delta as isize).clamp(0, max_offset as isize) as usize;
+                if next == 0 {
+                    app.chat_image_offsets.remove(&turn_idx);
+                } else {
+                    app.chat_image_offsets.insert(turn_idx, next);
+                }
+                app.render_dirty = true;
+                return;
+            }
+            if let Some(&(delta, max_offset, _)) = app
+                .composer_image_nav_rects
+                .iter()
+                .find(|(_, _, r)| hit(*r))
+            {
+                app.composer.image_offset = (app.composer.image_offset as isize + delta as isize)
+                    .clamp(0, max_offset as isize)
+                    as usize;
+                return;
+            }
             if let Some(&(img_id, _)) = app.image_remove_rects.iter().find(|(_, r)| hit(*r)) {
                 app.composer.images.retain(|img| img.id != img_id);
+                app.composer.image_offset = app
+                    .composer
+                    .image_offset
+                    .min(app.composer.images.len().saturating_sub(1));
                 app.sync_draft_images();
                 app.set_toast(format!("Removed Img #{img_id}"));
                 return;
@@ -1843,13 +1881,18 @@ fn remove_previewed_image(app: &mut AppState) {
     app.sync_draft_images();
     app.set_toast(format!("Removed Img #{}", removed.id));
     if app.composer.images.is_empty() {
+        app.composer.image_offset = 0;
         app.modal = ActiveModal::None;
     } else {
+        app.composer.image_offset = app
+            .composer
+            .image_offset
+            .min(app.composer.images.len().saturating_sub(1));
         app.image_preview_idx = idx.min(app.composer.images.len() - 1);
     }
 }
 
-fn handle_image_preview_key(app: &mut AppState, key: KeyEvent) {
+fn step_image_preview(app: &mut AppState, delta: isize) {
     if let Some((ti, ii)) = app.preview_chat_image {
         let count = app
             .turns
@@ -1859,34 +1902,70 @@ fn handle_image_preview_key(app: &mut AppState, key: KeyEvent) {
                 _ => None,
             })
             .unwrap_or(0);
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q' | 'Q' | ' ') | KeyCode::Enter => {
-                app.modal = ActiveModal::None;
-                app.preview_chat_image = None;
-            }
-            KeyCode::Left | KeyCode::Char('h') if count > 0 => {
-                app.preview_chat_image = Some((ti, (ii + count - 1) % count));
-            }
-            KeyCode::Right | KeyCode::Char('l') if count > 0 => {
-                app.preview_chat_image = Some((ti, (ii + 1) % count));
-            }
-            _ => {}
+        if count > 0 {
+            let next = (ii as isize + delta).rem_euclid(count as isize) as usize;
+            app.preview_chat_image = Some((ti, next));
         }
         return;
     }
     let total = app.composer.images.len();
+    if total > 0 {
+        app.image_preview_idx =
+            (app.image_preview_idx as isize + delta).rem_euclid(total as isize) as usize;
+    }
+}
+
+fn jump_image_preview(app: &mut AppState, target_idx: usize) {
+    if let Some((ti, _)) = app.preview_chat_image {
+        let count = app
+            .turns
+            .get(ti)
+            .and_then(|t| match t {
+                crate::app::state::Turn::User { images, .. } => Some(images.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        if count > 0 {
+            app.preview_chat_image = Some((ti, target_idx.min(count - 1)));
+        }
+        return;
+    }
+    let total = app.composer.images.len();
+    if total > 0 {
+        app.image_preview_idx = target_idx.min(total - 1);
+    }
+}
+
+fn handle_image_preview_key(app: &mut AppState, key: KeyEvent) {
+    let total = if let Some((ti, _)) = app.preview_chat_image {
+        app.turns
+            .get(ti)
+            .and_then(|t| match t {
+                crate::app::state::Turn::User { images, .. } => Some(images.len()),
+                _ => None,
+            })
+            .unwrap_or(0)
+    } else {
+        app.composer.images.len()
+    };
     match key.code {
         KeyCode::Esc | KeyCode::Char('q' | 'Q' | ' ') | KeyCode::Enter => {
             app.modal = ActiveModal::None;
             app.preview_chat_image = None;
         }
-        KeyCode::Left | KeyCode::Char('h') if total > 0 => {
-            app.image_preview_idx = (app.image_preview_idx + total - 1) % total;
+        KeyCode::Left | KeyCode::Char('h') if total > 0 => step_image_preview(app, -1),
+        KeyCode::Right | KeyCode::Char('l') if total > 0 => step_image_preview(app, 1),
+        KeyCode::Home if total > 0 => jump_image_preview(app, 0),
+        KeyCode::End if total > 0 => jump_image_preview(app, total - 1),
+        KeyCode::Char(c @ '1'..='9') if total > 0 => {
+            let idx = (c as u8 - b'1') as usize;
+            if idx < total {
+                jump_image_preview(app, idx);
+            }
         }
-        KeyCode::Right | KeyCode::Char('l') if total > 0 => {
-            app.image_preview_idx = (app.image_preview_idx + 1) % total;
-        }
-        KeyCode::Char('x' | 'X' | 'd' | 'D') | KeyCode::Delete | KeyCode::Backspace => {
+        KeyCode::Char('x' | 'X' | 'd' | 'D') | KeyCode::Delete | KeyCode::Backspace
+            if app.preview_chat_image.is_none() =>
+        {
             remove_previewed_image(app);
         }
         _ => {}

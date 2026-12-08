@@ -1174,6 +1174,23 @@ fn render_help_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     render_sleek_scrollbar(frame, sb_area, lines.len(), view, app.help_scroll, p);
 }
 
+fn nav_pills_width<F>(start: usize, end: usize, total: usize, pill_lbl: &F) -> usize
+where
+    F: Fn(usize) -> String,
+{
+    let count = end.saturating_sub(start);
+    if count == 0 {
+        return 0;
+    }
+    let labels_w: usize = (start..end)
+        .map(|i| text_width(&pill_lbl(i)) as usize)
+        .sum();
+    let spaces = count.saturating_sub(1);
+    let left_ell = if start > 0 { 2 } else { 0 };
+    let right_ell = if end < total { 2 } else { 0 };
+    labels_w + spaces + left_ell + right_ell
+}
+
 fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let p = app.palette.clone();
     let popup = centered_rect(80, 80, area);
@@ -1182,19 +1199,23 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
     app.preview_modal_rect = Some(popup);
     app.preview_remove_rect = None;
     app.preview_close_rect = None;
+    app.preview_prev_rects.clear();
+    app.preview_next_rects.clear();
+    app.preview_index_rects.clear();
 
     let chat_target = app.preview_chat_image;
-    let (img_opt, title) = if let Some((turn_idx, img_idx)) = chat_target {
+    let (img_opt, cur_idx, total, title) = if let Some((turn_idx, img_idx)) = chat_target {
         let turn_imgs = app.turns.get(turn_idx).and_then(|t| match t {
             Turn::User { images, .. } => Some(images),
             _ => None,
         });
         let total = turn_imgs.map_or(0, Vec::len);
-        let found = turn_imgs.and_then(|imgs| imgs.get(img_idx)).cloned();
+        let cur_idx = if total > 0 { img_idx.min(total - 1) } else { 0 };
+        let found = turn_imgs.and_then(|imgs| imgs.get(cur_idx)).cloned();
         let title = match (&found, total) {
             (Some(_), n) if n > 1 => format!(
                 " Image Preview ({}/{}) · Sent in chat · ←→ switch · Esc/Enter close ",
-                img_idx + 1,
+                cur_idx + 1,
                 n
             ),
             (Some(img), _) => format!(
@@ -1203,7 +1224,7 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
             ),
             (None, _) => " Image Preview · Esc close ".to_string(),
         };
-        (found, title)
+        (found, cur_idx, total, title)
     } else {
         let total = app.composer.images.len();
         if total > 0 {
@@ -1214,9 +1235,9 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
                 idx + 1,
                 total
             );
-            (found, title)
+            (found, idx, total, title)
         } else {
-            (None, " Image Preview · Esc close ".to_string())
+            (None, 0, 0, " Image Preview · Esc close ".to_string())
         }
     };
 
@@ -1237,57 +1258,211 @@ fn render_image_preview_modal(frame: &mut Frame, area: Rect, app: &mut AppState)
         return;
     };
 
-    let inner_w = popup.width.saturating_sub(4);
-    let inner_h = popup.height.saturating_sub(4);
+    let show_side_arrows = total > 1 && popup.width >= 20 && popup.height >= 9;
+    let show_nav_strip = total > 1 && popup.height >= 10;
+    let footer_y = popup.y + popup.height.saturating_sub(2);
+    let nav_strip_y = footer_y.saturating_sub(1);
+    let img_x = if show_side_arrows {
+        popup.x + 4
+    } else {
+        popup.x + 2
+    };
+    let img_w = if show_side_arrows {
+        popup.width.saturating_sub(8)
+    } else {
+        popup.width.saturating_sub(4)
+    };
+    let img_y = if popup.height <= 8 {
+        popup.y + 1
+    } else {
+        popup.y + 2
+    };
+    let img_bottom = if show_nav_strip {
+        nav_strip_y
+    } else {
+        footer_y
+    };
+    let img_h = img_bottom.saturating_sub(img_y);
     let inner_rect = Rect {
-        x: popup.x + 2,
-        y: popup.y + 2,
-        width: inner_w,
-        height: inner_h,
+        x: img_x,
+        y: img_y,
+        width: img_w,
+        height: img_h,
     };
 
-    let cache_id = img.id + if chat_target.is_some() { 1_000_000 } else { 0 };
-    // Scaling a large image takes long, so only once
-    if !matches!(&app.preview_cache, Some((id, rect, _)) if (*id, *rect) == (cache_id, inner_rect))
-    {
-        let drawn = if app.kitty_graphics {
-            PreviewImage::Png(
-                encode_resized_png_base64(&img.raw_bytes, 1280, 800)
-                    .unwrap_or_else(|| img.data_base64.clone()),
-            )
-        } else {
-            let pixels = render_image_halfblocks(&img.raw_bytes, inner_w, inner_h);
-            PreviewImage::Pixels(pixels.unwrap_or_default())
-        };
-        app.preview_cache = Some((cache_id, inner_rect, drawn));
-    }
-    let drawn = app.preview_cache.as_ref().map(|(_, _, drawn)| drawn);
-    if let Some(PreviewImage::Png(png)) = drawn {
-        let fit = fit_kitty_cells(img.width, img.height, inner_rect);
-        let png_b64 = png.clone();
-        let kitty_id = if chat_target.is_some() {
-            30_000 + img.id as u32
-        } else {
-            10_000 + img.id as u32
-        };
-        app.kitty_placements.push(KittyImagePlacement {
-            id: kitty_id,
-            rect: fit,
-            png_base64: png_b64,
-        });
-    } else if let Some(PreviewImage::Pixels(pixels)) = drawn {
-        let pw = pixels.first().map_or(0, |r| r.len()) as u16;
-        let ph = (pixels.len() / 2) as u16;
-        let img_area = Rect {
-            x: popup.x + 2 + inner_w.saturating_sub(pw) / 2,
-            y: popup.y + 2 + inner_h.saturating_sub(ph) / 2,
-            width: pw,
-            height: ph,
-        };
-        render_halfblock_pixels(buf, img_area, pixels);
+    if inner_rect.width >= 2 && inner_rect.height >= 1 {
+        let cache_id = img.id + chat_target.map_or(0, |(ti, _)| (ti + 1) * 1_000_000);
+        // Scaling a large image takes long, so only once
+        if !matches!(&app.preview_cache, Some((id, rect, _)) if (*id, *rect) == (cache_id, inner_rect))
+        {
+            let drawn = if app.kitty_graphics {
+                PreviewImage::Png(
+                    encode_resized_png_base64(&img.raw_bytes, 1280, 800)
+                        .unwrap_or_else(|| img.data_base64.clone()),
+                )
+            } else {
+                let pixels = render_image_halfblocks(&img.raw_bytes, img_w, img_h);
+                PreviewImage::Pixels(pixels.unwrap_or_default())
+            };
+            app.preview_cache = Some((cache_id, inner_rect, drawn));
+        }
+        let drawn = app.preview_cache.as_ref().map(|(_, _, drawn)| drawn);
+        if let Some(PreviewImage::Png(png)) = drawn {
+            let fit = fit_kitty_cells(img.width, img.height, inner_rect);
+            let png_b64 = png.clone();
+            let kitty_id = if chat_target.is_some() {
+                30_000 + img.id as u32
+            } else {
+                10_000 + img.id as u32
+            };
+            app.kitty_placements.push(KittyImagePlacement {
+                id: kitty_id,
+                rect: fit,
+                png_base64: png_b64,
+                badge: 0,
+            });
+        } else if let Some(PreviewImage::Pixels(pixels)) = drawn {
+            let pw = pixels.first().map_or(0, |r| r.len()) as u16;
+            let ph = (pixels.len() / 2) as u16;
+            let img_area = Rect {
+                x: img_x + img_w.saturating_sub(pw) / 2,
+                y: img_y + img_h.saturating_sub(ph) / 2,
+                width: pw,
+                height: ph,
+            };
+            render_halfblock_pixels(buf, img_area, pixels);
+        }
     }
 
-    let footer_y = popup.y + popup.height.saturating_sub(2);
+    if show_side_arrows && img_h >= 3 {
+        let arrow_y = img_y + img_h / 2;
+        let arrow_style = Style::default()
+            .fg(p.accent_primary)
+            .bg(scrim)
+            .add_modifier(Modifier::BOLD);
+        let left_x = popup.x + 1;
+        let right_x = popup.right().saturating_sub(4);
+        put_str(buf, left_x, arrow_y, " ‹ ", arrow_style, 3);
+        put_str(buf, right_x, arrow_y, " › ", arrow_style, 3);
+        app.preview_prev_rects
+            .push(Rect::new(left_x, arrow_y.saturating_sub(1), 3, 3));
+        app.preview_next_rects
+            .push(Rect::new(right_x, arrow_y.saturating_sub(1), 3, 3));
+    }
+
+    if show_nav_strip {
+        let prev_lbl = "[← Prev]";
+        let next_lbl = "[Next →]";
+        let prev_w = text_width(prev_lbl);
+        let next_w = text_width(next_lbl);
+        let nav_style = Style::default()
+            .fg(p.accent_primary)
+            .bg(scrim)
+            .add_modifier(Modifier::BOLD);
+        let dim_style = Style::default().fg(p.fg_muted).bg(scrim);
+        let inv_fg = if p.is_ansi {
+            Color::Black
+        } else {
+            Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
+        };
+        let active_pill_style = Style::default()
+            .fg(inv_fg)
+            .bg(p.accent_primary)
+            .add_modifier(Modifier::BOLD);
+        let pill_style = Style::default().fg(p.fg_secondary).bg(scrim);
+
+        if mw >= prev_w + next_w + 4 {
+            let pill_lbl = |idx: usize| {
+                if idx == cur_idx {
+                    format!("[{}]", idx + 1)
+                } else {
+                    format!("{}", idx + 1)
+                }
+            };
+            let room = mw.saturating_sub(prev_w + next_w + 4) as usize;
+            let mut win_start = cur_idx;
+            let mut win_end = cur_idx + 1;
+            let show_pills = nav_pills_width(win_start, win_end, total, &pill_lbl) <= room;
+            if show_pills {
+                loop {
+                    let mut expanded = false;
+                    if win_start > 0 {
+                        let cand = win_start - 1;
+                        if nav_pills_width(cand, win_end, total, &pill_lbl) <= room {
+                            win_start = cand;
+                            expanded = true;
+                        }
+                    }
+                    if win_end < total {
+                        let cand = win_end + 1;
+                        if nav_pills_width(win_start, cand, total, &pill_lbl) <= room {
+                            win_end = cand;
+                            expanded = true;
+                        }
+                    }
+                    if !expanded {
+                        break;
+                    }
+                }
+            }
+            let pills_w = if show_pills {
+                nav_pills_width(win_start, win_end, total, &pill_lbl) as u16
+            } else {
+                0
+            };
+            let total_bar_w = if show_pills {
+                prev_w + 2 + pills_w + 2 + next_w
+            } else {
+                prev_w + 2 + next_w
+            };
+            let mut cx = popup.x + 2 + mw.saturating_sub(total_bar_w) / 2;
+            put_str(buf, cx, nav_strip_y, prev_lbl, nav_style, prev_w);
+            app.preview_prev_rects
+                .push(Rect::new(cx, nav_strip_y, prev_w, 1));
+            cx += prev_w + 2;
+
+            if show_pills {
+                if win_start > 0 {
+                    put_str(buf, cx, nav_strip_y, "… ", dim_style, 2);
+                    cx += 2;
+                }
+                for idx in win_start..win_end {
+                    if idx > win_start {
+                        cx += 1;
+                    }
+                    let lbl = pill_lbl(idx);
+                    let w = text_width(&lbl);
+                    let st = if idx == cur_idx {
+                        active_pill_style
+                    } else {
+                        pill_style
+                    };
+                    put_str(buf, cx, nav_strip_y, &lbl, st, w);
+                    app.preview_index_rects
+                        .push((idx, Rect::new(cx, nav_strip_y, w, 1)));
+                    cx += w;
+                }
+                if win_end < total {
+                    put_str(buf, cx, nav_strip_y, " …", dim_style, 2);
+                    cx += 2;
+                }
+                cx += 2;
+            }
+
+            put_str(buf, cx, nav_strip_y, next_lbl, nav_style, next_w);
+            app.preview_next_rects
+                .push(Rect::new(cx, nav_strip_y, next_w, 1));
+        } else if mw >= 7 {
+            let cx = popup.x + 2 + mw.saturating_sub(7) / 2;
+            put_str(buf, cx, nav_strip_y, "[‹]", nav_style, 3);
+            app.preview_prev_rects
+                .push(Rect::new(cx, nav_strip_y, 3, 1));
+            put_str(buf, cx + 4, nav_strip_y, "[›]", nav_style, 3);
+            app.preview_next_rects
+                .push(Rect::new(cx + 4, nav_strip_y, 3, 1));
+        }
+    }
+
     let kb = (img.byte_len as f64 / 1024.0).max(0.1);
     let footer = format!(
         "Img #{} · {} · {}×{} · {kb:.1} KB",
