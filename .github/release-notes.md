@@ -1,11 +1,11 @@
-xagy now opens right away while agy starts in the background, `/usage` shows two decimal places and stays up to date across terminals, and question prompts from agy support clicks and stepping back.
+xagy now displays pasted and sent images in a compact horizontal strip with `+N` overflow badges and interactive navigation, and keeps the side `Tab` chip visible whenever the side panels are closed.
 
 ## Changed
 
-- **Faster startup:** xagy opens the terminal screen immediately instead of waiting for `agy` to boot and create a session. You can start typing right away; messages sent while connecting are queued and delivered once `agy` is ready.
-- **`/usage` decimals, bars and freshness:** quota percentages now use two decimal places (matching `agy`) in both `/usage` and the `quota` status line item, so `99.64%` is no longer rounded to `100%`. The progress bars are reversed so the shaded blocks (`░`) show remaining/filled tokens and the line (`━`) shows empty space. `/usage` loads the last cached quota on startup while refreshing live from `agy`'s local server immediately when opened, after each turn, when the terminal regains focus, and periodically while open or shown in the status bar.
-- **Question prompts (`/grill-me` and `ask_question`):** numbered questions (`q1`–`q10`) stay in numeric order, the `Other:` row shows its number (`o` jumps straight to it), options and `Other:` can be clicked with the mouse, `Shift+Tab` (or `Left` on choice rows) steps back to earlier questions while keeping your draft answers, and multi-select prompts require at least one option or `Other:` text before submitting.
-- **New models and thinking levels:** handles new model names, the `max` thinking level, and new orchestrator models.
+- **Horizontal chat image strips & `+N` overflow badges:** multi-image messages now lay out thumbnails side-by-side on one compact row instead of stacking vertically, with a `+N` badge on the last fitted thumbnail (rendered as a composited PNG pill in Kitty Graphics mode and as a dimmed half-block tile with an accent pill in fallback terminals) and clickable `[‹]`/`[›]` paging controls on the message header.
+- **Composer attachment strip paging & overflow badges:** pasting more images than fit in the composer now shows `+N` on the last fitted thumbnail and clickable `[‹]`/`[›]` range controls (`start–end/total`) in the attachment header.
+- **Clickable & scrollable `ImagePreview` navigation:** the zoomed preview modal adds clickable `‹`/`›` side arrows, a centered `[← Prev]` / page numbers / `[Next →]` bar clear of the image rect, mouse wheel stepping, and `Home`/`End`/`1`–`9` keyboard jumps.
+- **Persistent side `Tab` chip:** the right-edge `Tab` handle stays visible whenever the sidebar is closed (on the welcome screen, `/new` chats, active/scrolled conversations, and diff view).
 
 ## Install or update
 
