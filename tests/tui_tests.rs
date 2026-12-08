@@ -4178,3 +4178,153 @@ async fn multi_image_strip_and_preview_never_panic_on_tiny_viewports() {
         }
     }
 }
+
+#[tokio::test]
+async fn solid_background_picker_custom_hex_settings_and_command_persist() {
+    use ratatui::style::Color;
+    use xagy::config::BackgroundPreset;
+
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let dir = std::env::temp_dir().join(format!(
+        "xagy-bg-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tmp_cfg = dir.join("config.toml");
+    app.config_save_path = Some(tmp_cfg.clone());
+
+    // 1. Open /theme -> Background category -> preview OLED Black & Soft Paper (Light), then Esc cancels
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+    )
+    .await;
+    for _ in 0..5 {
+        press(&mut app, &backend, KeyCode::Down).await;
+    }
+    assert_eq!(app.theme_picker_category, 5);
+    assert!(!app.config.theme.glass);
+
+    press(&mut app, &backend, KeyCode::Right).await;
+    assert_eq!(app.theme_picker_pane, ThemePickerPane::Right);
+    press(&mut app, &backend, KeyCode::Down).await; // OLED Black (idx 1)
+    assert_eq!(app.palette.bg_base, Color::Rgb(0, 0, 0));
+
+    let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let bg_screen = buffer_to_string(&term);
+    assert!(bg_screen.contains("SOLID BACKGROUND"));
+    assert!(bg_screen.contains("OLED Black"));
+    assert!(bg_screen.contains("[b] Bg: OLED Black"));
+
+    // Move down to Soft Paper (Light) -> fg_primary adapts to dark high-contrast text
+    for _ in 0..(BackgroundPreset::ALL.len() - 2) {
+        press(&mut app, &backend, KeyCode::Down).await;
+    }
+    assert_eq!(app.palette.bg_base, Color::Rgb(246, 244, 239));
+    match app.palette.fg_primary {
+        Color::Rgb(r, g, b) => assert!(r < 80 && g < 80 && b < 80, "expected dark fg on light bg"),
+        other => panic!("expected RGB fg_primary, got {other:?}"),
+    }
+
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert!(app.config.theme.glass);
+    assert_eq!(app.config.theme.background, "auto");
+    assert_eq!(app.palette.bg_base, Color::Reset);
+
+    // 2. Quick [b] key inside /theme + Custom hex inline input via /background
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT),
+    )
+    .await;
+    press(&mut app, &backend, KeyCode::Char('b')).await;
+    assert!(!app.config.theme.glass);
+    assert_eq!(app.palette.bg_base, Color::Rgb(0, 0, 0));
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    command(&mut app, &backend, "/background").await;
+    assert_eq!(app.modal, ActiveModal::ThemePicker);
+    assert_eq!(app.theme_picker_category, 5);
+    assert_eq!(app.theme_picker_pane, ThemePickerPane::Right);
+    for _ in 0..BackgroundPreset::ALL.len() {
+        press(&mut app, &backend, KeyCode::Down).await;
+    }
+    assert_eq!(app.theme_picker_item, BackgroundPreset::ALL.len());
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.theme_bg_editing);
+    type_keys(&mut app, &backend, "#1a1026").await;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    assert!(buffer_to_string(&term).contains("Hex: #1a1026_"));
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert!(!app.theme_bg_editing);
+    assert_eq!(app.palette.bg_base, Color::Rgb(0x1a, 0x10, 0x26));
+    let loaded = Config::load_from(&tmp_cfg).unwrap();
+    assert!(!loaded.theme.glass);
+    assert_eq!(loaded.theme.background, "#1a1026");
+
+    // 3. Tiny viewports with Background picker open never panic
+    command(&mut app, &backend, "/background").await;
+    for (w, h) in [(24, 10), (40, 14), (64, 20)] {
+        let mut tiny = Terminal::new(TestBackend::new(w, h)).unwrap();
+        tiny.draw(|f| ui::draw(f, &mut app)).unwrap();
+    }
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // 4. /background and /bg commands + invalid rejection
+    command(&mut app, &backend, "/background midnight").await;
+    assert_eq!(app.palette.bg_base, Color::Rgb(11, 18, 32));
+    assert_eq!(
+        Config::load_from(&tmp_cfg).unwrap().theme.background,
+        "midnight"
+    );
+
+    command(&mut app, &backend, "/bg #0d1117").await;
+    assert_eq!(app.palette.bg_base, Color::Rgb(13, 17, 23));
+    assert_eq!(
+        Config::load_from(&tmp_cfg).unwrap().theme.background,
+        "#0d1117"
+    );
+
+    command(&mut app, &backend, "/bg nope").await;
+    assert_eq!(app.palette.bg_base, Color::Rgb(13, 17, 23));
+    assert!(
+        app.toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Unknown background")
+    );
+
+    // 5. /settings Solid background row cycling + custom hex prompt
+    command(&mut app, &backend, "/settings").await;
+    assert_eq!(app.modal, ActiveModal::Panel);
+    app.panel.as_mut().unwrap().select_id("background");
+    press(&mut app, &backend, KeyCode::Right).await;
+    assert_eq!(
+        Config::load_from(&tmp_cfg).unwrap().theme.background,
+        "auto"
+    );
+
+    press(&mut app, &backend, KeyCode::Enter).await;
+    for _ in 0..4 {
+        press(&mut app, &backend, KeyCode::Backspace).await;
+    }
+    type_keys(&mut app, &backend, "#102030").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.palette.bg_base, Color::Rgb(0x10, 0x20, 0x30));
+    assert_eq!(
+        Config::load_from(&tmp_cfg).unwrap().theme.background,
+        "#102030"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

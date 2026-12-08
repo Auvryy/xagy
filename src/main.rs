@@ -133,6 +133,10 @@ struct Cli {
     #[arg(long)]
     solid: bool,
 
+    /// Solid background color for this run (preset name or #rrggbb)
+    #[arg(long, value_name = "COLOR")]
+    background: Option<String>,
+
     /// Print one frame of the demo as text and exit
     #[arg(long)]
     snapshot: bool,
@@ -204,6 +208,18 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     }
     if cli.solid {
         config.theme.glass = false;
+    }
+    if let Some(bg) = cli.background {
+        let Some(spec) = xagy::config::parse_background_spec(&bg) else {
+            anyhow::bail!(
+                "Unknown background {bg:?}. Use a preset (auto, pitch-black, midnight, obsidian, slate, paper…) or #rrggbb hex."
+            );
+        };
+        if config.theme.mode == ThemeMode::Ansi {
+            config.theme.mode = ThemeMode::Dark;
+        }
+        config.theme.glass = false;
+        config.theme.background = spec.canonical_string();
     }
     if let Some(cmd) = cli.backend_cmd {
         config.backend.command = cmd;

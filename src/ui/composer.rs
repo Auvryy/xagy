@@ -60,7 +60,7 @@ pub fn render_halfblock_tile(
     let scrim = if p.is_ansi {
         p.bg_elevated
     } else {
-        Color::Rgb(20, 24, 34)
+        Color::Rgb(p.bg_base_rgb.0, p.bg_base_rgb.1, p.bg_base_rgb.2)
     };
     for ry in area.y..area.y + area.height {
         for rx in area.x..area.x + area.width {

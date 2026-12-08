@@ -9,6 +9,184 @@ use serde::{Deserialize, Serialize};
 use crate::app::agy_settings::write_file;
 use crate::app::keymap::Keys;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundPreset {
+    #[default]
+    Auto,
+    PitchBlack,
+    Midnight,
+    Obsidian,
+    Slate,
+    TokyoIndigo,
+    CatppuccinMocha,
+    RosePlum,
+    DeepForest,
+    GruvboxWarm,
+    NordPolar,
+    WarmEspresso,
+    SoftPaper,
+}
+
+impl BackgroundPreset {
+    pub const ALL: [Self; 13] = [
+        Self::Auto,
+        Self::PitchBlack,
+        Self::Midnight,
+        Self::Obsidian,
+        Self::Slate,
+        Self::TokyoIndigo,
+        Self::CatppuccinMocha,
+        Self::RosePlum,
+        Self::DeepForest,
+        Self::GruvboxWarm,
+        Self::NordPolar,
+        Self::WarmEspresso,
+        Self::SoftPaper,
+    ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PitchBlack => "pitch-black",
+            Self::Midnight => "midnight",
+            Self::Obsidian => "obsidian",
+            Self::Slate => "slate",
+            Self::TokyoIndigo => "tokyo-indigo",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::RosePlum => "rose-plum",
+            Self::DeepForest => "deep-forest",
+            Self::GruvboxWarm => "gruvbox-warm",
+            Self::NordPolar => "nord-polar",
+            Self::WarmEspresso => "warm-espresso",
+            Self::SoftPaper => "soft-paper",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Match Theme",
+            Self::PitchBlack => "OLED Black",
+            Self::Midnight => "Midnight Navy",
+            Self::Obsidian => "Deep Obsidian",
+            Self::Slate => "Slate Blue",
+            Self::TokyoIndigo => "Tokyo Indigo",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::RosePlum => "Rosé Plum",
+            Self::DeepForest => "Deep Forest",
+            Self::GruvboxWarm => "Gruvbox Warm",
+            Self::NordPolar => "Nord Polar",
+            Self::WarmEspresso => "Warm Espresso",
+            Self::SoftPaper => "Soft Paper (Light)",
+        }
+    }
+
+    pub fn tagline(self) -> &'static str {
+        match self {
+            Self::Auto => "Matches active theme or live sync",
+            Self::PitchBlack => "True pure black",
+            Self::Midnight => "Deep ocean blue-black",
+            Self::Obsidian => "Clean ultra-dark charcoal",
+            Self::Slate => "Classic xagy slate",
+            Self::TokyoIndigo => "Cool indigo night",
+            Self::CatppuccinMocha => "Rich violet-slate",
+            Self::RosePlum => "Muted plum dusk",
+            Self::DeepForest => "Dark evergreen pine",
+            Self::GruvboxWarm => "Warm earthy charcoal",
+            Self::NordPolar => "Cool arctic blue-slate",
+            Self::WarmEspresso => "Cozy dark coffee",
+            Self::SoftPaper => "Clean warm light surface",
+        }
+    }
+
+    pub fn rgb(self) -> Option<(u8, u8, u8)> {
+        match self {
+            Self::Auto => None,
+            Self::PitchBlack => Some((0, 0, 0)),
+            Self::Midnight => Some((11, 18, 32)),
+            Self::Obsidian => Some((18, 20, 26)),
+            Self::Slate => Some((20, 24, 34)),
+            Self::TokyoIndigo => Some((26, 27, 38)),
+            Self::CatppuccinMocha => Some((30, 30, 46)),
+            Self::RosePlum => Some((25, 23, 36)),
+            Self::DeepForest => Some((15, 31, 26)),
+            Self::GruvboxWarm => Some((40, 40, 40)),
+            Self::NordPolar => Some((46, 52, 64)),
+            Self::WarmEspresso => Some((33, 25, 21)),
+            Self::SoftPaper => Some((246, 244, 239)),
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        match norm.as_str() {
+            "" | "auto" | "default" | "match" | "match-theme" => Some(Self::Auto),
+            "pitch-black" | "black" | "oled" | "oled-black" => Some(Self::PitchBlack),
+            "midnight" | "midnight-navy" | "navy" => Some(Self::Midnight),
+            "obsidian" | "deep-obsidian" | "charcoal" => Some(Self::Obsidian),
+            "slate" | "slate-blue" => Some(Self::Slate),
+            "tokyo-indigo" | "tokyo" | "tokyo-night" => Some(Self::TokyoIndigo),
+            "catppuccin-mocha" | "catppuccin" | "mocha" => Some(Self::CatppuccinMocha),
+            "rose-plum" | "rose" | "rose-pine" | "plum" => Some(Self::RosePlum),
+            "deep-forest" | "forest" | "emerald" => Some(Self::DeepForest),
+            "gruvbox-warm" | "gruvbox" => Some(Self::GruvboxWarm),
+            "nord-polar" | "nord" => Some(Self::NordPolar),
+            "warm-espresso" | "espresso" | "coffee" => Some(Self::WarmEspresso),
+            "soft-paper" | "paper" | "light" => Some(Self::SoftPaper),
+            _ => None,
+        }
+    }
+
+    pub fn step(self, forward: bool) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % Self::ALL.len()
+        } else {
+            (idx + Self::ALL.len() - 1) % Self::ALL.len()
+        };
+        Self::ALL[next]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundSpec {
+    Preset(BackgroundPreset),
+    CustomHex((u8, u8, u8), String),
+}
+
+impl BackgroundSpec {
+    pub fn canonical_string(&self) -> String {
+        match self {
+            Self::Preset(p) => p.slug().to_string(),
+            Self::CustomHex(_, hex) => hex.clone(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Preset(p) => p.label().to_string(),
+            Self::CustomHex(_, hex) => hex.clone(),
+        }
+    }
+
+    pub fn rgb(&self) -> Option<(u8, u8, u8)> {
+        match self {
+            Self::Preset(p) => p.rgb(),
+            Self::CustomHex(rgb, _) => Some(*rgb),
+        }
+    }
+}
+
+pub fn parse_background_spec(raw: &str) -> Option<BackgroundSpec> {
+    if let Some(preset) = BackgroundPreset::from_str_loose(raw) {
+        return Some(BackgroundSpec::Preset(preset));
+    }
+    let (r, g, b) = crate::theme::contrast::parse_hex_rgb(raw)?;
+    Some(BackgroundSpec::CustomHex(
+        (r, g, b),
+        format!("#{r:02x}{g:02x}{b:02x}"),
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
@@ -237,6 +415,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_background() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
@@ -245,6 +427,8 @@ pub struct ThemeConfig {
     pub preset: ThemePreset,
     #[serde(default = "default_true")]
     pub glass: bool,
+    #[serde(default = "default_background")]
+    pub background: String,
     pub watcher_source: WatcherSource,
     pub watcher_path: Option<PathBuf>,
 }
@@ -255,6 +439,7 @@ impl Default for ThemeConfig {
             mode: ThemeMode::Dark,
             preset: ThemePreset::OceanBlue,
             glass: true,
+            background: default_background(),
             watcher_source: WatcherSource::Caelestia,
             watcher_path: None,
         }
@@ -266,6 +451,15 @@ impl ThemeConfig {
         self.watcher_path
             .clone()
             .unwrap_or_else(|| self.watcher_source.detect_path())
+    }
+
+    pub fn background_spec(&self) -> BackgroundSpec {
+        parse_background_spec(&self.background)
+            .unwrap_or(BackgroundSpec::Preset(BackgroundPreset::Auto))
+    }
+
+    pub fn background_label(&self) -> String {
+        self.background_spec().display_label()
     }
 
     pub fn display_label(&self) -> String {
@@ -505,7 +699,7 @@ impl Config {
     }
 
     pub fn default_toml() -> String {
-        r#"# xagy configuration (~/.config/xagy/config.toml)
+        r##"# xagy configuration (~/.config/xagy/config.toml)
 
 [backend]
 # Any ACP-compatible stdio agent binary works here
@@ -519,8 +713,10 @@ sandbox = false
 mode = "dark"
 # Built-in preset when mode = "dark": "ocean-blue" (default), "tokyo-night", "catppuccin", "nord", "glacial-mint", "rose-pine", "gruvbox", "emerald"
 preset = "ocean-blue"
-# Transparent glass background by default (Ctrl+G toggles solid dark mode)
+# Transparent glass background by default (Ctrl+G toggles solid background)
 glass = true
+# Solid background color when glass = false ("auto" matches theme, preset slug, or "#rrggbb" hex)
+background = "auto"
 # Accent watcher source when mode = "watcher": "caelestia", "matugen", or "pywal"
 watcher_source = "caelestia"
 # Optional override path for the accent JSON/CSS file:
@@ -563,7 +759,7 @@ on_error = true
 # Shortcuts that differ from the built-in ones (/keybindings changes them)
 # [keys]
 # model = "f3"
-"#
+"##
         .to_string()
     }
 }
@@ -578,6 +774,7 @@ mod tests {
         assert_eq!(parsed.backend.command, "agy");
         assert_eq!(parsed.theme.mode, ThemeMode::Dark);
         assert_eq!(parsed.theme.preset, ThemePreset::OceanBlue);
+        assert_eq!(parsed.theme.background, "auto");
         assert!(!parsed.ui.sidebar_open);
         assert_eq!(parsed.ui.diff_style, DiffStyle::Unified);
         assert!(!parsed.ui.vim_mode);
@@ -626,5 +823,29 @@ mod tests {
         assert!(before.save_changes(&mine, &path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "[ui\nbroken");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_spec_parses_presets_aliases_and_hex() {
+        assert_eq!(
+            parse_background_spec("auto"),
+            Some(BackgroundSpec::Preset(BackgroundPreset::Auto))
+        );
+        assert_eq!(
+            parse_background_spec("BLACK"),
+            Some(BackgroundSpec::Preset(BackgroundPreset::PitchBlack))
+        );
+        assert_eq!(
+            parse_background_spec("paper"),
+            Some(BackgroundSpec::Preset(BackgroundPreset::SoftPaper))
+        );
+        assert_eq!(
+            parse_background_spec(" #0D1117 "),
+            Some(BackgroundSpec::CustomHex(
+                (13, 17, 23),
+                "#0d1117".to_string()
+            ))
+        );
+        assert_eq!(parse_background_spec("not-a-color"), None);
     }
 }

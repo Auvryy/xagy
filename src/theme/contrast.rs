@@ -58,7 +58,7 @@ pub fn ensure_contrast(fg: (u8, u8, u8), bg: (u8, u8, u8), min_ratio: f32) -> (u
     if contrast_ratio(fg, bg) >= min_ratio {
         return fg;
     }
-    let target = if relative_luminance(bg) < 0.5 {
+    let target = if relative_luminance(bg) < 0.179 {
         (255, 255, 255)
     } else {
         (0, 0, 0)
@@ -105,5 +105,19 @@ mod tests {
         assert!(contrast_ratio(dark_blue, bg) < 4.5);
         let lifted = ensure_contrast(dark_blue, bg, 5.0);
         assert!(contrast_ratio(lifted, bg) >= 4.95);
+    }
+
+    #[test]
+    fn ensure_contrast_adapts_for_dark_medium_gray_and_light_surfaces() {
+        let accent = (108, 178, 255);
+        for bg in [(20, 24, 34), (128, 128, 128), (246, 244, 239)] {
+            let adapted = ensure_contrast(accent, bg, 4.5);
+            assert!(
+                contrast_ratio(adapted, bg) >= 4.5,
+                "expected >= 4.5 contrast on {:?}, got {}",
+                bg,
+                contrast_ratio(adapted, bg)
+            );
+        }
     }
 }

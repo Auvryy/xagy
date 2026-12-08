@@ -85,7 +85,7 @@ Voice input, changing the credits setting and turning on remote control were tes
 `/settings` shows the agy settings that matter in xagy, saved in the same file that agy uses. xagy only writes the one you change.
 
 - **Used by both:** agent mode at start, tool permission, plan review, files outside the workspace, terminal sandbox, AI credits, messages while agy works, notifications, external editor, model provider.
-- **Not shown, because they only change agy's own screen:** rendering mode, clear scrollback on resize, color scheme, copy on select, plain slash text with `-p`, prompt keys, vim starts in INSERT, hide active tasks, prompt history size, conversation list, animation speed, feedback survey, show thinking, tips, terminal cursor, verbosity.
+- **Not shown, because they only change agy's own screen:** rendering mode, clear scrollback on resize, color scheme (including dark/light adaptive schemes), copy on select, plain slash text with `-p`, prompt keys, vim starts in INSERT, hide active tasks, prompt history size, conversation list, animation speed, feedback survey, show thinking, tips, terminal cursor, verbosity.
 
 Press `e` there to open `settings.json` in your editor.
 

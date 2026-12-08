@@ -44,7 +44,10 @@ use crate::app::speed::Speed;
 use crate::app::tools::ToolState;
 use crate::app::transcript::Transcript;
 use crate::app::vim::VimState;
-use crate::config::{Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset, WatcherSource};
+use crate::config::{
+    BackgroundPreset, BackgroundSpec, Config, DiffStyle, ThemeConfig, ThemeMode, ThemePreset,
+    WatcherSource, parse_background_spec,
+};
 use crate::diff::DiffDocument;
 use crate::markdown::Join;
 use crate::theme::ThemePalette;
@@ -292,15 +295,17 @@ pub enum ThemeCategory {
     Caelestia,
     Pywal,
     Ansi,
+    Background,
 }
 
 impl ThemeCategory {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Builtin,
         Self::Matugen,
         Self::Caelestia,
         Self::Pywal,
         Self::Ansi,
+        Self::Background,
     ];
 
     pub fn label(self) -> &'static str {
@@ -310,6 +315,7 @@ impl ThemeCategory {
             Self::Caelestia => "Caelestia",
             Self::Pywal => "Pywal",
             Self::Ansi => "Terminal ANSI",
+            Self::Background => "Background",
         }
     }
 
@@ -318,6 +324,7 @@ impl ThemeCategory {
             Self::Builtin => ThemePreset::ALL.len(),
             Self::Matugen | Self::Caelestia | Self::Pywal => 2,
             Self::Ansi => 1,
+            Self::Background => BackgroundPreset::ALL.len() + 1,
         }
     }
 
@@ -326,7 +333,7 @@ impl ThemeCategory {
             Self::Matugen => Some(WatcherSource::Matugen),
             Self::Caelestia => Some(WatcherSource::Caelestia),
             Self::Pywal => Some(WatcherSource::Pywal),
-            Self::Builtin | Self::Ansi => None,
+            Self::Builtin | Self::Ansi | Self::Background => None,
         }
     }
 }
@@ -1025,6 +1032,8 @@ pub struct AppState {
     pub theme_modal_rect: Option<Rect>,
     pub theme_left_rects: Vec<(usize, Rect)>,
     pub theme_right_rects: Vec<(usize, Rect)>,
+    pub theme_bg_editing: bool,
+    pub theme_bg_input: String,
 }
 
 impl AppState {
@@ -1227,6 +1236,8 @@ impl AppState {
             theme_modal_rect: None,
             theme_left_rects: Vec::new(),
             theme_right_rects: Vec::new(),
+            theme_bg_editing: false,
+            theme_bg_input: String::new(),
         }
     }
 
@@ -1929,9 +1940,19 @@ impl AppState {
             },
             ThemeMode::Ansi => 4,
         };
+        self.theme_bg_editing = false;
+        self.theme_bg_input.clear();
         self.sync_theme_picker_item_for_category();
         self.theme_picker_pane = ThemePickerPane::Left;
         self.modal = ActiveModal::ThemePicker;
+    }
+
+    pub fn open_theme_background_picker(&mut self) {
+        self.open_theme_picker();
+        self.theme_picker_category = 5;
+        self.sync_theme_picker_item_for_category();
+        self.theme_picker_pane = ThemePickerPane::Right;
+        self.preview_theme_picker_selection();
     }
 
     pub fn sync_theme_picker_item_for_category(&mut self) {
@@ -1945,6 +1966,13 @@ impl AppState {
                 if self.config.theme.glass { 0 } else { 1 }
             }
             ThemeCategory::Ansi => 0,
+            ThemeCategory::Background => match self.config.theme.background_spec() {
+                BackgroundSpec::Preset(p) => BackgroundPreset::ALL
+                    .iter()
+                    .position(|&x| x == p)
+                    .unwrap_or(0),
+                BackgroundSpec::CustomHex(_, _) => BackgroundPreset::ALL.len(),
+            },
         };
     }
 
@@ -1969,20 +1997,75 @@ impl AppState {
             ThemeCategory::Ansi => {
                 self.config.theme.mode = ThemeMode::Ansi;
             }
+            ThemeCategory::Background => {
+                if self.config.theme.mode == ThemeMode::Ansi {
+                    self.config.theme.mode = ThemeMode::Dark;
+                }
+                self.config.theme.glass = false;
+                if self.theme_picker_item < BackgroundPreset::ALL.len() {
+                    self.config.theme.background = BackgroundPreset::ALL[self.theme_picker_item]
+                        .slug()
+                        .to_string();
+                } else if let Some(spec) = parse_background_spec(&self.theme_bg_input) {
+                    self.config.theme.background = spec.canonical_string();
+                }
+            }
         }
+        self.reload_theme();
+    }
+
+    pub fn start_theme_bg_edit(&mut self) {
+        self.theme_bg_editing = true;
+        self.theme_bg_input = match self.config.theme.background_spec() {
+            BackgroundSpec::CustomHex(_, hex) => hex,
+            BackgroundSpec::Preset(_) => "#".to_string(),
+        };
+    }
+
+    pub fn cycle_solid_background(&mut self, forward: bool) {
+        if self.config.theme.mode == ThemeMode::Ansi {
+            self.config.theme.mode = ThemeMode::Dark;
+        }
+        self.config.theme.glass = false;
+        let next = match self.config.theme.background_spec() {
+            BackgroundSpec::Preset(p) => p.step(forward),
+            BackgroundSpec::CustomHex(_, _) => {
+                if forward {
+                    BackgroundPreset::Auto
+                } else {
+                    *BackgroundPreset::ALL
+                        .last()
+                        .unwrap_or(&BackgroundPreset::Auto)
+                }
+            }
+        };
+        self.config.theme.background = next.slug().to_string();
         self.reload_theme();
     }
 
     pub fn commit_theme_picker(&mut self) {
         self.preview_theme_picker_selection();
         self.theme_picker_backup = None;
+        self.theme_bg_editing = false;
+        self.theme_bg_input.clear();
         self.theme_watcher_dirty = true;
         self.modal = ActiveModal::None;
-        self.set_toast(format!("Theme: {}", self.config.theme.display_label()));
+        let msg = if !self.config.theme.glass && self.config.theme.background != "auto" {
+            format!(
+                "Theme: {} · {}",
+                self.config.theme.display_label(),
+                self.config.theme.background_label()
+            )
+        } else {
+            format!("Theme: {}", self.config.theme.display_label())
+        };
+        self.set_toast(msg);
         self.save_config();
     }
 
     pub fn cancel_theme_picker(&mut self) {
+        self.theme_bg_editing = false;
+        self.theme_bg_input.clear();
         if let Some(prev) = self.theme_picker_backup.take() {
             self.config.theme = prev;
             self.reload_theme();

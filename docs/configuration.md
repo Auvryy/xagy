@@ -55,6 +55,7 @@ sandbox = false
 mode = "dark"                 # "dark", "ansi" or "watcher"
 preset = "ocean-blue"         # see "Built-in presets"
 glass = true                  # false = solid background
+background = "auto"           # solid background: "auto", preset name, or "#rrggbb"
 watcher_source = "caelestia"  # "caelestia", "matugen" or "pywal"
 # watcher_path = "/path/to/colors.json"
 
@@ -96,7 +97,8 @@ The last two only pass a flag to the agent. xagy does not approve tools or creat
 | :--- | :--- | :--- | :--- | :--- |
 | `mode` | string | `"dark"` | `"dark"`, `"ansi"`, `"watcher"` | Where colors come from: a built-in preset, your terminal palette, or a live color file. |
 | `preset` | string | `"ocean-blue"` | See [Built-in presets](#built-in-presets) | Preset for `dark` mode. Also the fallback for `watcher` mode. |
-| `glass` | boolean | `true` | `true`, `false` | `true` uses the terminal background. `false` paints a solid dark one. No effect in `ansi` mode. |
+| `glass` | boolean | `true` | `true`, `false` | `true` uses the terminal background. `false` paints a solid background. No effect in `ansi` mode. |
+| `background` | string | `"auto"` | `"auto"`, preset slug, or `"#rrggbb"` | Background color when `glass = false`. `"auto"` matches the active theme (or sync file); presets include `pitch-black`, `midnight`, `obsidian`, `slate`, `tokyo-indigo`, `catppuccin-mocha`, `rose-plum`, `deep-forest`, `gruvbox-warm`, `nord-polar`, `warm-espresso`, `soft-paper`. |
 | `watcher_source` | string | `"caelestia"` | `"caelestia"`, `"matugen"`, `"pywal"` | Which tool wrote the color file. Used in `watcher` mode. |
 | `watcher_path` | string | not set | A file path | Color file to use instead of the detected one. Use a full path: `~` is not expanded. |
 
@@ -166,12 +168,13 @@ Press `Alt+T` or type `/theme`.
 | `Up` / `Down` | Move. The theme is previewed as you move. |
 | `Left` / `Right` or `Tab` | Switch between categories and options |
 | `g` | Switch glass and solid |
-| `Enter` | Apply and save to `config.toml` |
+| `b` | Cycle solid background presets (switches to solid) |
+| `Enter` | Apply and save to `config.toml` (or edit `#rrggbb` on `Custom hex…`) |
 | `Esc` | Cancel and go back to the previous theme |
 
 ### Built-in presets
 
-Set `mode = "dark"` and choose a `preset`. Presets change the accent colors. Text and background colors are the same in all of them.
+Set `mode = "dark"` and choose a `preset`. Presets change the accent colors and, in solid mode with `background = "auto"`, the matching solid background. Text and surface contrast adapt automatically.
 
 | Config name | Name in the picker | Accent colors |
 | :--- | :--- | :--- |
@@ -229,9 +232,9 @@ Selecting another sync source in the picker clears `watcher_path`. This becomes 
 
 ### Glass and solid
 
-With `glass = true`, xagy does not paint a background, so terminal transparency and blur show through. With `glass = false`, it paints a solid dark background and adds background colors to code blocks and diffs.
+With `glass = true`, xagy does not paint a background, so terminal transparency and blur show through. With `glass = false`, it paints a solid background (matched to your theme by default, or any preset / `#rrggbb` hex color you choose) and adds surface contrast to code blocks, panels, and diffs.
 
-Press `Ctrl+G` or type `/glass` to switch. `g` also works when the prompt is not focused and vim mode is off. The change is saved.
+Press `Ctrl+G` or type `/glass` to toggle glass/solid. To pick a custom non-glass background color, open the **Background** section in `/theme` (`Alt+T`), press `b` inside `/theme`, adjust **Solid background** in `/settings` (`Alt+S`), or run `/background <preset|#rrggbb>` (alias `/bg`). Both dark and light surfaces (such as `soft-paper` or `#f6f4ef`) automatically adjust text and accent contrast.
 
 ## Using another ACP agent
 
@@ -280,6 +283,7 @@ Flags take priority over the config file.
 | `--cwd <DIR>` | Working folder for the session. Defaults to the current folder. |
 | `--theme <MODE>` | Set the theme mode: `dark`, `ansi` or `watcher`. Does not accept preset names. |
 | `--solid` | Use the solid background. Same as `glass = false`. |
+| `--background <COLOR>` | Set a solid background color for this run (preset name or `#rrggbb`) and turn `glass` off. |
 | `--no-sidebar` | Start with the side panels closed. |
 | `--backend-cmd <CMD>` | Replace `backend.command`. Keeps `backend.args`. |
 | `--dangerously-skip-permissions` | Pass `--dangerously-skip-permissions` to the agent. |
@@ -306,6 +310,7 @@ Press `Alt+S` or type `/settings`. Use `Up` and `Down` to select, and `Left`, `R
 | :--- | :--- | :--- |
 | Theme | Yes | `config.toml` |
 | Glass or solid | Yes | `config.toml` |
+| Solid background | Yes | `config.toml` |
 | Vim mode, also `/vim` | Yes | `config.toml` |
 | Diff style in Settings | Yes | `config.toml` |
 | Side panels at the start | Yes | `config.toml` |

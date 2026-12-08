@@ -110,6 +110,12 @@ pub const COMMANDS: &[LocalCommand] = &[
     cmd("changelog", &[], "Show what is new in agy", Native),
     cmd("theme", &[], "Choose the theme (Alt+T)", Native),
     cmd(
+        "background",
+        &["bg"],
+        "Solid background color (non-glass)",
+        Native,
+    ),
+    cmd(
         "glass",
         &[],
         "Transparent or solid background (Ctrl+G)",

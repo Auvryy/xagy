@@ -7,7 +7,7 @@ use ratatui::style::{Color, Style};
 
 use crate::app::activity::Days;
 use crate::theme::ThemePalette;
-use crate::theme::contrast::lerp_rgb;
+use crate::theme::contrast::{lerp_rgb, relative_luminance};
 use crate::ui::modals::{put_str, text_width};
 
 /// Months, seven days and the line below.
@@ -28,8 +28,13 @@ fn color(level: usize, p: &ThemePalette) -> Color {
         ][level];
     }
     let share = [0.0, 0.35, 0.55, 0.78, 1.0][level];
+    let empty_target = if relative_luminance(p.bg_base_rgb) >= 0.179 {
+        (0, 0, 0)
+    } else {
+        (255, 255, 255)
+    };
     let (r, g, b) = match level {
-        0 => lerp_rgb(p.bg_base_rgb, (255, 255, 255), 0.13),
+        0 => lerp_rgb(p.bg_base_rgb, empty_target, 0.13),
         _ => lerp_rgb(p.bg_base_rgb, p.accent_primary_rgb, share),
     };
     Color::Rgb(r, g, b)

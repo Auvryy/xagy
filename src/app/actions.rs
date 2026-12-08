@@ -19,6 +19,7 @@ use crate::app::state::{
 use crate::app::tools::{keybindings, rename, settings, voice};
 use crate::app::vim::{self, VimAction, VimMode};
 use crate::app::{delete_sessions, keymap, panel, requests};
+use crate::config::{BackgroundPreset, BackgroundSpec, parse_background_spec};
 use crate::ui::clipboard::{copy_to_clipboard, read_clipboard_image, read_clipboard_text};
 use crate::ui::composer::move_row;
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
@@ -1567,6 +1568,8 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             }
             if app.modal == ActiveModal::ThemePicker {
                 if let Some(&(cat_idx, _)) = app.theme_left_rects.iter().find(|(_, r)| hit(*r)) {
+                    app.theme_bg_editing = false;
+                    app.theme_bg_input.clear();
                     app.theme_picker_pane = ThemePickerPane::Left;
                     app.theme_picker_category = cat_idx;
                     app.sync_theme_picker_item_for_category();
@@ -1574,11 +1577,17 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 } else if let Some(&(item_idx, _)) =
                     app.theme_right_rects.iter().find(|(_, r)| hit(*r))
                 {
-                    if app.theme_picker_pane == ThemePickerPane::Right
+                    if app.theme_picker_category == 5 && item_idx == BackgroundPreset::ALL.len() {
+                        app.theme_picker_pane = ThemePickerPane::Right;
+                        app.theme_picker_item = item_idx;
+                        app.start_theme_bg_edit();
+                    } else if app.theme_picker_pane == ThemePickerPane::Right
                         && app.theme_picker_item == item_idx
                     {
                         app.commit_theme_picker();
                     } else {
+                        app.theme_bg_editing = false;
+                        app.theme_bg_input.clear();
                         app.theme_picker_pane = ThemePickerPane::Right;
                         app.theme_picker_item = item_idx;
                         app.preview_theme_picker_selection();
@@ -1824,6 +1833,21 @@ pub fn handle_paste_event(app: &mut AppState, text: &str) {
                 q.paste(text);
             }
         }
+        ActiveModal::ThemePicker if app.theme_bg_editing => {
+            let clean: String = text
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit() || *c == '#')
+                .take(7)
+                .collect();
+            if !clean.is_empty() {
+                app.theme_bg_input = clean.to_ascii_lowercase();
+                if let Some(spec) = parse_background_spec(&app.theme_bg_input) {
+                    app.config.theme.background = spec.canonical_string();
+                    app.config.theme.glass = false;
+                    app.reload_theme();
+                }
+            }
+        }
         ActiveModal::None => {
             app.focus = Focus::Composer;
             if app.config.ui.vim_mode {
@@ -2059,6 +2083,8 @@ pub(super) fn open_diff_inspector(app: &mut AppState) {
 }
 
 fn step_theme_picker(app: &mut AppState, down: bool) {
+    app.theme_bg_editing = false;
+    app.theme_bg_input.clear();
     match app.theme_picker_pane {
         ThemePickerPane::Left => {
             let total = ThemeCategory::ALL.len();
@@ -2084,8 +2110,53 @@ fn step_theme_picker(app: &mut AppState, down: bool) {
 }
 
 fn handle_theme_picker_key(app: &mut AppState, key: KeyEvent) {
+    if app.theme_bg_editing {
+        match key.code {
+            KeyCode::Esc => {
+                app.theme_bg_editing = false;
+                app.theme_bg_input.clear();
+            }
+            KeyCode::Enter => {
+                if let Some(spec) = parse_background_spec(&app.theme_bg_input) {
+                    app.config.theme.background = spec.canonical_string();
+                    app.config.theme.glass = false;
+                    app.theme_bg_editing = false;
+                    app.commit_theme_picker();
+                } else {
+                    app.set_toast("Enter 6 hex digits like #1a2030");
+                }
+            }
+            KeyCode::Backspace => {
+                app.theme_bg_input.pop();
+            }
+            KeyCode::Char('#') => {
+                app.theme_bg_input = "#".to_string();
+            }
+            KeyCode::Char(c)
+                if c.is_ascii_hexdigit()
+                    && app.theme_bg_input.trim_start_matches('#').len() < 6 =>
+            {
+                app.theme_bg_input.push(c.to_ascii_lowercase());
+                if let Some(BackgroundSpec::CustomHex(_, hex)) =
+                    parse_background_spec(&app.theme_bg_input)
+                {
+                    app.config.theme.background = hex;
+                    app.config.theme.glass = false;
+                    app.reload_theme();
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let on_custom_bg_row = app.theme_picker_pane == ThemePickerPane::Right
+        && app.theme_picker_category == 5
+        && app.theme_picker_item == BackgroundPreset::ALL.len();
+
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => app.cancel_theme_picker(),
+        KeyCode::Enter if on_custom_bg_row => app.start_theme_bg_edit(),
         KeyCode::Enter => app.commit_theme_picker(),
         KeyCode::Left | KeyCode::Char('h') => {
             app.theme_picker_pane = ThemePickerPane::Left;
@@ -2101,6 +2172,7 @@ fn handle_theme_picker_key(app: &mut AppState, key: KeyEvent) {
         }
         KeyCode::Char(' ') => match app.theme_picker_pane {
             ThemePickerPane::Left => app.theme_picker_pane = ThemePickerPane::Right,
+            ThemePickerPane::Right if on_custom_bg_row => app.start_theme_bg_edit(),
             ThemePickerPane::Right => app.commit_theme_picker(),
         },
         KeyCode::Char('g') => {
@@ -2109,6 +2181,12 @@ fn handle_theme_picker_key(app: &mut AppState, key: KeyEvent) {
                 app.theme_picker_item = if app.config.theme.glass { 0 } else { 1 };
             }
             app.reload_theme();
+        }
+        KeyCode::Char('b') => {
+            app.cycle_solid_background(true);
+            if app.theme_picker_category == 5 {
+                app.sync_theme_picker_item_for_category();
+            }
         }
         KeyCode::Up | KeyCode::Char('k') => step_theme_picker(app, false),
         KeyCode::Down | KeyCode::Char('j') => step_theme_picker(app, true),

@@ -14,6 +14,8 @@
     "altScreenMode": { "title": "Rendering mode", "type": "string", "enum": ["default", "always", "never"], "default": "default", "description": "How agy's own screen uses the terminal." },
     "clearScrollbackOnResize": { "title": "Clear scrollback on resize", "type": "boolean", "default": true, "description": "When agy redraws its own screen." },
     "colorScheme": { "title": "Color scheme", "type": "string", "enum": ["terminal", "adaptive", "light", "solarized light", "colorblind-friendly light", "dark", "solarized dark", "colorblind-friendly dark", "tokyo night"], "default": "terminal", "description": "Colors of agy's own screen. For xagy use Alt+T." },
+    "darkColorScheme": { "title": "Dark color scheme", "type": "string", "enum": ["terminal", "dark", "solarized dark", "colorblind-friendly dark", "tokyo night"], "default": "dark", "description": "Colors of agy's own screen on a dark terminal when colorScheme is adaptive. For xagy use Alt+T." },
+    "lightColorScheme": { "title": "Light color scheme", "type": "string", "enum": ["terminal", "light", "solarized light", "colorblind-friendly light"], "default": "light", "description": "Colors of agy's own screen on a light terminal when colorScheme is adaptive. For xagy use Alt+T." },
     "copyOnSelect": { "title": "Copy on select", "type": "boolean", "default": true, "description": "In agy's full screen mode." },
     "disableSlashCommands": { "title": "Plain slash text with -p", "type": "boolean", "default": false, "description": "agy -p sends text that starts with / as it is." },
     "editorMode": { "title": "Prompt keys", "type": "string", "enum": ["default", "vim"], "default": "default", "description": "Keys in agy's own prompt. For xagy use /vim." },

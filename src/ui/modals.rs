@@ -17,9 +17,9 @@ use crate::app::state::{
     wrap_line,
 };
 use crate::app::{ActiveModal, AppState};
-use crate::config::ThemePreset;
+use crate::config::{BackgroundPreset, BackgroundSpec, ThemePreset, parse_background_spec};
 use crate::theme::ThemePalette;
-use crate::theme::palette::{inspect_watcher_source, preset_accents};
+use crate::theme::palette::{inspect_watcher_source, preset_accents, preset_background};
 use crate::ui::clipboard::{encode_resized_png_base64, fit_kitty_cells, render_image_halfblocks};
 use crate::ui::composer::render_halfblock_pixels;
 use crate::ui::layout::{adjust_scroll, render_sleek_scrollbar};
@@ -2154,7 +2154,7 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let p = app.palette.clone();
     let scrim = p.bg_elevated;
     let box_w = area.width.saturating_sub(4).clamp(64, 86).min(area.width);
-    let box_h = 19u16.min(area.height.saturating_sub(2)).max(10);
+    let box_h = 21u16.min(area.height.saturating_sub(2)).max(10);
     let popup = Rect {
         x: area.x + area.width.saturating_sub(box_w) / 2,
         y: area.y + area.height.saturating_sub(box_h) / 2,
@@ -2292,6 +2292,16 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 Style::default().fg(p.fg_dim).bg(scrim),
                 2,
             );
+        } else if cat == ThemeCategory::Background {
+            let (r, g, b) = p.bg_base_rgb;
+            put_str(
+                buf,
+                split_x.saturating_sub(3),
+                y,
+                "██",
+                Style::default().fg(Color::Rgb(r, g, b)).bg(scrim),
+                2,
+            );
         } else if let Some(src) = cat.watcher_source() {
             let insp = inspect_watcher_source(src, None);
             let (dot, dot_color) = if insp.found {
@@ -2319,7 +2329,7 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ));
     };
 
-    if avail_h >= 10 {
+    if avail_h >= 13 {
         let group_style = Style::default()
             .fg(p.fg_dim)
             .bg(scrim)
@@ -2386,7 +2396,23 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
             content_top + 9,
         );
 
-        if div_y > popup.y + 14 {
+        put_str(
+            buf,
+            popup.x + 2,
+            content_top + 11,
+            "SURFACE",
+            group_style,
+            left_w.saturating_sub(2),
+        );
+        draw_left_cat(
+            buf,
+            &mut left_rects,
+            5,
+            ThemeCategory::Background,
+            content_top + 12,
+        );
+
+        if div_y > popup.y + 16 {
             let nav_hint = if left_focused {
                 "→ / Tab: select"
             } else {
@@ -2423,6 +2449,7 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
         ThemeCategory::Caelestia => "CAELESTIA · SHELL SYNC",
         ThemeCategory::Pywal => "PYWAL · WAL CACHE SYNC",
         ThemeCategory::Ansi => "TERMINAL ANSI · NATIVE",
+        ThemeCategory::Background => "SOLID BACKGROUND · NON-GLASS",
     };
     let right_hdr_style = if right_focused {
         Style::default()
@@ -2536,7 +2563,7 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                     buf,
                     rx,
                     tip_y,
-                    "Tip: [←→] switch pane · [g] toggle glass · [Enter] save",
+                    "Tip: [←→] pane · [g] glass · [b] bg · [Enter] save",
                     Style::default().fg(p.fg_dim).bg(scrim),
                     right_w,
                 );
@@ -2769,6 +2796,137 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 );
             }
         }
+        ThemeCategory::Background => {
+            if content_top < div_y {
+                put_str(
+                    buf,
+                    rx,
+                    content_top,
+                    "Background when Glass is off (auto-previews solid)",
+                    Style::default().fg(p.fg_dim).bg(scrim),
+                    right_w,
+                );
+            }
+            let total_bg = BackgroundPreset::ALL.len() + 1;
+            let room = div_y.saturating_sub(item_start_y).max(1) as usize;
+            let hidden = (app.theme_picker_item + 1).saturating_sub(room);
+            for i in hidden..total_bg {
+                let y = item_start_y + (i - hidden) as u16;
+                if y >= div_y {
+                    break;
+                }
+                let is_sel = i == app.theme_picker_item;
+                let arrow = if is_sel {
+                    if right_focused { "▸ " } else { "• " }
+                } else {
+                    "  "
+                };
+                let name_style = if is_sel {
+                    Style::default()
+                        .fg(p.accent_primary)
+                        .bg(scrim)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.fg_primary).bg(scrim)
+                };
+                if let Some(&bgp) = BackgroundPreset::ALL.get(i) {
+                    let swatch_rgb = bgp
+                        .rgb()
+                        .unwrap_or_else(|| preset_background(app.config.theme.preset));
+                    put_str(buf, rx + 2, y, arrow, name_style, 2);
+                    put_str(
+                        buf,
+                        rx + 4,
+                        y,
+                        "██",
+                        Style::default()
+                            .fg(Color::Rgb(swatch_rgb.0, swatch_rgb.1, swatch_rgb.2))
+                            .bg(scrim),
+                        2,
+                    );
+                    let avail_lbl = right_w.saturating_sub(7).min(21);
+                    put_str(buf, rx + 7, y, bgp.label(), name_style, avail_lbl);
+                    let detail = match bgp.rgb() {
+                        Some((r, g, b)) => format!("#{r:02x}{g:02x}{b:02x} · {}", bgp.tagline()),
+                        None => bgp.tagline().to_string(),
+                    };
+                    let tag_x = rx + 28;
+                    let avail_tag = (rx + right_w).saturating_sub(tag_x);
+                    if avail_tag >= 8 {
+                        put_str(
+                            buf,
+                            tag_x,
+                            y,
+                            &detail,
+                            Style::default().fg(p.fg_muted).bg(scrim),
+                            avail_tag,
+                        );
+                    }
+                } else {
+                    let custom_rgb = parse_background_spec(&app.theme_bg_input)
+                        .and_then(|s| s.rgb())
+                        .or_else(|| match app.config.theme.background_spec() {
+                            BackgroundSpec::CustomHex(rgb, _) => Some(rgb),
+                            BackgroundSpec::Preset(_) => None,
+                        })
+                        .unwrap_or(p.bg_base_rgb);
+                    put_str(buf, rx + 2, y, arrow, name_style, 2);
+                    put_str(
+                        buf,
+                        rx + 4,
+                        y,
+                        "██",
+                        Style::default()
+                            .fg(Color::Rgb(custom_rgb.0, custom_rgb.1, custom_rgb.2))
+                            .bg(scrim),
+                        2,
+                    );
+                    if app.theme_bg_editing {
+                        let edit_txt =
+                            format!("Hex: {}_  (Enter apply · Esc back)", app.theme_bg_input);
+                        put_str(
+                            buf,
+                            rx + 7,
+                            y,
+                            &edit_txt,
+                            Style::default()
+                                .fg(p.accent_primary)
+                                .bg(scrim)
+                                .add_modifier(Modifier::BOLD),
+                            right_w.saturating_sub(7),
+                        );
+                    } else {
+                        let lbl = match app.config.theme.background_spec() {
+                            BackgroundSpec::CustomHex(_, hex) => format!("Custom ({hex})"),
+                            BackgroundSpec::Preset(_) => "Custom hex…".to_string(),
+                        };
+                        let avail_lbl = right_w.saturating_sub(7).min(21);
+                        put_str(buf, rx + 7, y, &lbl, name_style, avail_lbl);
+                        let tag_x = rx + 28;
+                        let avail_tag = (rx + right_w).saturating_sub(tag_x);
+                        if avail_tag >= 8 {
+                            put_str(
+                                buf,
+                                tag_x,
+                                y,
+                                "Enter to type #rrggbb",
+                                Style::default().fg(p.fg_muted).bg(scrim),
+                                avail_tag,
+                            );
+                        }
+                    }
+                }
+                right_rects.push((
+                    i,
+                    Rect {
+                        x: split_x + 1,
+                        y,
+                        width: right_col_w,
+                        height: 1,
+                    },
+                ));
+            }
+        }
     }
     app.theme_right_rects = right_rects;
 
@@ -2782,32 +2940,51 @@ fn render_theme_picker(frame: &mut Frame, area: Rect, app: &mut AppState) {
             fx += len;
         }
     };
-    put_foot("Preview: ", Style::default().fg(p.fg_muted).bg(scrim));
-    put_foot("██", Style::default().fg(p.accent_primary).bg(scrim));
-    put_foot(" accent  ", Style::default().fg(p.fg_secondary).bg(scrim));
-    put_foot("██", Style::default().fg(p.accent_secondary).bg(scrim));
-    put_foot(
-        " secondary  ",
-        Style::default().fg(p.fg_secondary).bg(scrim),
-    );
-    put_foot("██", Style::default().fg(p.success).bg(scrim));
-    put_foot(" ok  ", Style::default().fg(p.fg_secondary).bg(scrim));
-    put_foot("██", Style::default().fg(p.warning).bg(scrim));
-    put_foot(" list  ", Style::default().fg(p.fg_secondary).bg(scrim));
-    put_foot("██", Style::default().fg(p.error).bg(scrim));
-    put_foot(" err  ", Style::default().fg(p.fg_secondary).bg(scrim));
-    let glass_tag = if app.config.theme.glass {
-        "[g] Glass: ON"
+    if app.config.theme.glass {
+        put_foot("Preview: ", Style::default().fg(p.fg_muted).bg(scrim));
+        for (col, lbl) in [
+            (p.accent_primary, " accent  "),
+            (p.accent_secondary, " secondary  "),
+            (p.success, " ok  "),
+            (p.warning, " list  "),
+            (p.error, " err  "),
+        ] {
+            put_foot("██", Style::default().fg(col).bg(scrim));
+            put_foot(lbl, Style::default().fg(p.fg_secondary).bg(scrim));
+        }
     } else {
-        "[g] Glass: OFF"
+        for (col, lbl) in [
+            (p.accent_primary, " pri "),
+            (p.accent_secondary, " sec "),
+            (p.success, " ok "),
+            (p.warning, " warn "),
+            (p.error, " err "),
+        ] {
+            put_foot("██", Style::default().fg(col).bg(scrim));
+            put_foot(lbl, Style::default().fg(p.fg_secondary).bg(scrim));
+        }
+    }
+    let glass_tag = if app.config.theme.glass {
+        "[g] Glass: ON".to_string()
+    } else {
+        let with_bg = format!(
+            "[b] Bg: {}  [g] Glass: OFF",
+            fit(&app.config.theme.background_label(), 16)
+        );
+        let full_w = text_width(&with_bg);
+        if fx + full_w < max_fx {
+            with_bg
+        } else {
+            "[g] Glass: OFF".to_string()
+        }
     };
-    let glass_w = glass_tag.chars().count() as u16;
+    let glass_w = text_width(&glass_tag);
     if fx + glass_w < max_fx {
         put_str(
             buf,
             max_fx.saturating_sub(glass_w),
             footer_y,
-            glass_tag,
+            &glass_tag,
             Style::default().fg(p.fg_muted).bg(scrim),
             glass_w,
         );

@@ -115,6 +115,24 @@ pub async fn execute(
         "statusline" => status_items::open(app, Tool::StatusLine),
         "title" => status_items::open(app, Tool::WindowTitle),
         "theme" => app.open_theme_picker(),
+        "background" => {
+            if arg.trim().is_empty() {
+                app.open_theme_background_picker();
+            } else if let Some(spec) = crate::config::parse_background_spec(arg) {
+                if app.config.theme.mode == crate::config::ThemeMode::Ansi {
+                    app.config.theme.mode = crate::config::ThemeMode::Dark;
+                }
+                app.config.theme.glass = false;
+                app.config.theme.background = spec.canonical_string();
+                app.reload_theme();
+                app.save_config();
+                app.set_toast(format!("Background: {}", spec.display_label()));
+            } else {
+                app.set_toast(
+                    "Unknown background (use #rrggbb or preset: auto, black, midnight, obsidian, slate, paper…)",
+                );
+            }
+        }
         "glass" => app.toggle_glass(),
         "vim" => app.toggle_vim_mode(),
         "login" => job_or_ask(app, Job::Login),

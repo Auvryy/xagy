@@ -41,41 +41,52 @@ fn panel(app: &AppState) -> Panel {
             .detail(app.config.theme.display_label())
             .help("Alt+T opens the list from anywhere"),
     );
+    let bg_value = if app.palette.glass {
+        format!("{} (glass is on)", app.config.theme.background_label())
+    } else {
+        app.config.theme.background_label()
+    };
     for (id, text, value, help) in [
         (
             "glass",
             "Transparent background",
-            on_off(app.palette.glass),
+            on_off(app.palette.glass).to_string(),
             "Show the terminal's own background (Ctrl+G)",
+        ),
+        (
+            "background",
+            "Solid background",
+            bg_value,
+            "Color when transparent background is off · ←→ cycle · Enter type #hex",
         ),
         (
             "panels",
             "Side panels at the start",
-            on_off(ui.sidebar_open),
+            on_off(ui.sidebar_open).to_string(),
             "Tab shows or hides them at any time",
         ),
         (
             "diff",
             "Diff style",
-            ui.diff_style.label(),
+            ui.diff_style.label().to_string(),
             "Old and new below each other, or side by side",
         ),
         (
             "numbers",
             "Code line numbers",
-            on_off(ui.show_line_numbers),
+            on_off(ui.show_line_numbers).to_string(),
             "In front of code in the chat",
         ),
         (
             "thinking",
             "Expand thinking",
-            on_off(ui.expand_thinking_by_default),
+            on_off(ui.expand_thinking_by_default).to_string(),
             "Show all of agy's thinking in the chat",
         ),
         (
             "vim",
             "Vim mode",
-            on_off(ui.vim_mode),
+            on_off(ui.vim_mode).to_string(),
             "Vim keys in the prompt and the chat",
         ),
     ] {
@@ -158,6 +169,20 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: Option<&str>) -> bool {
             return true;
         }
         Some("glass") => app.toggle_glass(),
+        Some("background") => {
+            if key.code == KeyCode::Enter {
+                if let Some(panel) = app.panel.as_mut() {
+                    panel.ask(
+                        "xagy:background",
+                        "Solid background (#rrggbb or preset name)",
+                        &app.config.theme.background,
+                    );
+                }
+                return true;
+            }
+            app.cycle_solid_background(forward);
+            app.save_config();
+        }
         Some("panels") => {
             app.config.ui.sidebar_open = !app.config.ui.sidebar_open;
             app.save_config();
@@ -230,6 +255,35 @@ fn find(app: &AppState, id: &str) -> Option<SettingSpec> {
 }
 
 pub fn typed(app: &mut AppState, key: &str, text: &str) {
+    if key == "xagy:background" {
+        let trimmed = text.trim();
+        let next = if trimmed.is_empty() {
+            crate::config::BackgroundSpec::Preset(crate::config::BackgroundPreset::Auto)
+        } else {
+            let Some(spec) = crate::config::parse_background_spec(trimmed) else {
+                app.set_toast(
+                    "Enter a #rrggbb hex color or preset (e.g. midnight, black, paper, auto)",
+                );
+                return;
+            };
+            spec
+        };
+        app.config.theme.background = next.canonical_string();
+        if !matches!(
+            next,
+            crate::config::BackgroundSpec::Preset(crate::config::BackgroundPreset::Auto)
+        ) {
+            if app.config.theme.mode == crate::config::ThemeMode::Ansi {
+                app.config.theme.mode = crate::config::ThemeMode::Dark;
+            }
+            app.config.theme.glass = false;
+        }
+        app.reload_theme();
+        app.save_config();
+        app.set_toast(format!("Background: {}", next.display_label()));
+        refresh(app);
+        return;
+    }
     let Some(spec) = find(app, &format!("{AGY}{key}")) else {
         return;
     };
