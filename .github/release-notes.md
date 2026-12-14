@@ -1,10 +1,17 @@
-xagy now lets non-glass users customize the solid background color with theme-matched surfaces, 13 curated presets (including OLED black and light Soft Paper), or any `#rrggbb` hex color with automatic contrast adaptation, and syncs upstream `agy` color-scheme settings.
+xagy now remembers your sidebar and tab layout across restarts, matches `agy`'s token footprint (with full cache/thought token visibility), and removes hot-path latency during streaming and long conversations.
 
 ## Changed
 
-- **Customizable solid background colors:** non-glass users (`glass = false`) can pick from 13 background presets (`auto`, `pitch-black`, `midnight`, `obsidian`, `slate`, `tokyo-indigo`, `catppuccin-mocha`, `rose-plum`, `deep-forest`, `gruvbox-warm`, `nord-polar`, `warm-espresso`, `soft-paper`) or any `#rrggbb` custom hex via the new `Background` category or `[b]` cycle in `/theme` (`Alt+T`), `Solid background` in `/settings`, `/background` (alias `/bg`), `--background <COLOR>`, or `[theme] background` in `config.toml`.
-- **Theme-matched surfaces & automatic WCAG contrast:** `background = "auto"` adapts the solid backdrop to match the active built-in theme (and synced Matugen/Caelestia/Pywal background colors), while dark, mid-gray, and light surfaces (including `Soft Paper`) automatically compute panel elevation, muted tones, activity graph cells, and WCAG-compliant foreground and syntax contrast.
-- **Upstream `agy` settings sync:** added `darkColorScheme` and `lightColorScheme` to `assets/agy-settings.json` and documented them in `docs/agy-features.md` (fixes #1).
+- **Persistent sidebar & tab memory:** toggling side panels (`Tab`, `Alt+1`, `Alt+2`, `/settings`) or switching tabs (`Thinking`/`Tools`/`Files` and `Activity`/`Agents`) is automatically saved to `[ui]` in `config.toml` and restored on next launch. Launching with `--no-sidebar` keeps your saved preference intact.
+- **Token parity & accurate usage telemetry:**
+  - Oversized (`>1920px`) pasted images are downscaled to PNG when smaller before upload to avoid unnecessary image token overhead.
+  - Shared `!shell` output context is capped at 16k chars with a `shell ctx` indicator in the composer legend.
+  - Per-session model memory preserves each conversation's model across `/resume` (with global fallback for new sessions), fixes `settings.json` mtime races, restores one-shot `@model` overrides on send failure, and supports explicit orchestrator role clearing without clobbering untouched keys.
+  - `/usage`, `/context`, and statusline script JSON now track and display cached read tokens (with hit rate), cache write tokens, thought tokens, and accurate totals.
+- **Faster streaming & lower background overhead:**
+  - Coalesced streaming UI redraws to 33ms, windowed Thinking sidebar rendering, cached syntax highlighting and contrast lookups, and eliminated per-frame palette debug allocations and UTF-8 wrap panics.
+  - Gated background quota polling on quota UI visibility with exponential error backoff, fixed RFC3339 timezone offset parsing, moved `agy` log reads (32KiB head/tail) and image persistence off the async executor, and made `/btw` cleanup and unused-session pruning non-blocking.
+- **Reliability fixes:** handled concurrent in-flight prompts cleanly (`send-immediately`), preserved cumulative multi-step thinking duration and `"Working"` status across tool calls, kept composer images/history when sending via the unknown-command confirm dialog (`s`), and preserved hyphenated non-effort model IDs in `/effort`.
 
 ## Install or update
 
