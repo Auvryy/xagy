@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::acp::protocol::ModelInfo;
-use crate::app::agy_settings::{read_settings, update_json, write_file, write_settings};
+use crate::app::agy_settings::{read_settings, update_json, write_settings};
 use crate::app::files::fuzzy_score;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -96,10 +96,24 @@ pub fn xagy_last_model_path() -> Option<PathBuf> {
     dirs::config_dir().map(|c| c.join("xagy/last_model.json"))
 }
 
-/// Start with this model next time.
+const MAX_SAVED_SESSION_MODELS: usize = 200;
+
+/// Start with this model next time, preserving per-session overrides in `last_model.json`.
 pub fn save_last_model_to(
     last_model_path: Option<&std::path::Path>,
     settings_path: Option<&std::path::Path>,
+    model_id: &str,
+    model_name: &str,
+) -> std::io::Result<()> {
+    save_session_model_to(last_model_path, settings_path, None, model_id, model_name)
+}
+
+/// Persist the global last model and, when `session_id` is given, that session's own model choice
+/// so resuming older chats restores their model without overwriting other sessions.
+pub fn save_session_model_to(
+    last_model_path: Option<&std::path::Path>,
+    settings_path: Option<&std::path::Path>,
+    session_id: Option<&str>,
     model_id: &str,
     model_name: &str,
 ) -> std::io::Result<()> {
@@ -109,11 +123,52 @@ pub fn save_last_model_to(
         write_settings(sp, &[("model", serde_json::json!(model_name))])?;
     }
     if let Some(p) = last_model_path {
-        let text = serde_json::to_string_pretty(&serde_json::json!({
-            "model_id": model_id,
-            "model_name": model_name,
-        }))?;
-        write_file(p, &text)?;
+        update_json(p, |root| {
+            root.insert("model_id".to_string(), serde_json::json!(model_id));
+            root.insert("model_name".to_string(), serde_json::json!(model_name));
+            root.insert(
+                "synced_settings_model".to_string(),
+                serde_json::json!(model_name),
+            );
+
+            if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+                let order = root
+                    .entry("session_order")
+                    .or_insert_with(|| serde_json::json!([]));
+                if !order.is_array() {
+                    *order = serde_json::json!([]);
+                }
+                let mut evicted = Vec::new();
+                if let Some(arr) = order.as_array_mut() {
+                    arr.retain(|v| v.as_str() != Some(sid));
+                    arr.push(serde_json::json!(sid));
+                    while arr.len() > MAX_SAVED_SESSION_MODELS {
+                        if let Some(old) = arr.remove(0).as_str().map(str::to_string) {
+                            evicted.push(old);
+                        }
+                    }
+                }
+
+                let sessions = root
+                    .entry("sessions")
+                    .or_insert_with(|| serde_json::json!({}));
+                if !sessions.is_object() {
+                    *sessions = serde_json::json!({});
+                }
+                if let Some(map) = sessions.as_object_mut() {
+                    for old in evicted {
+                        map.remove(&old);
+                    }
+                    map.insert(
+                        sid.to_string(),
+                        serde_json::json!({
+                            "model_id": model_id,
+                            "model_name": model_name,
+                        }),
+                    );
+                }
+            }
+        })?;
     }
     Ok(())
 }
@@ -122,9 +177,26 @@ fn file_modified_time(path: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn load_model_from_last_file(path: &std::path::Path, models: &[ModelInfo]) -> Option<String> {
+fn load_synced_settings_model(path: &std::path::Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("synced_settings_model")
+        .or_else(|| val.get("model_name"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+pub fn read_settings_model_name(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_model_entry(val: &serde_json::Value, models: &[ModelInfo]) -> Option<String> {
     if let Some(id) = val.get("model_id").and_then(|v| v.as_str())
         && let Some(found) = models.iter().find(|m| m.model_id == id)
     {
@@ -138,13 +210,37 @@ fn load_model_from_last_file(path: &std::path::Path, models: &[ModelInfo]) -> Op
     None
 }
 
-fn load_model_from_settings_file(path: &std::path::Path, models: &[ModelInfo]) -> Option<String> {
+fn load_model_from_last_file(path: &std::path::Path, models: &[ModelInfo]) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let mname = val.get("model").and_then(|v| v.as_str())?;
+    resolve_model_entry(&val, models)
+}
+
+/// Restore the model previously chosen for `session_id`, falling back to the global recent model.
+pub fn load_session_model_from(
+    last_model_path: Option<&std::path::Path>,
+    settings_path: Option<&std::path::Path>,
+    session_id: &str,
+    models: &[ModelInfo],
+) -> Option<String> {
+    if !models.is_empty()
+        && !session_id.is_empty()
+        && let Some(p) = last_model_path
+        && let Ok(raw) = std::fs::read_to_string(p)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(entry) = val.get("sessions").and_then(|s| s.get(session_id))
+        && let Some(id) = resolve_model_entry(entry, models)
+    {
+        return Some(id);
+    }
+    load_last_model_from(last_model_path, settings_path, models)
+}
+
+fn load_model_from_settings_file(path: &std::path::Path, models: &[ModelInfo]) -> Option<String> {
+    let mname = read_settings_model_name(path)?;
     models
         .iter()
-        .find(|m| m.name.eq_ignore_ascii_case(mname) || m.model_id == mname)
+        .find(|m| m.name.eq_ignore_ascii_case(&mname) || m.model_id == mname)
         .map(|m| m.model_id.clone())
 }
 
@@ -160,7 +256,17 @@ pub fn load_last_model_from(
         last_model_path.and_then(file_modified_time),
         settings_path.and_then(file_modified_time),
     ) {
-        (Some(lm_t), Some(sp_t)) => sp_t > lm_t,
+        (Some(lm_t), Some(sp_t)) if sp_t > lm_t => {
+            // Only prefer settings.json when its `model` field actually differs from what xagy
+            // last synced; editing unrelated agy settings in `/settings` also bumps mtime.
+            let settings_model = settings_path.and_then(read_settings_model_name);
+            let synced = last_model_path.and_then(load_synced_settings_model);
+            match (settings_model, synced) {
+                (Some(sm), Some(sy)) => !sm.eq_ignore_ascii_case(&sy),
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+        }
         (None, Some(_)) => true,
         _ => false,
     };
@@ -186,7 +292,8 @@ pub fn load_agy_orchestrator_settings(path: Option<&std::path::Path>) -> Orchest
     }
 }
 
-/// Write the models that were chosen. Everything else in the file stays.
+/// Write the models that were chosen. Empty families are left untouched so partial saves
+/// preserve existing keys; use `clear_agy_orchestrator_role_to` to delete a role explicitly.
 pub fn save_agy_orchestrator_settings_to(
     path: &std::path::Path,
     cfg: &OrchestratorConfig,
@@ -204,8 +311,18 @@ pub fn save_agy_orchestrator_settings_to(
             }
             entry[role] = match choice.effort.as_str() {
                 "" => choice.family.clone().into(),
+                e if e.eq_ignore_ascii_case("default") => choice.family.clone().into(),
                 effort => format!("{} ({effort})", choice.family).into(),
             };
+        }
+    })
+}
+
+/// Explicitly remove an orchestrator role (`"planner"` or `"executor"`) from settings.json.
+pub fn clear_agy_orchestrator_role_to(path: &std::path::Path, role: &str) -> std::io::Result<()> {
+    update_json(path, |root| {
+        if let Some(obj) = root.get_mut("orchestrator").and_then(|v| v.as_object_mut()) {
+            obj.remove(role);
         }
     })
 }
@@ -603,6 +720,157 @@ mod tests {
             load_last_model_from(Some(&lm_path), Some(&set_path), &models).as_deref(),
             Some("claude-opus-5-5-medium")
         );
+
+        // Editing an unrelated key in settings.json bumps its mtime, but must NOT revert model
+        save_last_model_to(
+            Some(&lm_path),
+            Some(&set_path),
+            "claude-opus-5-5-medium",
+            "Claude Opus 5.5 (Medium)",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_settings(&set_path, &[("notifications", serde_json::json!(true))]).unwrap();
+        // Force a differing model_id vs settings if settings still holds an older choice scenario:
+        write_settings(
+            &set_path,
+            &[("model", serde_json::json!("Gemini 4 Neon (High)"))],
+        )
+        .unwrap();
+        // When xagy re-syncs claude, then user edits unrelated setting, claude must win:
+        save_last_model_to(
+            Some(&lm_path),
+            Some(&set_path),
+            "claude-opus-5-5-medium",
+            "Claude Opus 5.5 (Medium)",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_settings(&set_path, &[("queuedMessages", serde_json::json!("queue"))]).unwrap();
+        assert_eq!(
+            load_last_model_from(Some(&lm_path), Some(&set_path), &models).as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orchestrator_settings_omit_default_and_allow_clearing_roles() {
+        let dir = std::env::temp_dir().join(format!(
+            "xagy_orch_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        let cfg = OrchestratorConfig {
+            planner: ModelChoice {
+                family: "Plain Model".into(),
+                effort: "Default".into(),
+            },
+            executor: ModelChoice {
+                family: "Gemini 4 Flash".into(),
+                effort: "Low".into(),
+            },
+        };
+        save_agy_orchestrator_settings_to(&path, &cfg).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["orchestrator"]["planner"], "Plain Model");
+        assert_eq!(v["orchestrator"]["executor"], "Gemini 4 Flash (Low)");
+
+        // Partial save leaves untouched roles alone; explicit clear removes only the chosen role
+        let partial = OrchestratorConfig {
+            planner: ModelChoice::default(),
+            executor: cfg.executor.clone(),
+        };
+        save_agy_orchestrator_settings_to(&path, &partial).unwrap();
+        let v2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v2["orchestrator"]["planner"], "Plain Model");
+
+        clear_agy_orchestrator_role_to(&path, "planner").unwrap();
+        let v3: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v3["orchestrator"].get("planner").is_none());
+        assert_eq!(v3["orchestrator"]["executor"], "Gemini 4 Flash (Low)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_and_restores_per_session_models_with_global_fallback_and_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "xagy_session_model_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lm_path = dir.join("last_model.json");
+        let set_path = dir.join("settings.json");
+        let models = vec![
+            mk("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            mk("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+        ];
+
+        save_session_model_to(
+            Some(&lm_path),
+            Some(&set_path),
+            Some("sess-a"),
+            "gemini-4-neon-high",
+            "Gemini 4 Neon (High)",
+        )
+        .unwrap();
+        save_session_model_to(
+            Some(&lm_path),
+            Some(&set_path),
+            Some("sess-b"),
+            "claude-opus-5-5-medium",
+            "Claude Opus 5.5 (Medium)",
+        )
+        .unwrap();
+
+        assert_eq!(
+            load_session_model_from(Some(&lm_path), Some(&set_path), "sess-a", &models).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            load_session_model_from(Some(&lm_path), Some(&set_path), "sess-b", &models).as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
+        // Unknown session falls back to global latest
+        assert_eq!(
+            load_session_model_from(Some(&lm_path), Some(&set_path), "sess-new", &models)
+                .as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
+
+        // Saving > MAX_SAVED_SESSION_MODELS evicts oldest entries cleanly
+        for i in 0..=MAX_SAVED_SESSION_MODELS + 5 {
+            let sid = format!("sess-cap-{i}");
+            save_session_model_to(
+                Some(&lm_path),
+                None,
+                Some(&sid),
+                "gemini-4-neon-high",
+                "Gemini 4 Neon (High)",
+            )
+            .unwrap();
+        }
+        let val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lm_path).unwrap()).unwrap();
+        assert_eq!(
+            val["sessions"].as_object().map(serde_json::Map::len),
+            Some(MAX_SAVED_SESSION_MODELS)
+        );
+        assert!(val["sessions"].get("sess-a").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -141,18 +141,26 @@ fn render_tab_bar(frame: &mut Frame, area: Rect, app: &mut AppState) {
 }
 
 fn render_thinking_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
-    let p = &app.palette;
-    let bg = p.bg_base;
+    struct ThinkingBlock {
+        turn_idx: usize,
+        prompt: usize,
+        ms: u64,
+        streaming: bool,
+        has_spacer: bool,
+        row_len: usize,
+    }
+
     let inner = Rect {
         x: area.x.saturating_add(1),
         y: area.y,
         width: area.width.saturating_sub(2).max(10),
         height: area.height,
     };
-    let inner_w = inner.width as usize;
+    let width = (inner.width as usize).saturating_sub(2);
+    let view_h = inner.height as usize;
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let spin = SPINNER[app.spinner_tick % SPINNER.len()];
+    let mut blocks = Vec::new();
+    let mut total = 0usize;
     let mut prompt = 0;
     for (i, turn) in app.turns.iter().enumerate() {
         let (thinking, ms, streaming) = match turn {
@@ -168,24 +176,8 @@ fn render_thinking_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
             } if !thinking.trim().is_empty() => (thinking, *thinking_duration_ms, *streaming),
             _ => continue,
         };
-        if !lines.is_empty() {
-            lines.push(Line::default());
-        }
-        let secs = ms as f32 / 1000.0;
-        let (mark, word, color) = if streaming {
-            (spin, "Thinking", p.accent_primary)
-        } else {
-            ('◈', "Thought", p.accent_secondary)
-        };
-        let title = format!("{mark} {word} · prompt #{prompt} ({secs:.1}s)");
-        let style = Style::default().fg(color).bg(bg);
-        lines.push(Line::from(Span::styled(
-            title,
-            style.add_modifier(Modifier::BOLD),
-        )));
-
+        let has_spacer = !blocks.is_empty();
         // Wrap it again only when it changed
-        let width = inner_w.saturating_sub(2);
         let mut hasher = DefaultHasher::new();
         (thinking, width).hash(&mut hasher);
         let key = hasher.finish();
@@ -194,23 +186,23 @@ fn render_thinking_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
             let wrapped = thinking.lines().flat_map(|l| wrap_line(l, width));
             *rows = (key, wrapped.collect());
         }
-        for row in &rows.1 {
-            lines.push(Line::from(vec![
-                Span::styled("┊ ", Style::default().fg(p.thinking_border).bg(bg)),
-                Span::styled(row.clone(), Style::default().fg(p.thinking_fg).bg(bg)),
-            ]));
-        }
-    }
-    if lines.is_empty() {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "No thoughts yet",
-            Style::default().fg(p.fg_muted).bg(bg),
-        )));
+        let row_len = rows.1.len();
+        total += usize::from(has_spacer) + 1 + row_len;
+        blocks.push(ThinkingBlock {
+            turn_idx: i,
+            prompt,
+            ms,
+            streaming,
+            has_spacer,
+            row_len,
+        });
     }
 
-    let total = lines.len();
-    let view_h = inner.height as usize;
+    let p = &app.palette;
+    let bg = p.bg_base;
+    if blocks.is_empty() {
+        total = 2;
+    }
     let max_scroll = total.saturating_sub(view_h);
     app.thinking_max_scroll = max_scroll;
     if app.thinking_follow_tail {
@@ -219,7 +211,75 @@ fn render_thinking_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
         app.thinking_scroll = app.thinking_scroll.min(max_scroll);
     }
 
-    draw_lines(frame, inner, lines, app.thinking_scroll, bg);
+    let scroll = app.thinking_scroll;
+    let end = scroll.saturating_add(view_h);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(view_h.min(total));
+    if blocks.is_empty() {
+        for (idx, line) in [
+            Line::default(),
+            Line::from(Span::styled(
+                "No thoughts yet",
+                Style::default().fg(p.fg_muted).bg(bg),
+            )),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if idx >= scroll && idx < end {
+                lines.push(line);
+            }
+        }
+    } else {
+        let spin = SPINNER[app.spinner_tick % SPINNER.len()];
+        let mut cursor = 0usize;
+        for b in &blocks {
+            let block_len = usize::from(b.has_spacer) + 1 + b.row_len;
+            let block_end = cursor + block_len;
+            if block_end <= scroll || cursor >= end {
+                cursor = block_end;
+                continue;
+            }
+            if b.has_spacer {
+                if cursor >= scroll && cursor < end {
+                    lines.push(Line::default());
+                }
+                cursor += 1;
+            }
+            if cursor >= scroll && cursor < end {
+                let secs = b.ms as f32 / 1000.0;
+                let (mark, word, color) = if b.streaming {
+                    (spin, "Thinking", p.accent_primary)
+                } else {
+                    ('◈', "Thought", p.accent_secondary)
+                };
+                let title = format!("{mark} {word} · prompt #{} ({secs:.1}s)", b.prompt);
+                let style = Style::default().fg(color).bg(bg);
+                lines.push(Line::from(Span::styled(
+                    title,
+                    style.add_modifier(Modifier::BOLD),
+                )));
+            }
+            cursor += 1;
+
+            let row_start = scroll.saturating_sub(cursor).min(b.row_len);
+            let row_end = end.saturating_sub(cursor).min(b.row_len);
+            if row_start < row_end
+                && let Some((_, rows)) = app.thinking_rows.get(&b.turn_idx)
+            {
+                let border_st = Style::default().fg(p.thinking_border).bg(bg);
+                let fg_st = Style::default().fg(p.thinking_fg).bg(bg);
+                for row in &rows[row_start..row_end] {
+                    lines.push(Line::from(vec![
+                        Span::styled("┊ ", border_st),
+                        Span::styled(row.clone(), fg_st),
+                    ]));
+                }
+            }
+            cursor += b.row_len;
+        }
+    }
+
+    draw_lines(frame, inner, lines, 0, bg);
 
     if total > view_h {
         let sb_area = Rect {
@@ -228,7 +288,7 @@ fn render_thinking_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
             width: 1,
             height: area.height,
         };
-        render_sleek_scrollbar(frame, sb_area, total, view_h, app.thinking_scroll, p);
+        render_sleek_scrollbar(frame, sb_area, total, view_h, scroll, p);
     }
 }
 

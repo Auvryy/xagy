@@ -342,13 +342,13 @@ pub fn decode_image_attachment(
     let width = dyn_img.width();
     let height = dyn_img.height();
     let guessed = image::guess_format(&bytes).ok().map(format_to_mime);
-    let mime_type = mime_hint
+    let raw_mime = mime_hint
         .map(str::to_string)
         .or(guessed.map(str::to_string))
         .unwrap_or_else(|| "image/png".to_string());
 
     let thumb_rgb = render_image_halfblocks(&bytes, 16, 4).unwrap_or_default();
-    let data_base64 = STANDARD.encode(&bytes);
+    let (mime_type, data_base64) = prepare_prompt_image(&dyn_img, &bytes, raw_mime);
     let thumb_png_base64 =
         encode_resized_png_base64(&bytes, 480, 270).unwrap_or_else(|| data_base64.clone());
     let byte_len = bytes.len();
@@ -364,6 +364,26 @@ pub fn decode_image_attachment(
         thumb_rgb,
         thumb_png_base64,
     })
+}
+
+/// Downscale oversized (>1920px) pasted images for prompt upload while keeping small images untouched.
+fn prepare_prompt_image(
+    dyn_img: &image::DynamicImage,
+    bytes: &[u8],
+    raw_mime: String,
+) -> (String, String) {
+    const MAX_DIM: u32 = 1920;
+    if dyn_img.width() > MAX_DIM || dyn_img.height() > MAX_DIM {
+        let resized = dyn_img.resize(MAX_DIM, MAX_DIM, FilterType::Triangle);
+        let mut png = std::io::Cursor::new(Vec::new());
+        if resized.write_to(&mut png, ImageFormat::Png).is_ok() {
+            let out = png.into_inner();
+            if out.len() < bytes.len() {
+                return ("image/png".to_string(), STANDARD.encode(&out));
+            }
+        }
+    }
+    (raw_mime, STANDARD.encode(bytes))
 }
 
 fn format_to_mime(fmt: ImageFormat) -> &'static str {
@@ -604,5 +624,24 @@ mod tests {
                 (OVERFLOW_TILE_PX_W, OVERFLOW_TILE_PX_H)
             );
         }
+    }
+
+    #[test]
+    fn downscales_oversized_images_for_upload_while_keeping_dimensions() {
+        let big = image::RgbImage::from_fn(2400, 1200, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, ((x ^ y) % 255) as u8])
+        });
+        let mut big_png = Vec::new();
+        image::DynamicImage::ImageRgb8(big)
+            .write_to(&mut Cursor::new(&mut big_png), ImageFormat::Png)
+            .unwrap();
+        let orig_len = big_png.len();
+        let att = decode_image_attachment(1, big_png, None).unwrap();
+        assert_eq!((att.width, att.height), (2400, 1200));
+        assert_eq!(att.byte_len, orig_len);
+        let uploaded = STANDARD.decode(&att.data_base64).unwrap();
+        let up_img = image::load_from_memory(&uploaded).unwrap();
+        assert!(up_img.width() <= 1920 && up_img.height() <= 1920);
+        assert!(uploaded.len() < orig_len);
     }
 }

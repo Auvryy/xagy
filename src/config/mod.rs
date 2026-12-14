@@ -471,10 +471,33 @@ impl ThemeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarTab {
+    #[default]
+    Thinking,
+    Tools,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityTab {
+    #[default]
+    Activity,
+    Agents,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub sidebar_open: bool,
+    #[serde(default = "default_true")]
+    pub show_inspector: bool,
+    #[serde(default = "default_true")]
+    pub show_activity: bool,
+    pub sidebar_tab: SidebarTab,
+    pub activity_tab: ActivityTab,
     pub sidebar_width_percent: u16,
     pub expand_thinking_by_default: bool,
     pub diff_style: DiffStyle,
@@ -494,6 +517,10 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             sidebar_open: false,
+            show_inspector: true,
+            show_activity: true,
+            sidebar_tab: SidebarTab::Thinking,
+            activity_tab: ActivityTab::Activity,
             sidebar_width_percent: 32,
             expand_thinking_by_default: false,
             diff_style: DiffStyle::Unified,
@@ -723,8 +750,12 @@ watcher_source = "caelestia"
 # watcher_path = "/home/user/.local/state/caelestia/scheme.json"
 
 [ui]
-# Show the side panels at the start (Tab shows or hides them at any time)
+# Remembered across restarts when toggled (Tab, Alt+1/Alt+2, clicking tabs, or /settings)
 sidebar_open = false
+show_inspector = true
+show_activity = true
+sidebar_tab = "thinking"
+activity_tab = "activity"
 sidebar_width_percent = 32
 expand_thinking_by_default = false
 diff_style = "unified"
@@ -776,8 +807,20 @@ mod tests {
         assert_eq!(parsed.theme.preset, ThemePreset::OceanBlue);
         assert_eq!(parsed.theme.background, "auto");
         assert!(!parsed.ui.sidebar_open);
+        assert!(parsed.ui.show_inspector);
+        assert!(parsed.ui.show_activity);
+        assert_eq!(parsed.ui.sidebar_tab, SidebarTab::Thinking);
+        assert_eq!(parsed.ui.activity_tab, ActivityTab::Activity);
         assert_eq!(parsed.ui.diff_style, DiffStyle::Unified);
         assert!(!parsed.ui.vim_mode);
+
+        // Older config files without the new sidebar/tab keys still load with sensible defaults
+        let old: Config = toml::from_str("[ui]\nsidebar_open = true\n").unwrap();
+        assert!(old.ui.sidebar_open);
+        assert!(old.ui.show_inspector);
+        assert!(old.ui.show_activity);
+        assert_eq!(old.ui.sidebar_tab, SidebarTab::Thinking);
+        assert_eq!(old.ui.activity_tab, ActivityTab::Activity);
     }
 
     #[test]

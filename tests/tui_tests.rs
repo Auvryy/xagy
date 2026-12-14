@@ -4328,3 +4328,771 @@ async fn solid_background_picker_custom_hex_settings_and_command_persist() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sidebar_and_tabs_persist_across_restarts_and_respect_no_sidebar_flag() {
+    use xagy::config::ActivityTab;
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let backend: Arc<dyn AcpBackend> = Arc::new(MockAcpBackend::new(tx));
+    let _ = backend.initialize().await.unwrap();
+    let sess = backend
+        .load_session("demo-session-001", "/tmp")
+        .await
+        .unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_sidebar_persist_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, Config::default_toml()).unwrap();
+
+    let initial_cfg = Config::load_from(&cfg_path).unwrap();
+    let mut app = AppState::new(initial_cfg.clone(), "/tmp".to_string());
+    app.is_demo = true;
+    app.config_save_path = Some(cfg_path.clone());
+    app.config_before_flags = Some((initial_cfg.clone(), initial_cfg));
+    app.last_model_path = None;
+    app.orch_settings_path = None;
+    app.favorites_path = None;
+    app.usage_cache_path = None;
+    app.apply_session_init(sess, false);
+
+    assert!(!app.sidebar_open);
+    assert_eq!(app.sidebar_tab, SidebarTab::Thinking);
+    assert_eq!(app.activity_tab, ActivityTab::Activity);
+
+    // Draw so screen area width is >= SIDEBAR_MIN_WIDTH
+    let _ = draw(&mut app);
+
+    // 1. Toggle sidebar open with Tab and switch SidebarTab & ActivityTab
+    press(&mut app, &backend, KeyCode::Tab).await;
+    assert!(app.sidebar_open);
+    app.focus = Focus::Sidebar;
+    press(&mut app, &backend, KeyCode::Char('3')).await;
+    assert_eq!(app.sidebar_tab, SidebarTab::Files);
+    press(&mut app, &backend, KeyCode::Char('a')).await;
+    assert_eq!(app.activity_tab, ActivityTab::Agents);
+
+    // 2. Toggle Activity panel off and back on via Alt+2
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT),
+    )
+    .await;
+    assert!(!app.show_activity);
+    assert!(app.sidebar_open);
+
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT),
+    )
+    .await;
+    assert!(app.show_activity);
+
+    // 3. Reload config into a fresh AppState -> all sidebar/panel/tab choices are remembered
+    let saved_cfg = Config::load_from(&cfg_path).unwrap();
+    assert!(saved_cfg.ui.sidebar_open);
+    assert!(saved_cfg.ui.show_inspector);
+    assert!(saved_cfg.ui.show_activity);
+    assert_eq!(saved_cfg.ui.sidebar_tab, SidebarTab::Files);
+    assert_eq!(saved_cfg.ui.activity_tab, ActivityTab::Agents);
+
+    let restarted = AppState::new(saved_cfg.clone(), "/tmp".to_string());
+    assert!(restarted.sidebar_open);
+    assert!(restarted.show_inspector);
+    assert!(restarted.show_activity);
+    assert_eq!(restarted.sidebar_tab, SidebarTab::Files);
+    assert_eq!(restarted.activity_tab, ActivityTab::Agents);
+
+    // 4. Toggle panels via /settings -> turns sidebar_open off and back on
+    app.focus = Focus::Composer;
+    command(&mut app, &backend, "/settings").await;
+    assert_eq!(app.modal, ActiveModal::Panel);
+    app.panel.as_mut().unwrap().select_id("panels");
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(!app.sidebar_open);
+    assert!(!Config::load_from(&cfg_path).unwrap().ui.sidebar_open);
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.sidebar_open);
+    assert!(Config::load_from(&cfg_path).unwrap().ui.sidebar_open);
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // 5. Simulate `--no-sidebar` launch: saving an unrelated setting must not overwrite config's sidebar_open
+    let file_cfg = Config::load_from(&cfg_path).unwrap();
+    let mut app_no_sidebar = AppState::new(file_cfg.clone(), "/tmp".to_string());
+    app_no_sidebar.config_save_path = Some(cfg_path.clone());
+    app_no_sidebar.sidebar_open = false;
+    app_no_sidebar.config_before_flags = Some((file_cfg.clone(), file_cfg));
+    app_no_sidebar.toggle_vim_mode();
+    let after_unrelated = Config::load_from(&cfg_path).unwrap();
+    assert!(after_unrelated.ui.sidebar_open);
+    assert!(after_unrelated.ui.vim_mode);
+    assert_eq!(after_unrelated.ui.sidebar_tab, SidebarTab::Files);
+    assert_eq!(after_unrelated.ui.activity_tab, ActivityTab::Agents);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn per_session_models_restore_on_resume_without_clobbering_other_sessions() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_per_session_model_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lm_path = dir.join("last_model.json");
+    let set_path = dir.join("settings.json");
+    app.last_model_path = Some(lm_path.clone());
+    app.orch_settings_path = Some(set_path.clone());
+
+    // Session A selects Gemini 4 Neon (Low)
+    command(&mut app, &backend, "/effort low").await;
+    assert_eq!(app.current_model_id.as_deref(), Some("gemini-4-neon-low"));
+
+    // Session B switches to Claude Opus 5.5 (Medium)
+    xagy::app::send::open_now(
+        &mut app,
+        &backend,
+        xagy::app::send::Open::Session {
+            id: "demo-session-002".to_string(),
+            cwd: "/tmp".to_string(),
+            title: "Session B".to_string(),
+        },
+    )
+    .await;
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: "demo-session-002".to_string(),
+        update: SessionUpdate::ConfigOptionUpdate {
+            config_options: vec![xagy::acp::protocol::ConfigOption {
+                id: "model".to_string(),
+                name: "Model".to_string(),
+                category: Some("model".to_string()),
+                current_value: Some("claude-opus-5-5-medium".to_string()),
+                options: Vec::new(),
+            }],
+        },
+    });
+    assert_eq!(
+        app.current_model_id.as_deref(),
+        Some("claude-opus-5-5-medium")
+    );
+
+    // Resuming Session A restores Session A's own remembered model
+    xagy::app::send::open_now(
+        &mut app,
+        &backend,
+        xagy::app::send::Open::Session {
+            id: "demo-session-001".to_string(),
+            cwd: "/tmp".to_string(),
+            title: "Session A".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(app.current_model_id.as_deref(), Some("gemini-4-neon-low"));
+
+    // An unrecorded / new session falls back to the latest global model (Claude Opus 5.5 Medium)
+    xagy::app::send::open_now(
+        &mut app,
+        &backend,
+        xagy::app::send::Open::Session {
+            id: "demo-session-999".to_string(),
+            cwd: "/tmp".to_string(),
+            title: "Unrecorded".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(
+        app.current_model_id.as_deref(),
+        Some("claude-opus-5-5-medium")
+    );
+
+    let init_new = backend.new_session("/tmp").await.unwrap();
+    app.apply_session_init(init_new, false);
+    xagy::app::actions::restore_last_model(&mut app, &backend).await;
+    assert_eq!(
+        app.current_model_id.as_deref(),
+        Some("claude-opus-5-5-medium")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn send_failure_restores_one_shot_model_and_caps_shell_context() {
+    struct FailingPromptBackend {
+        inner: MockAcpBackend,
+        set_model_calls: Arc<tokio::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AcpBackend for FailingPromptBackend {
+        async fn initialize(&self) -> anyhow::Result<xagy::acp::protocol::InitializeResult> {
+            self.inner.initialize().await
+        }
+        async fn list_sessions(
+            &self,
+            cwd: &str,
+        ) -> anyhow::Result<Vec<xagy::acp::protocol::SessionSummary>> {
+            self.inner.list_sessions(cwd).await
+        }
+        async fn new_session(
+            &self,
+            cwd: &str,
+        ) -> anyhow::Result<xagy::acp::protocol::SessionStateInit> {
+            self.inner.new_session(cwd).await
+        }
+        async fn load_session(
+            &self,
+            session_id: &str,
+            cwd: &str,
+        ) -> anyhow::Result<xagy::acp::protocol::SessionStateInit> {
+            self.inner.load_session(session_id, cwd).await
+        }
+        async fn close_session(&self, session_id: &str) -> anyhow::Result<()> {
+            self.inner.close_session(session_id).await
+        }
+        async fn start_prompt(
+            &self,
+            _session_id: &str,
+            _text: &str,
+            _images: &[xagy::acp::protocol::PromptImage],
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("simulated prompt error")
+        }
+        async fn cancel(&self, session_id: &str) -> anyhow::Result<()> {
+            self.inner.cancel(session_id).await
+        }
+        async fn set_model(&self, session_id: &str, model_id: &str) -> anyhow::Result<()> {
+            self.set_model_calls.lock().await.push(model_id.to_string());
+            self.inner.set_model(session_id, model_id).await
+        }
+        async fn set_mode(&self, session_id: &str, mode_id: &str) -> anyhow::Result<()> {
+            self.inner.set_mode(session_id, mode_id).await
+        }
+        async fn set_config_option(
+            &self,
+            session_id: &str,
+            config_id: &str,
+            value: &str,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .set_config_option(session_id, config_id, value)
+                .await
+        }
+        async fn respond_permission(
+            &self,
+            request: &xagy::acp::protocol::PermissionRequest,
+            decision: xagy::acp::protocol::PermissionDecision,
+        ) -> anyhow::Result<()> {
+            self.inner.respond_permission(request, decision).await
+        }
+    }
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let backend: Arc<dyn AcpBackend> = Arc::new(FailingPromptBackend {
+        inner: MockAcpBackend::new(tx),
+        set_model_calls: Arc::clone(&calls),
+    });
+    let _ = backend.initialize().await.unwrap();
+    let sess = backend
+        .load_session("demo-session-001", "/tmp")
+        .await
+        .unwrap();
+
+    let mut app = AppState::new(Config::default(), "/tmp".to_string());
+    app.is_demo = true;
+    app.apply_session_init(sess, false);
+    assert_eq!(app.current_model_id.as_deref(), Some("gemini-4-neon-high"));
+
+    app.shell_context = "a".repeat(20_000);
+    let screen = draw(&mut app);
+    assert!(screen.contains("shell ctx"));
+
+    xagy::app::send::send(
+        &mut app,
+        &backend,
+        xagy::app::send::Prompt {
+            text: "try once".to_string(),
+            images: Vec::new(),
+            model: Some("claude-opus-5-5-medium".to_string()),
+        },
+    )
+    .await;
+
+    assert_eq!(app.current_model_id.as_deref(), Some("gemini-4-neon-high"));
+    assert!(app.model_back.is_none());
+    assert!(app.shell_context.chars().count() <= 16_000);
+    assert!(
+        app.shell_context
+            .starts_with("[earlier shell output truncated]\n")
+    );
+    let recorded = calls.lock().await.clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "claude-opus-5-5-medium".to_string(),
+            "gemini-4-neon-high".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn usage_and_context_show_cached_and_thought_tokens_and_poll_backs_off() {
+    use std::time::Duration;
+    use xagy::acp::protocol::{PromptResult, TokenUsage};
+    use xagy::app::agy_data::mock_usage_data;
+    use xagy::app::state::UiAsyncEvent;
+
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    app.total_input_tokens = 0;
+    app.total_output_tokens = 0;
+    app.total_cached_read_tokens = 0;
+    app.total_cached_write_tokens = 0;
+    app.total_thought_tokens = 0;
+    app.total_tokens = 0;
+
+    let sid = app.session_id.clone().unwrap();
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::UsageUpdate {
+            used: 2000,
+            size: 100_000,
+        },
+    });
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: sid,
+        result: Ok(PromptResult {
+            stop_reason: Some("end_turn".to_string()),
+            usage: Some(TokenUsage {
+                input_tokens: 1200,
+                output_tokens: 64,
+                cached_read_tokens: 800,
+                cached_write_tokens: 100,
+                thought_tokens: 28,
+                total_tokens: 2192,
+            }),
+        }),
+    });
+
+    assert_eq!(app.total_input_tokens, 1200);
+    assert_eq!(app.total_output_tokens, 64);
+    assert_eq!(app.total_cached_read_tokens, 800);
+    assert_eq!(app.total_cached_write_tokens, 100);
+    assert_eq!(app.total_thought_tokens, 28);
+    assert_eq!(app.total_tokens, 2192);
+
+    // /usage renders full breakdown cleanly on both wide and tight viewports
+    app.usage_data = Some(mock_usage_data());
+    app.modal = ActiveModal::UsageModal;
+    let mut wide = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    wide.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let wide_screen = buffer_to_string(&wide);
+    assert!(wide_screen.contains("Total: 2192"));
+    assert!(wide_screen.contains("Cached: 800 (40% hit)"));
+    assert!(wide_screen.contains("Cache write: 100"));
+    assert!(wide_screen.contains("Thought: 28"));
+
+    let mut narrow = Terminal::new(TestBackend::new(64, 18)).unwrap();
+    narrow.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+    // /context info modal includes cached read hit % and thought tokens
+    press(&mut app, &backend, KeyCode::Esc).await;
+    command(&mut app, &backend, "/context").await;
+    assert_eq!(app.modal, ActiveModal::InfoModal);
+    let context_screen = draw(&mut app);
+    assert!(context_screen.contains("800 cached read (40% hit)"));
+    assert!(context_screen.contains("28 thought"));
+
+    // Usage poll interval is None when hidden, enabled in UsageModal (non-demo), and backs off on errors
+    app.is_demo = false;
+    app.modal = ActiveModal::None;
+    assert!(app.usage_refresh_interval().is_none());
+
+    app.modal = ActiveModal::UsageModal;
+    let interval = app.usage_refresh_interval().unwrap();
+    app.handle_ui_async_event(UiAsyncEvent::UsageLoaded(Err("offline".to_string())));
+    assert!(app.next_usage_refresh_delay(interval) >= Duration::from_secs(10));
+    app.handle_ui_async_event(UiAsyncEvent::UsageLoaded(Err("offline".to_string())));
+    assert!(app.next_usage_refresh_delay(interval) >= Duration::from_secs(20));
+    app.handle_ui_async_event(UiAsyncEvent::UsageLoaded(Err("offline".to_string())));
+    assert!(app.next_usage_refresh_delay(interval) >= Duration::from_secs(40));
+    app.handle_ui_async_event(UiAsyncEvent::UsageLoaded(Ok(mock_usage_data())));
+    assert!(app.next_usage_refresh_delay(interval) <= interval);
+}
+
+#[tokio::test]
+async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
+    use std::time::Duration;
+    use xagy::acp::protocol::{PromptResult, TextChunk};
+    use xagy::app::send::Prompt;
+
+    let (mut app, _backend, _rx) = setup_demo_app().await;
+    let sid = app.session_id.clone().unwrap();
+
+    // 1. Multi-step thinking across tool calls accumulates elapsed time and preserves Running tool / Working
+    app.begin_prompt();
+    app.in_flight_prompts.push_back(Prompt {
+        text: "first".to_string(),
+        ..Default::default()
+    });
+    app.turns.push(Turn::User {
+        text: "first".to_string(),
+        images: Vec::new(),
+        prompt_index: 10,
+    });
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::AgentThoughtChunk {
+            content: TextChunk {
+                kind: Some("text".to_string()),
+                text: "step 1".to_string(),
+            },
+        },
+    });
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "t-step".to_string(),
+            name: Some("read_file".to_string()),
+            title: Some("Read Cargo.toml".to_string()),
+            kind: Some("read".to_string()),
+            status: Some("in_progress".to_string()),
+            args: None,
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            content: Vec::new(),
+        }),
+    });
+    assert_eq!(app.activity_label(), "Running tool");
+
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::ToolCallUpdate(ToolCallData {
+            tool_call_id: "t-step".to_string(),
+            name: None,
+            title: None,
+            kind: None,
+            status: Some("completed".to_string()),
+            args: None,
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            content: Vec::new(),
+        }),
+    });
+    assert_eq!(app.activity_label(), "Working");
+
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::AgentThoughtChunk {
+            content: TextChunk {
+                kind: Some("text".to_string()),
+                text: "step 2".to_string(),
+            },
+        },
+    });
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: sid.clone(),
+        result: Ok(PromptResult::default()),
+    });
+    let Some(Turn::Assistant {
+        thinking,
+        thinking_duration_ms,
+        streaming,
+        ..
+    }) = app.turns.last()
+    else {
+        panic!("expected assistant turn");
+    };
+    assert!(!streaming);
+    assert!(thinking.contains("step 1") && thinking.contains("step 2"));
+    assert!(*thinking_duration_ms >= 20, "got {thinking_duration_ms}ms");
+
+    // 2. Concurrent prompts in flight only finalize the older turn on the first PromptFinished
+    app.begin_prompt();
+    app.in_flight_prompts.push_back(Prompt {
+        text: "p1".to_string(),
+        ..Default::default()
+    });
+    app.turns.push(Turn::User {
+        text: "p1".to_string(),
+        images: Vec::new(),
+        prompt_index: 11,
+    });
+    let a1 = app.turns.len();
+    app.turns.push(Turn::Assistant {
+        text: "ans 1".to_string(),
+        thinking: String::new(),
+        thinking_expanded: false,
+        streaming: true,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+    });
+
+    app.begin_prompt();
+    app.in_flight_prompts.push_back(Prompt {
+        text: "p2".to_string(),
+        ..Default::default()
+    });
+    app.turns.push(Turn::User {
+        text: "p2".to_string(),
+        images: Vec::new(),
+        prompt_index: 12,
+    });
+    let a2 = app.turns.len();
+    app.turns.push(Turn::Assistant {
+        text: "ans 2".to_string(),
+        thinking: String::new(),
+        thinking_expanded: false,
+        streaming: true,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+    });
+
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: sid.clone(),
+        result: Ok(PromptResult::default()),
+    });
+    assert!(app.streaming);
+    assert_eq!(app.prompts_in_flight, 1);
+    assert_eq!(app.in_flight_prompts.len(), 1);
+    assert_eq!(app.in_flight_prompts[0].text, "p2");
+    assert!(matches!(
+        app.turns[a1],
+        Turn::Assistant {
+            streaming: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        app.turns[a2],
+        Turn::Assistant {
+            streaming: true,
+            ..
+        }
+    ));
+
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: sid,
+        result: Ok(PromptResult::default()),
+    });
+    assert!(!app.streaming);
+    assert_eq!(app.prompts_in_flight, 0);
+    assert!(app.in_flight_prompts.is_empty());
+    assert!(matches!(
+        app.turns[a2],
+        Turn::Assistant {
+            streaming: false,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn edge_cases_delete_unused_requeue_confirm_s_thinking_rows_and_apply_effort() {
+    use xagy::acp::protocol::{
+        AvailableCommand, ConfigOption, ConfigOptionChoice, ModelInfo, SessionSummary,
+    };
+    use xagy::app::run_command::{apply_effort, delete_unused_sessions};
+
+    struct ListFailBackend {
+        inner: MockAcpBackend,
+        unused: tokio::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AcpBackend for ListFailBackend {
+        async fn initialize(&self) -> anyhow::Result<xagy::acp::protocol::InitializeResult> {
+            self.inner.initialize().await
+        }
+        async fn list_sessions(&self, _cwd: &str) -> anyhow::Result<Vec<SessionSummary>> {
+            anyhow::bail!("list failed")
+        }
+        async fn new_session(
+            &self,
+            cwd: &str,
+        ) -> anyhow::Result<xagy::acp::protocol::SessionStateInit> {
+            self.inner.new_session(cwd).await
+        }
+        async fn load_session(
+            &self,
+            session_id: &str,
+            cwd: &str,
+        ) -> anyhow::Result<xagy::acp::protocol::SessionStateInit> {
+            self.inner.load_session(session_id, cwd).await
+        }
+        async fn close_session(&self, session_id: &str) -> anyhow::Result<()> {
+            self.inner.close_session(session_id).await
+        }
+        async fn add_unused_session(&self, session_id: &str) {
+            self.unused.lock().await.push(session_id.to_string());
+        }
+        async fn take_unused_sessions(&self, keep: Option<&str>) -> Vec<String> {
+            let mut guard = self.unused.lock().await;
+            let mut out = Vec::new();
+            let mut kept = Vec::new();
+            for id in guard.drain(..) {
+                if keep == Some(id.as_str()) {
+                    kept.push(id);
+                } else {
+                    out.push(id);
+                }
+            }
+            *guard = kept;
+            out
+        }
+        async fn start_prompt(
+            &self,
+            session_id: &str,
+            text: &str,
+            images: &[xagy::acp::protocol::PromptImage],
+        ) -> anyhow::Result<()> {
+            self.inner.start_prompt(session_id, text, images).await
+        }
+        async fn cancel(&self, session_id: &str) -> anyhow::Result<()> {
+            self.inner.cancel(session_id).await
+        }
+        async fn set_model(&self, session_id: &str, model_id: &str) -> anyhow::Result<()> {
+            self.inner.set_model(session_id, model_id).await
+        }
+        async fn set_mode(&self, session_id: &str, mode_id: &str) -> anyhow::Result<()> {
+            self.inner.set_mode(session_id, mode_id).await
+        }
+        async fn set_config_option(
+            &self,
+            session_id: &str,
+            config_id: &str,
+            value: &str,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .set_config_option(session_id, config_id, value)
+                .await
+        }
+        async fn respond_permission(
+            &self,
+            request: &xagy::acp::protocol::PermissionRequest,
+            decision: xagy::acp::protocol::PermissionDecision,
+        ) -> anyhow::Result<()> {
+            self.inner.respond_permission(request, decision).await
+        }
+    }
+
+    // 1. delete_unused_sessions re-queues unused IDs if list_sessions fails
+    let (tx0, _rx0) = mpsc::unbounded_channel();
+    let list_fail = ListFailBackend {
+        inner: MockAcpBackend::new(tx0),
+        unused: tokio::sync::Mutex::new(Vec::new()),
+    };
+    list_fail.add_unused_session("unused-123").await;
+    delete_unused_sessions(&list_fail, None).await;
+    assert_eq!(
+        list_fail.take_unused_sessions(None).await,
+        vec!["unused-123"]
+    );
+
+    // 2. Confirm `s` key preserves composer images & history
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mock = Arc::new(MockAcpBackend::new(tx));
+    let backend: Arc<dyn AcpBackend> = mock.clone();
+    let _ = backend.initialize().await.unwrap();
+    let sess = backend
+        .load_session("demo-session-001", "/tmp")
+        .await
+        .unwrap();
+    let mut app = AppState::new(Config::default(), "/tmp".to_string());
+    app.is_demo = true;
+    app.orch_settings_path = None;
+    app.agy_settings = AgySettings::load(None, None);
+    app.last_model_path = None;
+    app.favorites_path = None;
+    app.config_save_path = None;
+    app.usage_cache_path = None;
+    app.draft_images_dir = None;
+    app.session_images_dir = None;
+    app.apply_session_init(sess, false);
+    while let Ok(ev) = rx.try_recv() {
+        app.handle_backend_event(ev);
+    }
+    app.composer
+        .images
+        .push(decode_image_attachment(1, sample_png_bytes(), None).unwrap());
+    app.focus = Focus::Composer;
+    app.composer.set_text("/hologram now");
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.modal, ActiveModal::Confirm);
+    press(&mut app, &backend, KeyCode::Char('s')).await;
+    assert_eq!(
+        app.composer.history.last().map(String::as_str),
+        Some("/hologram now")
+    );
+    assert_eq!(mock.last_sent_images.lock().await.len(), 1);
+
+    // 3. AvailableCommandsUpdate marks render_dirty
+    let sid = app.session_id.clone().unwrap();
+    app.render_dirty = false;
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid,
+        update: SessionUpdate::AvailableCommandsUpdate {
+            available_commands: vec![AvailableCommand {
+                name: "review".to_string(),
+                description: "Review".to_string(),
+            }],
+        },
+    });
+    assert!(app.render_dirty);
+
+    // 4. thinking_rows cleared on apply_session_init(clear_turns = true)
+    app.thinking_rows.insert(0, (1, vec!["stale".to_string()]));
+    let fresh_init = backend.new_session("/tmp").await.unwrap();
+    app.apply_session_init(fresh_init, true);
+    assert!(app.thinking_rows.is_empty());
+
+    // 5. apply_effort preserves hyphenated model IDs whose suffix is not an effort level
+    app.models = vec![
+        ModelInfo {
+            model_id: "my-model-v2".to_string(),
+            name: "My Model v2".to_string(),
+        },
+        ModelInfo {
+            model_id: "my-model-v2-high".to_string(),
+            name: "My Model v2 (High)".to_string(),
+        },
+    ];
+    app.current_model_id = Some("my-model-v2".to_string());
+    app.config_options = vec![ConfigOption {
+        id: "thought_level".to_string(),
+        name: "Thinking Level".to_string(),
+        category: Some("thought_level".to_string()),
+        current_value: Some("low".to_string()),
+        options: vec![
+            ConfigOptionChoice {
+                value: "low".to_string(),
+                name: "Low".to_string(),
+            },
+            ConfigOptionChoice {
+                value: "high".to_string(),
+                name: "High".to_string(),
+            },
+        ],
+    }];
+    apply_effort(&mut app, &backend, "high", false).await;
+    assert_eq!(app.current_model_id.as_deref(), Some("my-model-v2-high"));
+}

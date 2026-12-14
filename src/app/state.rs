@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use crate::app::files::{fuzzy_filter, fuzzy_score};
 use crate::app::image_store::{load_draft_images, load_session_images, save_draft_images};
 use crate::app::models::{
     ModelFamily, ModelPickerFocus, OrchestratorConfig, agy_settings_path, filter_families,
-    find_active_position, group_models, load_agy_orchestrator_settings, save_last_model_to,
+    find_active_position, group_models, load_agy_orchestrator_settings, save_session_model_to,
     xagy_last_model_path,
 };
 use crate::app::notify::{
@@ -119,20 +119,7 @@ pub enum Focus {
     DiffInspector,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SidebarTab {
-    #[default]
-    Thinking,
-    Tools,
-    Files,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ActivityTab {
-    #[default]
-    Activity,
-    Agents,
-}
+pub use crate::config::{ActivityTab, SidebarTab};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrchestratorPhase {
@@ -702,19 +689,21 @@ pub fn fit(text: &str, width: usize) -> String {
     out
 }
 
-/// Break a line into parts that fit the width, at spaces where possible.
-pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
+/// Break a line into parts that fit the width, at spaces where possible, returning whether
+/// a single space was dropped before each continuation part.
+pub fn wrap_line_with_joins(line: &str, width: usize) -> Vec<(String, bool)> {
     let width = width.max(8);
     let line = expand_tabs(line);
     let mut out = Vec::new();
-    // Start of the part, its width so far, and its last good place to break
-    let (mut start, mut used, mut space) = (0, 0, None);
+    // Start of the part, whether a space was dropped before it, its width so far, and last good break
+    let (mut start, mut dropped_space, mut used, mut space) = (0, false, 0, None);
     for (i, g) in line.grapheme_indices(true) {
         let w = g.width();
         if used + w > width && i > start {
             let at = space.unwrap_or(i);
-            out.push(line[start..at].to_string());
-            start = at + usize::from(line[at..].starts_with(' '));
+            out.push((line[start..at].to_string(), dropped_space));
+            dropped_space = line[at..].starts_with(' ');
+            start = at + usize::from(dropped_space);
             space = None;
             if start > i {
                 used = 0; // the space itself was too much
@@ -727,8 +716,16 @@ pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
         }
         used += w;
     }
-    out.push(line[start..].to_string());
+    out.push((line[start..].to_string(), dropped_space));
     out
+}
+
+/// Break a line into parts that fit the width, at spaces where possible.
+pub fn wrap_line(line: &str, width: usize) -> Vec<String> {
+    wrap_line_with_joins(line, width)
+        .into_iter()
+        .map(|(part, _)| part)
+        .collect()
 }
 
 /// Break a line of code into parts that fill the width.
@@ -753,6 +750,19 @@ pub fn expand_tabs(line: &str) -> std::borrow::Cow<'_, str> {
     } else {
         line.into()
     }
+}
+
+pub const MAX_SHELL_CONTEXT_CHARS: usize = 16_000;
+
+pub fn cap_shell_context(text: String) -> String {
+    let count = text.chars().count();
+    if count <= MAX_SHELL_CONTEXT_CHARS {
+        return text;
+    }
+    const PREFIX: &str = "[earlier shell output truncated]\n";
+    let keep = MAX_SHELL_CONTEXT_CHARS.saturating_sub(PREFIX.chars().count());
+    let tail: String = text.chars().skip(count.saturating_sub(keep)).collect();
+    format!("{PREFIX}{tail}")
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
@@ -803,6 +813,10 @@ pub struct AppState {
     pub context_size: u64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
+    pub total_cached_read_tokens: u64,
+    pub total_cached_write_tokens: u64,
+    pub total_thought_tokens: u64,
+    pub total_tokens: u64,
 
     // Conversation & tools
     pub turns: Vec<Turn>,
@@ -872,6 +886,8 @@ pub struct AppState {
     pub model_picker_query: String,
     pub model_picker_focus: ModelPickerFocus,
     pub orch_config: OrchestratorConfig,
+    pub orch_cleared_planner: bool,
+    pub orch_cleared_executor: bool,
     pub orch_settings_path: Option<std::path::PathBuf>,
     pub picker_selected: usize,
     pub pending_permission: Option<PermissionRequest>,
@@ -946,6 +962,8 @@ pub struct AppState {
     pub usage_loading: bool,
     pub usage_refresh_queued: bool,
     pub usage_post_turn_refresh_at: Option<Instant>,
+    pub usage_failed_at: Option<Instant>,
+    pub usage_failures: u32,
     pub usage_cache_path: Option<std::path::PathBuf>,
     pub usage_scroll: usize,
     pub usage_max_scroll: usize,
@@ -964,8 +982,12 @@ pub struct AppState {
     pub finished_btw: Option<String>,
     /// Prompts held until agy is done (agy's `queuedMessages` setting).
     pub queued: Vec<Prompt>,
-    /// The message agy works on, in case it cannot answer.
-    pub last_sent: Option<Prompt>,
+    /// Prompts agy is currently working on, in submission order.
+    pub in_flight_prompts: VecDeque<Prompt>,
+    /// Accumulated thinking duration (ms) before the active thinking burst.
+    pub thinking_base_ms: u64,
+    /// Whether the next thinking burst needs a paragraph break after non-thinking activity.
+    pub thinking_needs_sep: bool,
     /// The user's model, while one message runs on another.
     pub model_back: Option<String>,
     /// `--model`, for new conversations too.
@@ -1040,6 +1062,14 @@ impl AppState {
     pub fn new(config: Config, cwd: String) -> Self {
         let palette = ThemePalette::from_config(&config.theme);
         let sidebar_open = config.ui.sidebar_open;
+        let mut show_inspector = config.ui.show_inspector;
+        let mut show_activity = config.ui.show_activity;
+        if sidebar_open && !show_inspector && !show_activity {
+            show_inspector = true;
+            show_activity = true;
+        }
+        let sidebar_tab = config.ui.sidebar_tab;
+        let activity_tab = config.ui.activity_tab;
         let diff_style = config.ui.diff_style;
 
         Self {
@@ -1060,6 +1090,10 @@ impl AppState {
             context_size: 0,
             total_input_tokens: 0,
             total_output_tokens: 0,
+            total_cached_read_tokens: 0,
+            total_cached_write_tokens: 0,
+            total_thought_tokens: 0,
+            total_tokens: 0,
             turns: Vec::new(),
             tool_calls: Vec::new(),
             tool_index: HashMap::new(),
@@ -1112,6 +1146,8 @@ impl AppState {
             model_picker_query: String::new(),
             model_picker_focus: ModelPickerFocus::List,
             orch_config: OrchestratorConfig::default(),
+            orch_cleared_planner: false,
+            orch_cleared_executor: false,
             orch_settings_path: agy_settings_path(),
             picker_selected: 0,
             pending_permission: None,
@@ -1136,9 +1172,9 @@ impl AppState {
             last_copied_text: None,
             is_demo: false,
             ui_tx: None,
-            sidebar_tab: SidebarTab::Thinking,
-            show_inspector: true,
-            show_activity: true,
+            sidebar_tab,
+            show_inspector,
+            show_activity,
             thinking_scroll: 0,
             thinking_max_scroll: 0,
             thinking_rows: HashMap::new(),
@@ -1148,7 +1184,7 @@ impl AppState {
             sidebar_file_rects: Vec::new(),
             sidebar_diff_hint_rect: None,
             sidebar_tool_rects: Vec::new(),
-            activity_tab: ActivityTab::Activity,
+            activity_tab,
             activity_tab_rects: Vec::new(),
             tracked_agents: Vec::new(),
             orchestrator_phase: OrchestratorPhase::Idle,
@@ -1169,6 +1205,8 @@ impl AppState {
             usage_loading: false,
             usage_refresh_queued: false,
             usage_post_turn_refresh_at: None,
+            usage_failed_at: None,
+            usage_failures: 0,
             usage_cache_path: usage_cache_path(),
             usage_scroll: 0,
             usage_max_scroll: 0,
@@ -1187,7 +1225,9 @@ impl AppState {
             btw: None,
             finished_btw: None,
             queued: Vec::new(),
-            last_sent: None,
+            in_flight_prompts: VecDeque::new(),
+            thinking_base_ms: 0,
+            thinking_needs_sep: false,
             model_back: None,
             start_model: None,
             opened_sessions: HashSet::new(),
@@ -1274,8 +1314,55 @@ impl AppState {
         }
     }
 
+    /// True when the user can see live quota in the modal or status line.
+    pub fn wants_live_usage(&self) -> bool {
+        self.modal == ActiveModal::UsageModal
+            || self.config.ui.status_line.iter().any(|s| s == "quota")
+    }
+
+    pub fn usage_retry_backoff(&self) -> Duration {
+        if self.usage_failures == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs((15u64 << (self.usage_failures - 1).min(5)).min(300))
+        }
+    }
+
+    pub fn usage_refresh_interval(&self) -> Option<Duration> {
+        if self.is_demo || self.connecting || self.agent_lost.is_some() {
+            return None;
+        }
+        if self.modal == ActiveModal::UsageModal {
+            Some(Duration::from_secs(15))
+        } else if self.config.ui.status_line.iter().any(|s| s == "quota") {
+            Some(Duration::from_secs(if self.streaming { 20 } else { 30 }))
+        } else {
+            None
+        }
+    }
+
+    pub fn next_usage_refresh_delay(&self, interval: Duration) -> Duration {
+        if let Some(failed_at) = self.usage_failed_at {
+            self.usage_retry_backoff()
+                .saturating_sub(failed_at.elapsed())
+        } else {
+            match self.usage_fetched_at {
+                Some(ts) => interval.saturating_sub(ts.elapsed()),
+                None => Duration::ZERO,
+            }
+        }
+    }
+
     /// Get the quota in the background, unless it is newer than this.
     pub fn refresh_usage(&mut self, seconds: u64) {
+        self.refresh_usage_with_force(seconds, seconds == 0);
+    }
+
+    pub fn refresh_usage_with_force(&mut self, seconds: u64, force: bool) {
+        if force {
+            self.usage_failed_at = None;
+            self.usage_failures = 0;
+        }
         let recent = |t: Instant| t.elapsed() < Duration::from_secs(seconds);
         if self.is_demo {
             if !self.usage_fetched_at.is_some_and(recent) {
@@ -1302,7 +1389,7 @@ impl AppState {
             self.usage_error = None;
             let server = self.agy_server.clone();
             tokio::spawn(async move {
-                let res = fetch_agy_usage(server).await;
+                let res = fetch_agy_usage(server, force).await;
                 let _ = tx.send(UiAsyncEvent::UsageLoaded(res));
             });
         }
@@ -1335,7 +1422,25 @@ impl AppState {
             return;
         }
         self.branch_checked = Some(Instant::now());
-        self.git_branch = super::status::git_branch(std::path::Path::new(&self.cwd));
+        if self.ui_tx.is_some() {
+            let cwd = self.cwd.clone();
+            self.spawn(async move {
+                let check_cwd = cwd.clone();
+                let branch = tokio::task::spawn_blocking(move || {
+                    super::status::git_branch(std::path::Path::new(&check_cwd))
+                })
+                .await
+                .ok()
+                .flatten();
+                Some(move |app: &mut AppState| {
+                    if app.cwd == cwd {
+                        app.git_branch = branch;
+                    }
+                })
+            });
+        } else {
+            self.git_branch = super::status::git_branch(std::path::Path::new(&self.cwd));
+        }
     }
 
     /// A `!command` has ended.
@@ -1360,6 +1465,7 @@ impl AppState {
                 self.shell_context.push_str(&format!(
                     "I ran `{command}` in {cwd}. Output:\n```\n{shared}\n```\n\n"
                 ));
+                self.shell_context = cap_shell_context(std::mem::take(&mut self.shell_context));
                 // Unless another command has moved on since
                 if let Some(now) = done.cwd.filter(|n| n != cwd && *cwd == self.shell_cwd) {
                     self.shell_previous_cwd = Some(cwd.clone());
@@ -1700,9 +1806,10 @@ impl AppState {
             .iter()
             .find(|m| m.model_id == id)
             .map_or(id, |m| m.name.as_str());
-        let _ = save_last_model_to(
+        let _ = save_session_model_to(
             self.last_model_path.as_deref(),
             self.orch_settings_path.as_deref(),
+            self.session_id.as_deref(),
             id,
             name,
         );
@@ -2121,6 +2228,8 @@ impl AppState {
         self.model_picker_scroll = 0;
         self.model_picker_focus = ModelPickerFocus::List;
         self.orch_config = load_agy_orchestrator_settings(self.orch_settings_path.as_deref());
+        self.orch_cleared_planner = false;
+        self.orch_cleared_executor = false;
         self.modal = ActiveModal::ModelPicker;
     }
 
@@ -2147,6 +2256,7 @@ impl AppState {
             // Held messages were meant for the other conversation
             let held = std::mem::take(&mut self.queued);
             self.give_back(held);
+            self.in_flight_prompts.clear();
             self.model_back = None;
         }
         self.opened_sessions.insert(init.session_id.clone());
@@ -2161,6 +2271,8 @@ impl AppState {
         }
         if clear_turns {
             self.turns.clear();
+            self.thinking_rows.clear();
+            self.in_flight_prompts.clear();
             self.chat_image_offsets.clear();
             self.overflow_thumb_cache.clear();
             self.shell_context.clear();
@@ -2175,6 +2287,10 @@ impl AppState {
             self.context_size = 0;
             self.total_input_tokens = 0;
             self.total_output_tokens = 0;
+            self.total_cached_read_tokens = 0;
+            self.total_cached_write_tokens = 0;
+            self.total_thought_tokens = 0;
+            self.total_tokens = 0;
             self.diff_selected_file = 0;
             self.speed.reset();
         }
@@ -2278,20 +2394,27 @@ impl AppState {
         match ev {
             UiAsyncEvent::UsageLoaded(res) => {
                 self.usage_loading = false;
+                let ok = res.is_ok();
                 match res {
                     Ok(data) => {
                         save_cached_usage(self.usage_cache_path.as_deref(), &data);
                         self.usage_data = Some(data);
                         self.usage_error = None;
                         self.usage_fetched_at = Some(Instant::now());
+                        self.usage_failed_at = None;
+                        self.usage_failures = 0;
                     }
                     Err(e) => {
                         self.usage_error = Some(e);
+                        self.usage_failures = self.usage_failures.saturating_add(1);
+                        self.usage_failed_at = Some(Instant::now());
                     }
                 }
                 if self.usage_refresh_queued {
                     self.usage_refresh_queued = false;
-                    self.refresh_usage(0);
+                    if ok {
+                        self.refresh_usage(0);
+                    }
                 }
             }
             UiAsyncEvent::InfoLoaded { title, content } => {
@@ -2334,6 +2457,8 @@ impl AppState {
             return idx;
         }
         let expand = self.config.ui.expand_thinking_by_default;
+        self.thinking_base_ms = 0;
+        self.thinking_needs_sep = false;
         self.turns.push(Turn::Assistant {
             thinking: String::new(),
             thinking_expanded: expand,
@@ -2344,6 +2469,57 @@ impl AppState {
             streaming: self.streaming,
         });
         self.turns.len() - 1
+    }
+
+    fn pause_thinking(&mut self) -> bool {
+        let Some(Turn::Assistant {
+            thinking,
+            thinking_started_at,
+            thinking_duration_ms,
+            ..
+        }) = self.turns.last_mut()
+        else {
+            return false;
+        };
+        if let Some(st) = thinking_started_at.take() {
+            *thinking_duration_ms = self
+                .thinking_base_ms
+                .saturating_add(st.elapsed().as_millis() as u64);
+            self.thinking_base_ms = *thinking_duration_ms;
+            if !thinking.is_empty() {
+                self.thinking_needs_sep = true;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn save_sidebar_state(&mut self) {
+        let ui = &mut self.config.ui;
+        if ui.sidebar_open == self.sidebar_open
+            && ui.show_inspector == self.show_inspector
+            && ui.show_activity == self.show_activity
+            && ui.sidebar_tab == self.sidebar_tab
+            && ui.activity_tab == self.activity_tab
+        {
+            return;
+        }
+        ui.sidebar_open = self.sidebar_open;
+        ui.show_inspector = self.show_inspector;
+        ui.show_activity = self.show_activity;
+        ui.sidebar_tab = self.sidebar_tab;
+        ui.activity_tab = self.activity_tab;
+        self.save_config();
+    }
+
+    pub fn set_sidebar_tab(&mut self, tab: SidebarTab) {
+        self.sidebar_tab = tab;
+        self.save_sidebar_state();
+    }
+
+    pub fn set_activity_tab(&mut self, tab: ActivityTab) {
+        self.activity_tab = tab;
+        self.save_sidebar_state();
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -2361,12 +2537,14 @@ impl AppState {
             self.show_activity = true;
         }
         self.leave_hidden_sidebar();
+        self.save_sidebar_state();
     }
 
     pub fn show_thinking(&mut self) {
         self.sidebar_open = true;
         self.show_inspector = true;
         self.sidebar_tab = SidebarTab::Thinking;
+        self.save_sidebar_state();
     }
 
     /// Alt+1: show Thinking, or hide its panel if it is already on screen.
@@ -2381,6 +2559,7 @@ impl AppState {
             self.show_thinking();
         }
         self.leave_hidden_sidebar();
+        self.save_sidebar_state();
     }
 
     /// Alt+2: show or hide Live Activity.
@@ -2394,9 +2573,10 @@ impl AppState {
             self.sidebar_open = self.show_inspector || self.show_activity;
         }
         self.leave_hidden_sidebar();
+        self.save_sidebar_state();
     }
 
-    fn leave_hidden_sidebar(&mut self) {
+    pub(crate) fn leave_hidden_sidebar(&mut self) {
         if self.focus == Focus::Sidebar && !(self.sidebar_open && self.show_inspector) {
             self.focus = Focus::Conversation;
         }
@@ -2415,7 +2595,6 @@ impl AppState {
     /// One prompt was answered, interrupted or failed.
     pub fn end_prompt(&mut self) {
         self.prompts_in_flight = self.prompts_in_flight.saturating_sub(1);
-        self.cancelling = false;
         if self.prompts_in_flight == 0 {
             self.stop_working();
         }
@@ -2427,6 +2606,8 @@ impl AppState {
         self.cancelling = false;
         self.working_since = None;
         self.esc_armed_at = None;
+        self.thinking_base_ms = 0;
+        self.thinking_needs_sep = false;
         self.orchestrator_phase = OrchestratorPhase::Idle;
         for agent in &mut self.tracked_agents {
             if agent.status == AgentStatus::Running {
@@ -2517,8 +2698,18 @@ impl AppState {
                     Err(_) => stopped,
                 };
                 let failed = result.is_err();
+                let last_base = self.thinking_base_ms;
                 self.end_prompt();
-                for turn in &mut self.turns {
+                let finalize_before = if self.prompts_in_flight > 0 {
+                    self.turns
+                        .iter()
+                        .rposition(|t| matches!(t, Turn::User { .. }))
+                        .unwrap_or(self.turns.len())
+                } else {
+                    self.turns.len()
+                };
+                let last_idx = self.turns.len().checked_sub(1);
+                for (i, turn) in self.turns.iter_mut().take(finalize_before).enumerate() {
                     if let Turn::Assistant {
                         streaming,
                         thinking_started_at,
@@ -2528,7 +2719,12 @@ impl AppState {
                     {
                         *streaming = false;
                         if let Some(started) = thinking_started_at.take() {
-                            *thinking_duration_ms = started.elapsed().as_millis() as u64;
+                            let elapsed = started.elapsed().as_millis() as u64;
+                            *thinking_duration_ms = if Some(i) == last_idx {
+                                last_base.saturating_add(elapsed)
+                            } else {
+                                (*thinking_duration_ms).max(elapsed)
+                            };
                         }
                     }
                 }
@@ -2559,12 +2755,15 @@ impl AppState {
                         self.queue_notification(kind, body);
                     }
                 }
-                let last = self.last_sent.take();
+                let last = self.in_flight_prompts.pop_front();
                 if interrupted || stopped || failed {
                     // Held messages go back to the editor instead of starting agy again
                     let mut back = std::mem::take(&mut self.queued);
                     if result.as_ref().is_err_and(|e| is_sign_in_error(e)) {
                         back.splice(0..0, last);
+                        while let Some(other) = self.in_flight_prompts.pop_front() {
+                            back.push(other);
+                        }
                     }
                     self.give_back(back);
                 }
@@ -2572,8 +2771,20 @@ impl AppState {
                     Err(_) if interrupted => {}
                     Ok(res) => {
                         if let Some(u) = res.usage {
-                            self.total_input_tokens = self.total_input_tokens.max(u.input_tokens);
+                            self.total_input_tokens += u.input_tokens;
                             self.total_output_tokens += u.output_tokens;
+                            self.total_cached_read_tokens += u.cached_read_tokens;
+                            self.total_cached_write_tokens += u.cached_write_tokens;
+                            self.total_thought_tokens += u.thought_tokens;
+                            self.total_tokens += if u.total_tokens > 0 {
+                                u.total_tokens
+                            } else {
+                                u.input_tokens
+                                    .saturating_add(u.cached_read_tokens)
+                                    .saturating_add(u.cached_write_tokens)
+                                    .saturating_add(u.thought_tokens)
+                                    .saturating_add(u.output_tokens)
+                            };
                         }
                     }
                     Err(e) => {
@@ -2584,9 +2795,14 @@ impl AppState {
                         }
                     }
                 }
-                self.refresh_usage(0);
-                if !self.is_demo {
-                    self.usage_post_turn_refresh_at = Some(Instant::now() + Duration::from_secs(3));
+                if self.wants_live_usage() {
+                    if self.modal == ActiveModal::UsageModal {
+                        self.refresh_usage(0);
+                    }
+                    if !self.is_demo {
+                        self.usage_post_turn_refresh_at =
+                            Some(Instant::now() + Duration::from_secs(3));
+                    }
                 }
                 self.render_dirty = true;
             }
@@ -2599,6 +2815,7 @@ impl AppState {
                 self.stop_working();
                 self.fail_running_tools();
                 self.drop_requests(None);
+                self.in_flight_prompts.clear();
                 let held = std::mem::take(&mut self.queued);
                 self.give_back(held);
                 self.finished_btw = self.btw.take().map(|b| b.session_id);
@@ -2639,10 +2856,21 @@ impl AppState {
                 } = &mut self.turns[idx]
                 {
                     if thinking_started_at.is_none() {
+                        self.thinking_base_ms = *thinking_duration_ms;
                         *thinking_started_at = Some(Instant::now());
+                        if self.thinking_needs_sep
+                            && !thinking.is_empty()
+                            && !thinking.ends_with('\n')
+                            && !content.text.starts_with('\n')
+                        {
+                            thinking.push_str("\n\n");
+                        }
+                        self.thinking_needs_sep = false;
                     }
                     if let Some(st) = thinking_started_at {
-                        *thinking_duration_ms = st.elapsed().as_millis() as u64;
+                        *thinking_duration_ms = self
+                            .thinking_base_ms
+                            .saturating_add(st.elapsed().as_millis() as u64);
                     }
                     thinking.push_str(&content.text);
                 }
@@ -2651,16 +2879,8 @@ impl AppState {
             SessionUpdate::AgentMessageChunk { content } => {
                 self.speed.add(&content.text);
                 let idx = self.ensure_assistant_turn();
-                if let Turn::Assistant {
-                    text,
-                    thinking_started_at,
-                    thinking_duration_ms,
-                    ..
-                } = &mut self.turns[idx]
-                {
-                    if let Some(st) = thinking_started_at.take() {
-                        *thinking_duration_ms = st.elapsed().as_millis() as u64;
-                    }
+                self.pause_thinking();
+                if let Turn::Assistant { text, .. } = &mut self.turns[idx] {
                     text.push_str(&content.text);
                 }
                 self.render_dirty = true;
@@ -2670,6 +2890,7 @@ impl AppState {
             }
             SessionUpdate::AvailableCommandsUpdate { available_commands } => {
                 self.available_commands = available_commands;
+                self.render_dirty = true;
             }
             SessionUpdate::ConfigOptionUpdate { config_options } => {
                 let prev_model = self.current_model_id.clone();
@@ -2813,9 +3034,19 @@ impl AppState {
                 duration_ms,
             });
             self.tool_index.insert(id, rec_idx);
+            let paused = self.pause_thinking();
+            let prev_turns = self.turns.len();
             self.ensure_assistant_turn();
+            if self.turns.len() != prev_turns || paused {
+                self.render_dirty = true;
+            }
         }
-        self.render_dirty = true;
+        if known.is_some()
+            && matches!(status, ToolStatus::Pending | ToolStatus::InProgress)
+            && self.pause_thinking()
+        {
+            self.render_dirty = true;
+        }
     }
 
     fn upsert_changed_file(&mut self, doc: DiffDocument, tool_call_id: &str) {

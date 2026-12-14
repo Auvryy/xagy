@@ -8,13 +8,13 @@ use serde_json::Value;
 
 use crate::acp::AcpBackend;
 use crate::acp::protocol::PromptImage;
-use crate::app::actions::restore_last_model;
+use crate::app::actions::restore_session_model;
 use crate::app::commands::split_command;
 use crate::app::editing;
 use crate::app::image_store::save_session_prompt_images;
 use crate::app::requests;
 use crate::app::run_command::{new_session, report_error};
-use crate::app::state::{ActiveModal, AppState, Confirm, Job, Turn};
+use crate::app::state::{ActiveModal, AppState, Confirm, Job, Turn, cap_shell_context};
 use crate::app::tools::projects;
 use crate::ui::clipboard::ImageAttachment;
 
@@ -106,6 +106,7 @@ pub async fn send(app: &mut AppState, backend: &Arc<dyn AcpBackend>, prompt: Pro
         app.job = Some(Job::Reconnect);
         return;
     };
+    let mut switched_model = false;
     if let Some(model) = prompt
         .model
         .clone()
@@ -117,6 +118,7 @@ pub async fn send(app: &mut AppState, backend: &Arc<dyn AcpBackend>, prompt: Pro
             return;
         }
         app.model_back = app.current_model_id.replace(model);
+        switched_model = true;
     }
     // agy only sees a command at the very start
     let context = if app.is_agy_command(&prompt.text) {
@@ -141,19 +143,27 @@ pub async fn send(app: &mut AppState, backend: &Arc<dyn AcpBackend>, prompt: Pro
             app.turns.pop();
             app.prompt_count -= 1;
         }
-        app.shell_context = context + &app.shell_context;
+        if switched_model {
+            restore_model(app, backend).await;
+        }
+        app.shell_context = cap_shell_context(context + &app.shell_context);
         app.give_back(vec![prompt]);
         report_error(app, "Send failed", &e);
     } else {
         if !prompt.images.is_empty() {
-            save_session_prompt_images(
-                app.session_images_dir.as_deref(),
-                &sid,
-                app.prompt_count,
-                &prompt.images,
-            );
+            let dir = app.session_images_dir.clone();
+            let prompt_idx = app.prompt_count;
+            let imgs = prompt.images.clone();
+            if app.ui_tx.is_some() && dir.is_some() {
+                let sid = sid.clone();
+                tokio::task::spawn_blocking(move || {
+                    save_session_prompt_images(dir.as_deref(), &sid, prompt_idx, &imgs);
+                });
+            } else {
+                save_session_prompt_images(dir.as_deref(), &sid, prompt_idx, &imgs);
+            }
         }
-        app.last_sent = Some(prompt);
+        app.in_flight_prompts.push_back(prompt);
     }
 }
 
@@ -243,9 +253,9 @@ pub async fn open_now(app: &mut AppState, backend: &Arc<dyn AcpBackend>, open: O
         Open::Project(project) => projects::start_in(app, backend, &project).await,
         Open::Session { id, cwd, title } => match backend.load_session(&id, &cwd).await {
             Ok(init) => {
-                // The history follows as events
+                // The history follows as events; keep the resumed session's model & prompt cache.
                 app.apply_session_init(init, true);
-                restore_last_model(app, backend).await;
+                restore_session_model(app, backend).await;
                 app.session_title = title.clone();
                 if Path::new(&cwd).is_dir() {
                     app.set_workspace(cwd);

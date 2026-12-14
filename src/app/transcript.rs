@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::keymap;
 use crate::app::state::{
-    AppState, ConvImageNav, ConvImageSlot, Turn, display_path, expand_tabs, fit, wrap_line,
+    AppState, ConvImageNav, ConvImageSlot, Turn, display_path, fit, wrap_line, wrap_line_with_joins,
 };
 use crate::app::tools::tasks::duration;
 use crate::markdown::{CodeBlock, Join, MarkdownLook, Row, render_markdown};
@@ -113,7 +113,7 @@ impl Transcript {
         let commands = app.known_slash_command_names();
         let copy_key = keymap::with_current_keys(&app.config.keys, "Ctrl+Y");
         let look = hash(&(
-            format!("{:?}", app.palette),
+            palette_hash(&app.palette),
             app.config.ui.show_line_numbers,
             &app.config.ui.syntax_theme,
             &commands,
@@ -187,6 +187,46 @@ fn hash(value: &impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+fn palette_hash(p: &ThemePalette) -> u64 {
+    hash(&(
+        (
+            p.mode as u8,
+            p.is_ansi,
+            p.glass,
+            p.bg_base_rgb,
+            p.bg_panel_rgb,
+            p.accent_primary_rgb,
+            p.accent_secondary_rgb,
+        ),
+        (
+            p.bg_base,
+            p.bg_elevated,
+            p.bg_code,
+            p.border,
+            p.border_focus,
+            p.divider,
+            p.fg_primary,
+            p.fg_secondary,
+            p.fg_muted,
+            p.fg_dim,
+        ),
+        (
+            p.accent_primary,
+            p.accent_secondary,
+            p.success,
+            p.warning,
+            p.error,
+            p.diff_add_fg,
+            p.diff_add_bg,
+            p.diff_del_fg,
+            p.diff_del_bg,
+            p.diff_hunk_fg,
+            p.thinking_fg,
+            p.thinking_border,
+        ),
+    ))
 }
 
 struct Writer<'a> {
@@ -620,8 +660,21 @@ impl Writer<'_> {
             (true, true) => format!("[{key}] collapse"),
             (true, false) => format!("[{key}] expand"),
         };
-        let preview = thinking.split_whitespace().collect::<Vec<_>>().join(" ");
         let room = self.width.saturating_sub(36).max(8);
+        let mut preview = String::new();
+        let mut used = 0usize;
+        for word in thinking.split_whitespace() {
+            let sep = usize::from(!preview.is_empty());
+            if used + sep >= room + 2 {
+                break;
+            }
+            if sep > 0 {
+                preview.push(' ');
+                used += 1;
+            }
+            preview.push_str(word);
+            used += word.width();
+        }
         let preview = wrap_line(&preview, room).swap_remove(0);
         let muted = Style::default().fg(p.fg_muted);
         lines.push(
@@ -664,15 +717,16 @@ fn row(spans: Vec<Span<'static>>, gutter: u16, join: Join) -> Row {
 fn wrap_text(text: &str, width: usize) -> Vec<(String, Join)> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let (mut rest, mut join) = (&*expand_tabs(line), Join::Newline);
-        for part in wrap_line(line, width) {
-            if join == Join::Nothing && rest.starts_with(' ') && !part.starts_with(' ') {
-                rest = &rest[1..];
-                join = Join::Space;
-            }
-            rest = &rest[part.len()..];
+        for (i, (part, dropped_space)) in wrap_line_with_joins(line, width).into_iter().enumerate()
+        {
+            let join = if i == 0 {
+                Join::Newline
+            } else if dropped_space {
+                Join::Space
+            } else {
+                Join::Nothing
+            };
             out.push((part, join));
-            join = Join::Nothing;
         }
     }
     out
@@ -741,4 +795,24 @@ fn highlight_commands(
         spans.push(Span::styled(String::new(), Style::default().fg(fg_normal)));
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_text_never_panics_on_multibyte_spaces_and_preserves_join_space() {
+        let input = "abcdefgh   éééééééééé 🚀🚀  end";
+        let rows = wrap_text(input, 10);
+        assert!(rows.len() >= 2);
+        let mut joined = String::new();
+        for (i, (part, join)) in rows.into_iter().enumerate() {
+            if i > 0 && join == Join::Space {
+                joined.push(' ');
+            }
+            joined.push_str(&part);
+        }
+        assert_eq!(joined, input);
+    }
 }

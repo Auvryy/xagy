@@ -60,7 +60,11 @@ watcher_source = "caelestia"  # "caelestia", "matugen" or "pywal"
 # watcher_path = "/path/to/colors.json"
 
 [ui]
-sidebar_open = false
+sidebar_open = false          # remembered across restarts
+show_inspector = true
+show_activity = true
+sidebar_tab = "thinking"      # "thinking", "tools", or "files"
+activity_tab = "activity"     # "activity" or "agents"
 sidebar_width_percent = 32    # 24 to 40
 expand_thinking_by_default = false
 diff_style = "unified"        # "unified" or "split"
@@ -106,7 +110,11 @@ The last two only pass a flag to the agent. xagy does not approve tools or creat
 
 | Key | Type | Default | Allowed values | Meaning |
 | :--- | :--- | :--- | :--- | :--- |
-| `sidebar_open` | boolean | `false` | `true`, `false` | Show the side panels at startup. They need [96 columns](#terminal-width). |
+| `sidebar_open` | boolean | `false` | `true`, `false` | Show the side panels at startup (remembered across restarts when toggled with `Tab`, `Alt+1`/`Alt+2`, or `/settings`). They need [96 columns](#terminal-width). |
+| `show_inspector` | boolean | `true` | `true`, `false` | Show the top inspector panel (Thinking / Tools / Files) inside the sidebar. |
+| `show_activity` | boolean | `true` | `true`, `false` | Show the bottom Live Activity / Agents panel inside the sidebar. |
+| `sidebar_tab` | string | `"thinking"` | `"thinking"`, `"tools"`, `"files"` | Active inspector tab in the sidebar (remembered across restarts). |
+| `activity_tab` | string | `"activity"` | `"activity"`, `"agents"` | Active bottom sidebar tab (remembered across restarts). |
 | `sidebar_width_percent` | integer | `32` | `24` to `40` | Width of the side panels. Values outside the range are moved to the nearest limit. |
 | `expand_thinking_by_default` | boolean | `false` | `true`, `false` | Show thinking blocks in the chat expanded. |
 | `diff_style` | string | `"unified"` | `"unified"`, `"split"` | Diff layout at startup. |

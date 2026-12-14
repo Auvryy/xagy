@@ -113,7 +113,7 @@ Google does not support xagy. Some commands, such as `/rename` and `/rewind`, us
 | `/` and `@` | Command menu / file picker |
 | `Esc` while scrolled up | Jump to the bottom |
 | `Esc` while agy works | Interrupt (press twice in vim mode) |
-| `Tab` | Show or hide the side panels (closed at the start) |
+| `Tab` | Show or hide the side panels (remembered across restarts) |
 | `Alt+1` / `Alt+2` | Show or hide Thinking / Live Activity |
 | `Ctrl+P` | Resume a past conversation |
 | `Alt+M` | Choose the model |

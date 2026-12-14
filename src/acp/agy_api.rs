@@ -24,7 +24,7 @@ pub struct AgyApi {
     port: OnceCell<u16>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum LogFile {
     At(PathBuf),
     /// In this folder, with the process ID in its name.
@@ -56,6 +56,28 @@ pub fn new_token() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn read_log_edges(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const EDGE: usize = 32 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    if len <= EDGE * 2 {
+        let mut buf = Vec::with_capacity(len);
+        file.read_to_end(&mut buf).ok()?;
+        return Some(String::from_utf8_lossy(&buf).into_owned());
+    }
+    let mut head = vec![0u8; EDGE];
+    let n_head = file.read(&mut head).ok()?;
+    head.truncate(n_head);
+    file.seek(SeekFrom::End(-(EDGE as i64))).ok()?;
+    let mut tail = Vec::with_capacity(EDGE);
+    file.read_to_end(&mut tail).ok()?;
+    let mut out = String::from_utf8_lossy(&head).into_owned();
+    out.push('\n');
+    out.push_str(&String::from_utf8_lossy(&tail));
+    Some(out)
+}
+
 fn port_in(log: &str) -> Option<u16> {
     log.lines().rev().find_map(|line| {
         let (_, rest) = line.split_once("listening on random port at ")?;
@@ -84,8 +106,15 @@ impl AgyApi {
         let find = || async {
             // agy starts the server with the first session, which can be just now
             for _ in 0..30 {
-                let log = self.log.find().and_then(|p| std::fs::read(p).ok());
-                if let Some(port) = log.and_then(|l| port_in(&String::from_utf8_lossy(&l))) {
+                let source = self.log.clone();
+                let port = tokio::task::spawn_blocking(move || {
+                    let text = source.find().and_then(|p| read_log_edges(&p))?;
+                    port_in(&text)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(port) = port {
                     return Ok(port);
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -163,22 +192,30 @@ impl AgyApi {
 
     /// Call a method that answers in several messages.
     pub async fn stream(&self, method: &str, request: &Value) -> Result<Messages> {
-        let json = serde_json::to_vec(request)?;
-        let mut body = vec![0u8];
-        body.extend(u32::try_from(json.len())?.to_be_bytes());
-        body.extend(json);
-        let (status, mut answer) = self.send(method, "application/connect+json", &body).await?;
-        if status != 200 {
-            let bytes = answer.next().await?.unwrap_or_default();
-            bail!(explain(
-                status,
-                &serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-            ));
-        }
-        Ok(Messages {
-            body: answer,
-            bytes: Vec::new(),
-        })
+        let work = async {
+            let json = serde_json::to_vec(request)?;
+            let mut body = vec![0u8];
+            body.extend(u32::try_from(json.len())?.to_be_bytes());
+            body.extend(json);
+            let (status, mut answer) = self.send(method, "application/connect+json", &body).await?;
+            if status != 200 {
+                let mut bytes = Vec::new();
+                while let Some(part) = answer.next().await? {
+                    bytes.extend(part);
+                }
+                bail!(explain(
+                    status,
+                    &serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+                ));
+            }
+            Ok(Messages {
+                body: answer,
+                bytes: Vec::new(),
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), work)
+            .await
+            .map_err(|_| anyhow!("agy's local server takes too long"))?
     }
 }
 

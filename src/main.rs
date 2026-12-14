@@ -2,6 +2,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -22,10 +23,13 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::{mpsc, oneshot};
 
-use xagy::acp::protocol::{InitializeResult, SessionStateInit, SessionSummary, is_sign_in_error};
+use xagy::acp::protocol::{
+    InitializeResult, SessionStateInit, SessionSummary, SessionUpdate, is_sign_in_error,
+};
 use xagy::acp::{AcpBackend, BackendEvent, MockAcpBackend, PendingAcpBackend};
 use xagy::app::actions::{
     handle_key_event, handle_mouse_input, handle_paste_event, restore_last_model,
+    restore_session_model,
 };
 use xagy::app::agy_data::{
     agy_program, clear_cached_usage, delete_in_background, remember_agy, resolve_command,
@@ -35,7 +39,7 @@ use xagy::app::commands::split_args;
 use xagy::app::editing;
 use xagy::app::files::full_path;
 use xagy::app::image_store::{draft_images_root, session_images_root};
-use xagy::app::models::load_agy_orchestrator_settings;
+use xagy::app::models::{load_agy_orchestrator_settings, read_settings_model_name};
 use xagy::app::notify;
 use xagy::app::requests;
 use xagy::app::run_command::{
@@ -734,10 +738,18 @@ async fn run_job(
             for dir in &app.extra_dirs {
                 args.extend(["--add-dir".to_string(), dir.clone()]);
             }
+            let model_before = app
+                .orch_settings_path
+                .as_deref()
+                .and_then(read_settings_model_name);
             println!("\nThis is agy. /exit brings you back to xagy.\n");
             let opened = run_in_terminal(agy_program(), &args, &app.cwd).await;
             println!("\nBack to xagy…");
             app.reload_agy_settings();
+            let model_after = app
+                .orch_settings_path
+                .as_deref()
+                .and_then(read_settings_model_name);
             let mut other = None;
             if chat.is_none() {
                 // Go on with the conversation that was started there
@@ -751,7 +763,9 @@ async fn run_job(
                     .map(|s| s.session_id);
             }
             reconnect(app, backend, backend_rx, other).await?;
-            restore_last_model(app, backend).await;
+            if chat.is_none() || model_after != model_before {
+                restore_last_model(app, backend).await;
+            }
             opened?;
         }
         Job::Login => {
@@ -765,6 +779,8 @@ async fn run_job(
             app.usage_data = None;
             app.usage_fetched_at = None;
             app.usage_post_turn_refresh_at = None;
+            app.usage_failed_at = None;
+            app.usage_failures = 0;
             clear_cached_usage(app.usage_cache_path.as_deref());
             app.ask_to_sign_in();
         }
@@ -816,21 +832,6 @@ fn write_private(path: &std::path::Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn usage_refresh_interval(app: &AppState) -> Option<Duration> {
-    if app.is_demo || app.connecting || app.agent_lost.is_some() {
-        return None;
-    }
-    if app.modal == ActiveModal::UsageModal {
-        Some(Duration::from_secs(10))
-    } else if app.streaming {
-        Some(Duration::from_secs(15))
-    } else if app.config.ui.status_line.iter().any(|s| s == "quota") {
-        Some(Duration::from_secs(30))
-    } else {
-        None
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -847,6 +848,10 @@ async fn run_event_loop(
         AccentWatcher::start(&app.config.theme.resolved_watcher_path(), theme_tx.clone());
     let mut reader = EventStream::new();
     let mut dirty = true;
+    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let mut pending_draw = false;
+    let deleting_unused = Arc::new(AtomicBool::new(false));
+    let mut last_unused_cleanup = Instant::now() - Duration::from_secs(5);
     let mut last_kitty_keys: Vec<(u32, ratatui::layout::Rect, usize)> = Vec::new();
     let mut kitty_resized = false;
     let mut last_cursor: Option<VimMode> = None;
@@ -907,12 +912,29 @@ async fn run_event_loop(
             let _ = io::stdout().flush();
             draw_res?;
             dirty = false;
+            last_draw = Instant::now();
+            pending_draw = false;
         }
 
         if app.should_quit {
             break;
         }
-        delete_unused_sessions(backend.as_ref(), app.session_id.as_deref()).await;
+        if !app.is_demo
+            && !app.connecting
+            && last_unused_cleanup.elapsed() >= Duration::from_millis(250)
+            && deleting_unused
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            last_unused_cleanup = Instant::now();
+            let guard = Arc::clone(&deleting_unused);
+            let b = Arc::clone(backend);
+            let keep = app.session_id.clone();
+            tokio::spawn(async move {
+                delete_unused_sessions(b.as_ref(), keep.as_deref()).await;
+                guard.store(false, Ordering::SeqCst);
+            });
+        }
 
         if let Some(job) = app.job.take() {
             if matches!(job, Job::Login | Job::Doctor | Job::Reconnect) {
@@ -975,13 +997,14 @@ async fn run_event_loop(
         if app.modal == ActiveModal::UsageModal {
             sleep_dur = sleep_dur.min(Duration::from_secs(1));
         }
+        if pending_draw {
+            let rem = Duration::from_millis(33).saturating_sub(last_draw.elapsed());
+            sleep_dur = sleep_dur.min(rem);
+        }
         if !app.usage_loading
-            && let Some(interval) = usage_refresh_interval(app)
+            && let Some(interval) = app.usage_refresh_interval()
         {
-            let rem = match app.usage_fetched_at {
-                Some(ts) => interval.saturating_sub(ts.elapsed()),
-                None => Duration::ZERO,
-            };
+            let rem = app.next_usage_refresh_delay(interval);
             sleep_dur = sleep_dur.min(rem + Duration::from_millis(16));
         }
         let tick_sleep = tokio::time::sleep(sleep_dur);
@@ -1000,8 +1023,8 @@ async fn run_event_loop(
                             kitty_resized = true;
                             dirty = true;
                         }
-                        if !app.connecting {
-                            app.refresh_usage(2);
+                        if !app.connecting && app.wants_live_usage() {
+                            app.refresh_usage(15);
                             if app.usage_loading {
                                 dirty = true;
                             }
@@ -1059,9 +1082,15 @@ async fn run_event_loop(
                             app.shell_previous_cwd = None;
                         }
                         app.usage_loading = false;
-                        app.refresh_usage(0);
+                        if app.wants_live_usage() || app.usage_data.is_none() {
+                            app.refresh_usage_with_force(0, false);
+                        }
                         if start_opts.model.is_none() {
-                            restore_last_model(app, backend).await;
+                            if is_new {
+                                restore_last_model(app, backend).await;
+                            } else {
+                                restore_session_model(app, backend).await;
+                            }
                         }
                         let options = apply_start_options(
                             app,
@@ -1094,9 +1123,25 @@ async fn run_event_loop(
                 }
             }
             Some(bev) = backend_rx.recv() => {
+                let is_urgent = |e: &BackendEvent| {
+                    !matches!(
+                        e,
+                        BackendEvent::SessionUpdate {
+                            update: SessionUpdate::AgentMessageChunk { .. }
+                                | SessionUpdate::AgentThoughtChunk { .. }
+                                | SessionUpdate::ToolCall(_)
+                                | SessionUpdate::ToolCallUpdate(_)
+                                | SessionUpdate::UsageUpdate { .. }
+                                | SessionUpdate::Unknown,
+                            ..
+                        } | BackendEvent::StderrLine(_)
+                    )
+                };
                 let worked = app.streaming;
+                let mut urgent = is_urgent(&bev);
                 app.handle_backend_event(bev);
                 while let Ok(more) = backend_rx.try_recv() {
+                    urgent |= is_urgent(&more);
                     app.handle_backend_event(more);
                 }
                 if worked && !app.streaming {
@@ -1108,7 +1153,12 @@ async fn run_event_loop(
                 if let Some(n) = app.notify.take() {
                     notify::deliver(&n, &app.config.notifications, app.kitty_graphics);
                 }
-                dirty = true;
+                if urgent || !app.streaming || last_draw.elapsed() >= Duration::from_millis(33) {
+                    dirty = true;
+                    pending_draw = false;
+                } else {
+                    pending_draw = true;
+                }
             }
             Some(()) = closing.recv() => app.should_quit = true,
             Some(()) = theme_rx.recv() => {
@@ -1139,14 +1189,15 @@ async fn run_event_loop(
                     dirty = true;
                 }
                 if !app.usage_loading
-                    && let Some(interval) = usage_refresh_interval(app)
-                    && app.usage_fetched_at.is_none_or(|t| t.elapsed() >= interval)
+                    && let Some(interval) = app.usage_refresh_interval()
+                    && app.next_usage_refresh_delay(interval).is_zero()
                 {
-                    app.refresh_usage(0);
+                    app.refresh_usage_with_force(0, false);
                     dirty = true;
                 }
-                if app.modal == ActiveModal::UsageModal {
+                if app.modal == ActiveModal::UsageModal || pending_draw {
                     dirty = true;
+                    pending_draw = false;
                 }
             }
         }

@@ -495,14 +495,21 @@ pub fn render_composer(
         }
     }
 
-    let tok_prefix = if app.total_input_tokens > 0 || app.total_output_tokens > 0 {
-        format!(
+    let mut tok_prefix = String::new();
+    if app.total_input_tokens > 0 || app.total_output_tokens > 0 {
+        tok_prefix.push_str(&format!(
             "{} in · {} out  ·  ",
             app.total_input_tokens, app.total_output_tokens
-        )
-    } else {
-        String::new()
-    };
+        ));
+    }
+    if !app.shell_context.is_empty() {
+        let chars = app.shell_context.chars().count();
+        if chars >= 1000 {
+            tok_prefix.push_str(&format!("shell ctx {:.1}k · ", chars as f64 / 1000.0));
+        } else {
+            tok_prefix.push_str("shell ctx · ");
+        }
+    }
     draw_hline(chunks[2], frame.buffer_mut(), p.divider, bg, None);
     let shell_hint = "Enter run · agy sees the output with your next message";
     let legend = if shell {

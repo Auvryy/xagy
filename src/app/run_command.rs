@@ -289,9 +289,18 @@ pub async fn apply_effort(
                 .and_then(|o| o.current_value.as_deref())
                 .map(str::to_string)
                 .or_else(|| {
-                    app.current_model_id
-                        .as_deref()
-                        .and_then(|id| id.rsplit_once('-').map(|(b, _)| b.to_string()))
+                    app.current_model_id.as_deref().map(|id| {
+                        if let Some((b, suffix)) = id.rsplit_once('-')
+                            && option
+                                .options
+                                .iter()
+                                .any(|opt| opt.value.eq_ignore_ascii_case(suffix))
+                        {
+                            b.to_string()
+                        } else {
+                            id.to_string()
+                        }
+                    })
                 });
             if let Some(base) = base {
                 let candidate = format!("{base}-{}", choice.value);
@@ -511,9 +520,33 @@ fn show_context(app: &mut AppState) {
             ),
             String::new(),
             format!("{} of {size} tokens used", app.context_used),
-            format!("{} output tokens in this run", app.total_output_tokens),
+            format!(
+                "{} input · {} output tokens in this run",
+                app.total_input_tokens, app.total_output_tokens
+            ),
         ]
     };
+    if size > 0 && (app.total_cached_read_tokens > 0 || app.total_thought_tokens > 0) {
+        let prompt_total = app
+            .total_input_tokens
+            .saturating_add(app.total_cached_read_tokens);
+        let mut detail = Vec::new();
+        if app.total_cached_read_tokens > 0 {
+            if prompt_total > 0 {
+                let hit = app.total_cached_read_tokens as f64 / prompt_total as f64 * 100.0;
+                detail.push(format!(
+                    "{} cached read ({hit:.0}% hit)",
+                    app.total_cached_read_tokens
+                ));
+            } else {
+                detail.push(format!("{} cached read", app.total_cached_read_tokens));
+            }
+        }
+        if app.total_thought_tokens > 0 {
+            detail.push(format!("{} thought", app.total_thought_tokens));
+        }
+        lines.push(detail.join(" · "));
+    }
     if percent >= 60.0 {
         lines.extend([String::new(), "Use /compact to free up space.".to_string()]);
     }
@@ -613,10 +646,15 @@ pub async fn finish_btw(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     let Some(id) = app.finished_btw.take() else {
         return;
     };
-    let _ = backend.close_session(&id).await;
-    if !app.is_demo {
-        delete_in_background(&[id]);
-    }
+    let backend = Arc::clone(backend);
+    let is_demo = app.is_demo;
+    tokio::spawn(async move {
+        let close = backend.close_session(&id);
+        let _ = tokio::time::timeout(Duration::from_secs(3), close).await;
+        if !is_demo {
+            delete_in_background(&[id]);
+        }
+    });
 }
 
 /// agy saves a conversation as soon as it is opened. Delete those xagy opened but nobody used,
@@ -630,7 +668,12 @@ pub async fn delete_unused_sessions(backend: &dyn AcpBackend, keep: Option<&str>
     let list = backend.list_sessions("");
     match tokio::time::timeout(Duration::from_secs(5), list).await {
         Ok(Ok(used)) => unused.retain(|id| used.iter().all(|s| s.session_id != *id)),
-        _ => return,
+        _ => {
+            for id in unused {
+                backend.add_unused_session(&id).await;
+            }
+            return;
+        }
     }
     for id in &unused {
         let close = backend.close_session(id);

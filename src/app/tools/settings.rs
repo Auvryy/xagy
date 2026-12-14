@@ -61,9 +61,9 @@ fn panel(app: &AppState) -> Panel {
         ),
         (
             "panels",
-            "Side panels at the start",
-            on_off(ui.sidebar_open).to_string(),
-            "Tab shows or hides them at any time",
+            "Side panels",
+            on_off(app.sidebar_open).to_string(),
+            "Tab shows or hides them at any time (remembered across restarts)",
         ),
         (
             "diff",
@@ -184,8 +184,13 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: Option<&str>) -> bool {
             app.save_config();
         }
         Some("panels") => {
-            app.config.ui.sidebar_open = !app.config.ui.sidebar_open;
-            app.save_config();
+            app.sidebar_open = !app.sidebar_open;
+            if app.sidebar_open && !app.show_inspector && !app.show_activity {
+                app.show_inspector = true;
+                app.show_activity = true;
+            }
+            app.leave_hidden_sidebar();
+            app.save_sidebar_state();
         }
         Some("diff") => {
             app.diff_style = app.diff_style.toggle();

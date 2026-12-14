@@ -6,8 +6,9 @@ use crate::acp::AcpBackend;
 use crate::app::commands::{self, split_command};
 use crate::app::editing;
 use crate::app::models::{
-    ModelPickerFocus, load_last_model_from, resolve_orchestrator_model_id,
-    save_agy_orchestrator_settings_to, save_last_model_to,
+    ModelChoice, ModelPickerFocus, clear_agy_orchestrator_role_to, load_last_model_from,
+    load_session_model_from, resolve_orchestrator_model_id, save_agy_orchestrator_settings_to,
+    save_session_model_to,
 };
 use crate::app::run_command;
 use crate::app::send::{Open, Prompt, open_or_ask, send_or_hold};
@@ -430,22 +431,23 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             app.toggle_latest_thinking();
         }
         KeyCode::Char('1') if app.focus == Focus::Sidebar => {
-            app.sidebar_tab = SidebarTab::Thinking;
+            app.set_sidebar_tab(SidebarTab::Thinking);
         }
         KeyCode::Char('2') if app.focus == Focus::Sidebar => {
-            app.sidebar_tab = SidebarTab::Tools;
+            app.set_sidebar_tab(SidebarTab::Tools);
             app.sidebar_selected = 0;
         }
         KeyCode::Char('3') if app.focus == Focus::Sidebar => {
-            app.sidebar_tab = SidebarTab::Files;
+            app.set_sidebar_tab(SidebarTab::Files);
             app.sidebar_selected = 0;
         }
         KeyCode::Char('a') if app.focus == Focus::Sidebar => {
             app.show_activity = true;
-            app.activity_tab = match app.activity_tab {
+            let next = match app.activity_tab {
                 ActivityTab::Activity => ActivityTab::Agents,
                 ActivityTab::Agents => ActivityTab::Activity,
             };
+            app.set_activity_tab(next);
         }
         KeyCode::Char('m') => {
             app.open_model_picker("");
@@ -466,11 +468,12 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             app.toggle_glass();
         }
         KeyCode::Right | KeyCode::Char('l') if app.focus == Focus::Sidebar => {
-            app.sidebar_tab = match app.sidebar_tab {
+            let next = match app.sidebar_tab {
                 SidebarTab::Thinking => SidebarTab::Tools,
                 SidebarTab::Tools => SidebarTab::Files,
                 SidebarTab::Files => SidebarTab::Thinking,
             };
+            app.set_sidebar_tab(next);
             app.sidebar_selected = 0;
             app.sidebar_scroll = 0;
         }
@@ -1235,10 +1238,44 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
                 let forward = key.code == KeyCode::Right;
                 let (cfg, all) = (&mut app.orch_config, &app.model_families);
                 match app.model_picker_focus {
-                    ModelPickerFocus::PlannerModel => cfg.planner.step_family(all, forward),
-                    ModelPickerFocus::PlannerEffort => cfg.planner.step_effort(all, forward),
-                    ModelPickerFocus::ExecutorModel => cfg.executor.step_family(all, forward),
-                    ModelPickerFocus::ExecutorEffort => cfg.executor.step_effort(all, forward),
+                    ModelPickerFocus::PlannerModel => {
+                        cfg.planner.step_family(all, forward);
+                        if !cfg.planner.family.is_empty() {
+                            app.orch_cleared_planner = false;
+                        }
+                    }
+                    ModelPickerFocus::PlannerEffort => {
+                        cfg.planner.step_effort(all, forward);
+                        if !cfg.planner.family.is_empty() {
+                            app.orch_cleared_planner = false;
+                        }
+                    }
+                    ModelPickerFocus::ExecutorModel => {
+                        cfg.executor.step_family(all, forward);
+                        if !cfg.executor.family.is_empty() {
+                            app.orch_cleared_executor = false;
+                        }
+                    }
+                    ModelPickerFocus::ExecutorEffort => {
+                        cfg.executor.step_effort(all, forward);
+                        if !cfg.executor.family.is_empty() {
+                            app.orch_cleared_executor = false;
+                        }
+                    }
+                    ModelPickerFocus::List => {}
+                }
+                return;
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                match app.model_picker_focus {
+                    ModelPickerFocus::PlannerModel | ModelPickerFocus::PlannerEffort => {
+                        app.orch_config.planner = ModelChoice::default();
+                        app.orch_cleared_planner = true;
+                    }
+                    ModelPickerFocus::ExecutorModel | ModelPickerFocus::ExecutorEffort => {
+                        app.orch_config.executor = ModelChoice::default();
+                        app.orch_cleared_executor = true;
+                    }
                     ModelPickerFocus::List => {}
                 }
                 return;
@@ -1323,12 +1360,28 @@ async fn handle_model_picker_key(app: &mut AppState, backend: &Arc<dyn AcpBacken
                     let id = resolve_orchestrator_model_id(&fam, &app.orch_config.planner.family);
                     let variant = fam.variants.iter().find(|v| v.model_id == id);
                     let name = variant.map_or_else(|| fam.name.clone(), |v| v.full_name.clone());
-                    if let Some(path) = &app.orch_settings_path
-                        && let Err(e) = save_agy_orchestrator_settings_to(path, &app.orch_config)
-                    {
-                        app.set_toast(format!("Not saved: {e}"));
-                        return;
+                    if let Some(path) = &app.orch_settings_path {
+                        if let Err(e) = save_agy_orchestrator_settings_to(path, &app.orch_config) {
+                            app.set_toast(format!("Not saved: {e}"));
+                            return;
+                        }
+                        if app.orch_cleared_planner
+                            && app.orch_config.planner.family.is_empty()
+                            && let Err(e) = clear_agy_orchestrator_role_to(path, "planner")
+                        {
+                            app.set_toast(format!("Not saved: {e}"));
+                            return;
+                        }
+                        if app.orch_cleared_executor
+                            && app.orch_config.executor.family.is_empty()
+                            && let Err(e) = clear_agy_orchestrator_role_to(path, "executor")
+                        {
+                            app.set_toast(format!("Not saved: {e}"));
+                            return;
+                        }
                     }
+                    app.orch_cleared_planner = false;
+                    app.orch_cleared_executor = false;
                     (id, name)
                 } else {
                     let at = app.model_picker_variants.get(fi).copied().unwrap_or(0);
@@ -1362,7 +1415,13 @@ async fn choose_model(app: &mut AppState, backend: &Arc<dyn AcpBackend>, id: Str
     app.current_model_id = Some(id.clone());
     app.set_toast(format!("Model: {name}"));
     let (last, settings) = (&app.last_model_path, &app.orch_settings_path);
-    if let Err(e) = save_last_model_to(last.as_deref(), settings.as_deref(), &id, &name) {
+    if let Err(e) = save_session_model_to(
+        last.as_deref(),
+        settings.as_deref(),
+        app.session_id.as_deref(),
+        &id,
+        &name,
+    ) {
         app.set_toast(format!("Model: {name} · not saved for next time: {e}"));
     }
 }
@@ -1408,8 +1467,24 @@ async fn handle_confirm_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, k
         KeyCode::Char('s') if can_send => {
             app.modal = ActiveModal::None;
             if let Some(text) = app.confirm.take().and_then(|c| c.text) {
+                let images = std::mem::take(&mut app.composer.images);
+                if !text.trim().is_empty()
+                    && app.composer.history.last().map(String::as_str) != Some(text.as_str())
+                {
+                    app.composer.history.push(text.clone());
+                }
                 clear_composer_text(app);
-                send_or_hold(app, backend, text.into()).await;
+                app.sync_draft_images();
+                send_or_hold(
+                    app,
+                    backend,
+                    Prompt {
+                        text,
+                        images,
+                        model: None,
+                    },
+                )
+                .await;
             }
         }
         KeyCode::Enter | KeyCode::Esc | KeyCode::Char('n' | 'q') => {
@@ -1723,32 +1798,32 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
             }
             if let Some(&(tab, _)) = app.sidebar_tab_rects.iter().find(|(_, r)| hit(*r)) {
                 app.focus = Focus::Sidebar;
-                app.sidebar_tab = tab;
+                app.set_sidebar_tab(tab);
                 app.sidebar_selected = 0;
                 app.sidebar_scroll = 0;
                 return;
             }
             if let Some(&(file_idx, _)) = app.sidebar_file_rects.iter().find(|(_, r)| hit(*r)) {
                 app.focus = Focus::Sidebar;
-                app.sidebar_tab = SidebarTab::Files;
+                app.set_sidebar_tab(SidebarTab::Files);
                 app.sidebar_selected = file_idx;
                 open_diff_inspector(app);
                 return;
             }
             if app.sidebar_diff_hint_rect.is_some_and(hit) {
                 app.focus = Focus::Sidebar;
-                app.sidebar_tab = SidebarTab::Files;
+                app.set_sidebar_tab(SidebarTab::Files);
                 open_diff_inspector(app);
                 return;
             }
             if let Some(&(tool_idx, _)) = app.sidebar_tool_rects.iter().find(|(_, r)| hit(*r)) {
                 app.focus = Focus::Sidebar;
-                app.sidebar_tab = SidebarTab::Tools;
+                app.set_sidebar_tab(SidebarTab::Tools);
                 app.sidebar_selected = tool_idx;
                 return;
             }
             if let Some(&(tab, _)) = app.activity_tab_rects.iter().find(|(_, r)| hit(*r)) {
-                app.activity_tab = tab;
+                app.set_activity_tab(tab);
                 return;
             }
             app.selection = Some(TextSelection {
@@ -1996,16 +2071,12 @@ fn handle_image_preview_key(app: &mut AppState, key: KeyEvent) {
     }
 }
 
-/// Use the model of this run, or the one that was chosen last.
-pub async fn restore_last_model(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
-    let last = || {
-        load_last_model_from(
-            app.last_model_path.as_deref(),
-            app.orch_settings_path.as_deref(),
-            &app.models,
-        )
-    };
-    let Some(saved_id) = app.start_model.clone().or_else(last) else {
+async fn apply_saved_model(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    saved_id: Option<String>,
+) {
+    let Some(saved_id) = saved_id else {
         return;
     };
     if app.current_model_id.as_deref() == Some(saved_id.as_str()) {
@@ -2016,6 +2087,32 @@ pub async fn restore_last_model(app: &mut AppState, backend: &Arc<dyn AcpBackend
     {
         app.current_model_id = Some(saved_id);
     }
+}
+
+/// Use the model of this run, or the one that was chosen last.
+pub async fn restore_last_model(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+    let saved_id = app.start_model.clone().or_else(|| {
+        load_last_model_from(
+            app.last_model_path.as_deref(),
+            app.orch_settings_path.as_deref(),
+            &app.models,
+        )
+    });
+    apply_saved_model(app, backend, saved_id).await;
+}
+
+/// Restore the resumed session's remembered model (or the global last model if unrecorded).
+pub async fn restore_session_model(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+    let saved_id = app.start_model.clone().or_else(|| {
+        let sid = app.session_id.as_deref().unwrap_or("");
+        load_session_model_from(
+            app.last_model_path.as_deref(),
+            app.orch_settings_path.as_deref(),
+            sid,
+            &app.models,
+        )
+    });
+    apply_saved_model(app, backend, saved_id).await;
 }
 
 pub(super) fn open_usage_modal(app: &mut AppState) {

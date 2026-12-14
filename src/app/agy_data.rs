@@ -31,11 +31,16 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 fn parse_rfc3339_utc_secs(iso: &str) -> Option<i64> {
     let s = iso.trim();
-    if s.len() < 19 || s.starts_with("1970-01-01") {
+    if !s.is_ascii() || s.len() < 19 || s.starts_with("1970-01-01") {
         return None;
     }
     let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let y: i64 = s[0..4].parse().ok()?;
@@ -44,8 +49,41 @@ fn parse_rfc3339_utc_secs(iso: &str) -> Option<i64> {
     let hh: i64 = s[11..13].parse().ok()?;
     let mm: i64 = s[14..16].parse().ok()?;
     let ss: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=60).contains(&ss)
+    {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+        rest = &frac[digits..];
+    }
+    let offset = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let sign = rest.chars().next().filter(|c| *c == '+' || *c == '-')?;
+        let tz = &rest[1..];
+        let (zh, zm) = if let Some((h, m)) = tz.split_once(':') {
+            (h, m)
+        } else if tz.len() == 4 {
+            (&tz[..2], &tz[2..4])
+        } else {
+            return None;
+        };
+        let th: i64 = zh.parse().ok()?;
+        let tm: i64 = zm.parse().ok()?;
+        if !(0..=23).contains(&th) || !(0..=59).contains(&tm) {
+            return None;
+        }
+        let secs = th * 3_600 + tm * 60;
+        if sign == '-' { -secs } else { secs }
+    };
     let days = days_from_civil(y, m, d);
-    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss - offset)
 }
 
 pub fn format_reset_countdown(reset_time: &str, description: &str) -> String {
@@ -339,9 +377,12 @@ pub async fn agy_version() -> String {
 
 /// Ask the agy that is already running, which takes a fraction of a second. `agy usage` starts
 /// another agy and takes seconds, so it is only for an agy without this call.
-pub async fn fetch_agy_usage(server: Option<Arc<AgyApi>>) -> Result<UsageData, String> {
+pub async fn fetch_agy_usage(
+    server: Option<Arc<AgyApi>>,
+    force: bool,
+) -> Result<UsageData, String> {
     if let Some(server) = server {
-        let request = serde_json::json!({ "forceRefresh": true });
+        let request = serde_json::json!({ "forceRefresh": force });
         if let Ok(answer) = server.call("RetrieveUserQuotaSummary", &request).await
             && let Some(data) = parse_usage(&answer["response"])
             && !data.groups.is_empty()
@@ -759,5 +800,18 @@ mod tests {
         clear_cached_usage(Some(&path));
         assert!(load_cached_usage(Some(&path)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_rfc3339_handles_offsets_and_never_panics_on_non_ascii() {
+        let z = parse_rfc3339_utc_secs("2026-12-03T07:00:00Z").unwrap();
+        assert_eq!(
+            parse_rfc3339_utc_secs("2026-12-03T15:00:00.123456+08:00"),
+            Some(z)
+        );
+        assert_eq!(parse_rfc3339_utc_secs("2026-12-03T02:00:00-05:00"), Some(z));
+        assert_eq!(parse_rfc3339_utc_secs("2026-12-03Tééééééééé"), None);
+        assert_eq!(parse_rfc3339_utc_secs("abcd-ef-ghTij:kl:mnZ"), None);
+        assert_eq!(parse_rfc3339_utc_secs("2026-99-03T07:00:00Z"), None);
     }
 }

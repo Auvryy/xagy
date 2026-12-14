@@ -1558,9 +1558,13 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             .max(1),
         _ => 1,
     };
+    let show_token_detail = app.total_cached_read_tokens > 0
+        || app.total_cached_write_tokens > 0
+        || app.total_thought_tokens > 0;
+    let extra_tok_rows = usize::from(show_token_detail);
     let box_w = area.width.saturating_sub(2).clamp(56, 84).min(area.width);
     let max_box_h = area.height.saturating_sub(2).min(area.height);
-    let desired_h = (content_rows + 10).min(u16::MAX as usize) as u16;
+    let desired_h = (content_rows + 10 + extra_tok_rows).min(u16::MAX as usize) as u16;
     let box_h = desired_h.min(max_box_h);
     if box_w < 12 || box_h < 6 {
         return;
@@ -1574,7 +1578,7 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     frame.render_widget(Clear, popup);
 
     let mw = popup.width.saturating_sub(4);
-    let header_h: u16 = 6; // Session header (3 lines) + divider (1) + Account hdr (1) + spacer (1)
+    let header_h: u16 = 6 + extra_tok_rows as u16; // Session header + divider + Account hdr + spacer
     let quota_y = popup.y + 2 + header_h;
     let bottom_pad = u16::from(box_h >= 11);
     let max_y = popup.y + popup.height.saturating_sub(1 + bottom_pad);
@@ -1677,7 +1681,15 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     draw_cinema_modal_box(popup, buf, title, &p);
 
     let mut y = popup.y + 2;
-    let total_tok = app.total_input_tokens + app.total_output_tokens;
+    let total_tok = if app.total_tokens > 0 {
+        app.total_tokens
+    } else {
+        app.total_input_tokens
+            .saturating_add(app.total_cached_read_tokens)
+            .saturating_add(app.total_cached_write_tokens)
+            .saturating_add(app.total_thought_tokens)
+            .saturating_add(app.total_output_tokens)
+    };
     if y < max_y {
         put_str(
             buf,
@@ -1706,6 +1718,40 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
         );
     }
     y += 1;
+    if show_token_detail {
+        if y < max_y {
+            let mut parts = Vec::new();
+            let prompt_total = app
+                .total_input_tokens
+                .saturating_add(app.total_cached_read_tokens);
+            if app.total_cached_read_tokens > 0 || app.total_cached_write_tokens > 0 {
+                if prompt_total > 0 {
+                    let hit = app.total_cached_read_tokens as f64 / prompt_total as f64 * 100.0;
+                    parts.push(format!(
+                        "Cached: {} ({hit:.0}% hit)",
+                        app.total_cached_read_tokens
+                    ));
+                } else {
+                    parts.push(format!("Cached: {}", app.total_cached_read_tokens));
+                }
+            }
+            if app.total_cached_write_tokens > 0 {
+                parts.push(format!("Cache write: {}", app.total_cached_write_tokens));
+            }
+            if app.total_thought_tokens > 0 {
+                parts.push(format!("Thought: {}", app.total_thought_tokens));
+            }
+            put_str(
+                buf,
+                popup.x + 2,
+                y,
+                &parts.join("  "),
+                Style::default().fg(p.fg_secondary).bg(scrim),
+                mw,
+            );
+        }
+        y += 1;
+    }
 
     let ctx_frac = if app.context_size > 0 {
         (app.context_used as f64 / app.context_size as f64).clamp(0.0, 1.0)

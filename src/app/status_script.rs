@@ -65,7 +65,7 @@ impl Place {
 /// What the commands get on stdin.
 fn facts(app: &AppState) -> Value {
     let (used, size) = (app.context_used, app.context_size);
-    let percent = used as f64 * 100.0 / size.max(1) as f64;
+    let percent = (used as f64 * 100.0 / size.max(1) as f64).clamp(0.0, 100.0);
     let mut facts = json!({
         "product": "xagy",
         "version": env!("CARGO_PKG_VERSION"),
@@ -81,9 +81,11 @@ fn facts(app: &AppState) -> Value {
         "context_window": {
             "total_input_tokens": app.total_input_tokens,
             "total_output_tokens": app.total_output_tokens,
+            "total_cached_read_tokens": app.total_cached_read_tokens,
+            "total_thought_tokens": app.total_thought_tokens,
             "context_window_size": size,
             "used_percentage": percent,
-            "remaining_percentage": 100.0 - percent,
+            "remaining_percentage": (100.0 - percent).max(0.0),
         },
         "agent_state": if app.streaming { "working" } else { "idle" },
         "cycle_mode": app.current_mode_id,
