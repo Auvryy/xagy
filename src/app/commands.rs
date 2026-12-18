@@ -63,7 +63,7 @@ pub const COMMANDS: &[LocalCommand] = &[
     cmd(
         "fork",
         &["branch"],
-        "Continue in a copy of this conversation",
+        "Copy this conversation (/fork pick or /fork <n> for earlier turns)",
         Native,
     ),
     cmd(
@@ -73,6 +73,12 @@ pub const COMMANDS: &[LocalCommand] = &[
         NeedsText,
     ),
     cmd("add-dir", &[], "Add a folder to the workspace", NeedsText),
+    cmd(
+        "attach",
+        &[],
+        "Attach an image, audio, video or PDF file",
+        NeedsText,
+    ),
     cmd(
         "copy",
         &[],

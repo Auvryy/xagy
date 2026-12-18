@@ -9,7 +9,6 @@ use crate::acp::protocol::is_sign_in_error;
 use crate::app::actions::{
     open_diff_inspector, open_help, open_session_switcher, open_usage_modal, restore_last_model,
 };
-use crate::app::agy_data::{delete_in_background, run_agy};
 use crate::app::commands::{CommandKind, LocalCommand, closest, split_args};
 use crate::app::files::full_path;
 use crate::app::send::{Open, Prompt, job_or_ask, open_or_ask, send_or_hold, split_model};
@@ -21,7 +20,13 @@ use crate::app::tools::{
     Tool, artifacts, code_search, credits, feedback, hooks, keybindings, permissions, projects,
     remote, rename, rewind, settings, status_items, tasks, voice,
 };
-use crate::ui::clipboard::copy_to_clipboard;
+use crate::app::{
+    agy_data::{delete_in_background, run_agy},
+    keymap,
+};
+use crate::ui::clipboard::{
+    classify_media_extension, copy_to_clipboard, load_image_from_path, load_media_attachment,
+};
 
 pub async fn execute(
     app: &mut AppState,
@@ -68,10 +73,12 @@ pub async fn execute(
         "model" => match split_model(app, arg) {
             Some((model, text)) => {
                 let images = std::mem::take(&mut app.composer.images);
+                let media = std::mem::take(&mut app.composer.media);
                 app.sync_draft_images();
                 let prompt = Prompt {
                     text,
                     images,
+                    media,
                     model: Some(model),
                 };
                 send_or_hold(app, backend, prompt).await;
@@ -81,9 +88,10 @@ pub async fn execute(
         "effort" => set_effort(app, backend, arg).await,
         "mode" => open_mode(app, backend, arg).await,
         "new" => open_or_ask(app, backend, Open::New).await,
-        "fork" => fork(app, backend).await,
+        "fork" => fork(app, backend, arg).await,
         "btw" => btw(app, backend, arg).await,
         "add-dir" => add_dir(app, backend, arg).await,
+        "attach" => attach_file(app, arg),
         "copy" => copy_answer(app, arg),
         "diff" => show_diff(app),
         "context" => show_context(app),
@@ -323,7 +331,7 @@ pub async fn apply_effort(
     }
 }
 
-async fn fork(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
+async fn fork(app: &mut AppState, backend: &Arc<dyn AcpBackend>, arg: &str) {
     let Some(sid) = app.session_id.clone() else {
         return;
     };
@@ -335,16 +343,99 @@ async fn fork(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         app.set_toast("Nothing to fork yet");
         return;
     }
+    let arg = arg.trim();
+    if arg.is_empty() {
+        let model = app.current_model_id.clone();
+        let mode = app.current_mode_id.clone();
+        match backend.fork_session(&sid, &app.cwd).await {
+            Ok(init) => {
+                // A fork keeps the history on screen but starts with agy's default model and mode
+                app.apply_session_init(init, false);
+                app.restore_choices(backend, model, mode).await;
+                app.turns.push(Turn::Notice(
+                    "You are in a copy now. The original is in /resume.".to_string(),
+                ));
+                app.render_dirty = true;
+            }
+            Err(e) => report_error(app, "Fork failed", &e),
+        }
+        return;
+    }
+
+    let turns = app.forkable_turns();
+    if turns.is_empty() {
+        app.set_toast("agy did not report turn IDs for this conversation yet");
+        return;
+    }
+    if arg.eq_ignore_ascii_case("pick") || arg.eq_ignore_ascii_case("list") {
+        let mut panel = crate::app::panel::Panel::new(Tool::Fork, "Fork after a turn")
+            .button("Enter fork", crate::app::tools::ENTER)
+            .button("Esc close", crate::app::tools::ESC);
+        panel.rows = turns
+            .iter()
+            .enumerate()
+            .map(|(i, (_, _, preview))| {
+                crate::app::panel::Row::new(i.to_string(), preview.clone())
+                    .mark(&(i + 1).to_string())
+            })
+            .collect();
+        app.tools.fork_turns = turns;
+        app.show_panel(panel);
+        if let Some(p) = app.panel.as_mut() {
+            p.step(isize::MAX);
+        }
+        return;
+    }
+    let Ok(n) = arg.parse::<usize>() else {
+        app.set_toast("Use /fork, /fork pick, or /fork <turn-number>");
+        return;
+    };
+    let Some((turn_idx, message_id, _)) = n.checked_sub(1).and_then(|i| turns.get(i)).cloned()
+    else {
+        app.set_toast(format!("Choose a turn from 1 to {}", turns.len()));
+        return;
+    };
+    fork_at_turn(app, backend, turn_idx, &message_id, n).await;
+}
+
+pub async fn fork_at_selected(app: &mut AppState, backend: &Arc<dyn AcpBackend>, idx: usize) {
+    let Some((turn_idx, message_id, _)) = app.tools.fork_turns.get(idx).cloned() else {
+        return;
+    };
+    fork_at_turn(app, backend, turn_idx, &message_id, idx + 1).await;
+}
+
+async fn fork_at_turn(
+    app: &mut AppState,
+    backend: &Arc<dyn AcpBackend>,
+    turn_idx: usize,
+    message_id: &str,
+    display_num: usize,
+) {
+    let Some(sid) = app.session_id.clone() else {
+        return;
+    };
     let model = app.current_model_id.clone();
     let mode = app.current_mode_id.clone();
-    match backend.fork_session(&sid, &app.cwd).await {
+    match backend
+        .fork_session_at(&sid, &app.cwd, Some(message_id))
+        .await
+    {
         Ok(init) => {
-            // A fork keeps the history on screen but starts with agy's default model and mode
             app.apply_session_init(init, false);
+            app.turns.truncate(turn_idx + 1);
+            app.thinking_rows.retain(|k, _| *k <= turn_idx);
+            app.chat_image_offsets.retain(|k, _| *k <= turn_idx);
+            app.prompt_count = app
+                .turns
+                .iter()
+                .filter(|t| matches!(t, Turn::User { .. }))
+                .count();
             app.restore_choices(backend, model, mode).await;
-            app.turns.push(Turn::Notice(
-                "You are in a copy now. The original is in /resume.".to_string(),
-            ));
+            app.turns.push(Turn::Notice(format!(
+                "Forked after turn #{display_num}. The original is in /resume."
+            )));
+            app.conv_follow_tail = true;
             app.render_dirty = true;
         }
         Err(e) => report_error(app, "Fork failed", &e),
@@ -414,6 +505,57 @@ fn expand_path(cwd: &str, arg: &str) -> PathBuf {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from(arg));
     }
     Path::new(cwd).join(arg)
+}
+
+fn attach_file(app: &mut AppState, arg: &str) {
+    let trimmed = arg.trim().trim_matches(['"', '\'']);
+    let path = if trimmed.starts_with("file://") {
+        crate::app::tools::path_of_uri(trimmed)
+    } else {
+        expand_path(&app.shell_cwd, trimmed)
+    };
+    if !path.is_file() {
+        app.set_toast(format!("File not found: {}", path.display()));
+        return;
+    }
+    if classify_media_extension(&path).is_some() {
+        let next_id = app.composer.next_media_id;
+        match load_media_attachment(next_id, &path) {
+            Ok(att) => {
+                app.composer.next_media_id += 1;
+                let msg = keymap::with_current_keys(
+                    &app.config.keys,
+                    &format!(
+                        "Attached {} {} ({}) · Alt+X remove",
+                        att.kind.badge(),
+                        att.name,
+                        att.size_label()
+                    ),
+                );
+                app.composer.media.push(att);
+                app.set_toast(msg);
+            }
+            Err(e) => app.set_toast(e),
+        }
+        return;
+    }
+    let next_id = app.composer.next_image_id;
+    match load_image_from_path(next_id, &path) {
+        Ok(img) => {
+            app.composer.next_image_id += 1;
+            let msg = keymap::with_current_keys(
+                &app.config.keys,
+                &format!(
+                    "Attached Img #{} ({}×{}) · Alt+P zoom · Alt+X remove",
+                    img.id, img.width, img.height
+                ),
+            );
+            app.composer.images.push(img);
+            app.sync_draft_images();
+            app.set_toast(msg);
+        }
+        Err(e) => app.set_toast(e),
+    }
 }
 
 async fn add_dir(app: &mut AppState, backend: &Arc<dyn AcpBackend>, arg: &str) {
@@ -507,7 +649,7 @@ fn show_diff(app: &mut AppState) {
 
 fn show_context(app: &mut AppState) {
     let size = app.context_size;
-    let percent = app.context_used as f64 / size.max(1) as f64 * 100.0;
+    let percent = crate::app::status::context_used_percent(app.context_used, size);
     let filled = ((percent / 100.0 * 40.0).round() as usize).min(40);
     let mut lines = if size == 0 {
         vec!["agy tells the size after the first answer.".to_string()]

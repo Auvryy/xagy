@@ -11,6 +11,156 @@ use ratatui::layout::Rect;
 
 pub const OVERFLOW_TILE_PX_W: u32 = 320;
 pub const OVERFLOW_TILE_PX_H: u32 = 160;
+pub const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Audio,
+    Video,
+    Pdf,
+}
+
+impl MediaKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Audio => "AUDIO",
+            Self::Video => "VIDEO",
+            Self::Pdf => "PDF",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaAttachment {
+    pub id: usize,
+    pub kind: MediaKind,
+    pub name: String,
+    pub mime_type: String,
+    pub uri: String,
+    pub bytes: Vec<u8>,
+}
+
+impl MediaAttachment {
+    pub fn size_label(&self) -> String {
+        let len = self.bytes.len();
+        if len < 1024 {
+            format!("{len} B")
+        } else if len < 1024 * 1024 {
+            format!("{:.0} KB", len as f64 / 1024.0)
+        } else {
+            format!("{:.1} MB", len as f64 / (1024.0 * 1024.0))
+        }
+    }
+}
+
+pub fn classify_media_extension(path: &Path) -> Option<(MediaKind, &'static str)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "wav" => Some((MediaKind::Audio, "audio/wav")),
+        "mp3" => Some((MediaKind::Audio, "audio/mpeg")),
+        "ogg" => Some((MediaKind::Audio, "audio/ogg")),
+        "flac" => Some((MediaKind::Audio, "audio/flac")),
+        "m4a" => Some((MediaKind::Audio, "audio/mp4")),
+        "aac" => Some((MediaKind::Audio, "audio/aac")),
+        "opus" => Some((MediaKind::Audio, "audio/opus")),
+        "weba" => Some((MediaKind::Audio, "audio/webm")),
+        "mp4" => Some((MediaKind::Video, "video/mp4")),
+        "mov" => Some((MediaKind::Video, "video/quicktime")),
+        "webm" => Some((MediaKind::Video, "video/webm")),
+        "mkv" => Some((MediaKind::Video, "video/x-matroska")),
+        "avi" => Some((MediaKind::Video, "video/x-msvideo")),
+        "m4v" => Some((MediaKind::Video, "video/x-m4v")),
+        "pdf" => Some((MediaKind::Pdf, "application/pdf")),
+        _ => None,
+    }
+}
+
+pub fn load_media_attachment(id: usize, path: &Path) -> Result<MediaAttachment, String> {
+    let Some((kind, mime_type)) = classify_media_extension(path) else {
+        return Err(format!(
+            "Unsupported media extension: {}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+        ));
+    };
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Not a file: {}", path.display()));
+    }
+    if meta.len() > MAX_MEDIA_BYTES as u64 {
+        return Err(format!(
+            "{} is too large ({:.1} MB > 20 MB limit)",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("File"),
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if bytes.len() > MAX_MEDIA_BYTES {
+        return Err("Attachment exceeds 20 MB limit".to_string());
+    }
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let uri = crate::app::tools::uri_of_path(&canon.to_string_lossy());
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    Ok(MediaAttachment {
+        id,
+        kind,
+        name,
+        mime_type: mime_type.to_string(),
+        uri,
+        bytes,
+    })
+}
+
+pub fn load_image_from_path(id: usize, path: &Path) -> Result<ImageAttachment, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Not a file: {}", path.display()));
+    }
+    if meta.len() > MAX_MEDIA_BYTES as u64 {
+        return Err(format!(
+            "{} is too large ({:.1} MB > 20 MB limit)",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("Image"),
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let mime_hint = path.extension().and_then(|e| e.to_str()).and_then(|ext| {
+        match ext.to_ascii_lowercase().as_str() {
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "webp" => Some("image/webp"),
+            "gif" => Some("image/gif"),
+            "bmp" => Some("image/bmp"),
+            _ => None,
+        }
+    });
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    decode_image_attachment(id, bytes, mime_hint).map_err(|_| {
+        format!(
+            "Unsupported attachment format for {} (supports images, audio, video, or PDF)",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+        )
+    })
+}
+
+pub fn read_clipboard_media(id: usize) -> Option<Result<MediaAttachment, String>> {
+    let txt = read_clipboard_text()?;
+    let trimmed = txt.trim().trim_matches(['"', '\'']);
+    let p = if trimmed.starts_with("file://") {
+        crate::app::tools::path_of_uri(trimmed)
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    if p.is_file() && classify_media_extension(&p).is_some() {
+        Some(load_media_attachment(id, &p))
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ImageAttachment {
@@ -458,9 +608,12 @@ pub fn read_clipboard_image(next_id: usize) -> Result<ImageAttachment, String> {
 
     // 3. Fallback: clipboard holds a file path or file:// URI pointing to an image file
     if let Some(txt) = read_clipboard_text() {
-        let trimmed = txt.trim();
-        let candidate = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-        let p = Path::new(candidate);
+        let trimmed = txt.trim().trim_matches(['"', '\'']);
+        let p = if trimmed.starts_with("file://") {
+            crate::app::tools::path_of_uri(trimmed)
+        } else {
+            Path::new(trimmed).to_path_buf()
+        };
         if p.is_file()
             && let Some(ext) = p.extension().and_then(|e| e.to_str())
         {
@@ -474,7 +627,7 @@ pub fn read_clipboard_image(next_id: usize) -> Result<ImageAttachment, String> {
                 _ => None,
             };
             if let Some(m) = mime
-                && let Ok(bytes) = std::fs::read(p)
+                && let Ok(bytes) = std::fs::read(&p)
             {
                 return decode_image_attachment(next_id, bytes, Some(m));
             }
@@ -643,5 +796,56 @@ mod tests {
         let up_img = image::load_from_memory(&uploaded).unwrap();
         assert!(up_img.width() <= 1920 && up_img.height() <= 1920);
         assert!(uploaded.len() < orig_len);
+    }
+
+    #[test]
+    fn classifies_and_loads_media_attachments_with_size_limit() {
+        assert_eq!(
+            classify_media_extension(Path::new("/tmp/doc.PDF")),
+            Some((MediaKind::Pdf, "application/pdf"))
+        );
+        assert_eq!(
+            classify_media_extension(Path::new("/tmp/voice.mp3")),
+            Some((MediaKind::Audio, "audio/mpeg"))
+        );
+        assert_eq!(
+            classify_media_extension(Path::new("/tmp/clip.MP4")),
+            Some((MediaKind::Video, "video/mp4"))
+        );
+        assert_eq!(classify_media_extension(Path::new("/tmp/notes.txt")), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "xagy_media_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("spec.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4\nhello\n").unwrap();
+        let att = load_media_attachment(1, &pdf_path).unwrap();
+        assert_eq!(att.kind, MediaKind::Pdf);
+        assert_eq!(att.kind.badge(), "PDF");
+        assert_eq!(att.mime_type, "application/pdf");
+        assert_eq!(att.name, "spec.pdf");
+        assert!(att.uri.starts_with("file:///"));
+        assert!(att.uri.ends_with("spec.pdf"));
+
+        let txt_path = dir.join("plain.txt");
+        std::fs::write(&txt_path, b"not media").unwrap();
+        assert!(load_media_attachment(2, &txt_path).is_err());
+
+        let big_path = dir.join("huge.wav");
+        let f = std::fs::File::create(&big_path).unwrap();
+        f.set_len(MAX_MEDIA_BYTES as u64 + 1).unwrap();
+        assert!(
+            load_media_attachment(3, &big_path)
+                .unwrap_err()
+                .contains("20 MB")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

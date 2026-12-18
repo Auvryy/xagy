@@ -1548,46 +1548,22 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let err_bar = p.bright_error();
     let empty_bar = p.bar_empty();
 
-    let content_rows = match &app.usage_data {
-        Some(data) if !data.groups.is_empty() => data
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(gi, g)| usize::from(gi > 0) + 1 + g.buckets.len() * 3)
-            .sum::<usize>()
-            .max(1),
-        _ => 1,
-    };
     let show_token_detail = app.total_cached_read_tokens > 0
         || app.total_cached_write_tokens > 0
         || app.total_thought_tokens > 0;
     let extra_tok_rows = usize::from(show_token_detail);
     let box_w = area.width.saturating_sub(2).clamp(56, 84).min(area.width);
     let max_box_h = area.height.saturating_sub(2).min(area.height);
-    let desired_h = (content_rows + 10 + extra_tok_rows).min(u16::MAX as usize) as u16;
-    let box_h = desired_h.min(max_box_h);
-    if box_w < 12 || box_h < 6 {
+    if box_w < 12 || max_box_h < 6 {
         return;
     }
-    let popup = Rect {
-        x: area.x + area.width.saturating_sub(box_w) / 2,
-        y: area.y + area.height.saturating_sub(box_h) / 2,
-        width: box_w,
-        height: box_h,
-    };
-    frame.render_widget(Clear, popup);
 
-    let mw = popup.width.saturating_sub(4);
-    let header_h: u16 = 6 + extra_tok_rows as u16; // Session header + divider + Account hdr + spacer
-    let quota_y = popup.y + 2 + header_h;
-    let bottom_pad = u16::from(box_h >= 11);
-    let max_y = popup.y + popup.height.saturating_sub(1 + bottom_pad);
-    let quota_view_h = max_y.saturating_sub(quota_y) as usize;
-    let scrolling = quota_view_h > 0 && content_rows > quota_view_h;
-    let row_w = if scrolling { mw.saturating_sub(2) } else { mw };
-
-    let mut quota_lines: Vec<Vec<(String, Style)>> = Vec::new();
-    if let Some(data) = &app.usage_data {
+    let mw = box_w.saturating_sub(4);
+    let build_quota_lines = |row_w: u16| -> Vec<Vec<(String, Style)>> {
+        let mut quota_lines: Vec<Vec<(String, Style)>> = Vec::new();
+        let Some(data) = &app.usage_data else {
+            return quota_lines;
+        };
         // Reserve 12 fixed cols (`  [` + `] 100.00%`) so the bar fills all remaining width.
         let bar_w = (row_w as usize).saturating_sub(12).max(10);
         for (gi, group) in data.groups.iter().enumerate() {
@@ -1606,7 +1582,7 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
                 .strip_prefix("Models within this group:")
                 .unwrap_or(&group.description)
                 .trim();
-            if !desc.is_empty() {
+            if !desc.is_empty() && !group.buckets.is_empty() {
                 let left = (row_w as usize).saturating_sub(group.name.chars().count() + 2);
                 if left >= 10 {
                     grp_spans.push((
@@ -1617,54 +1593,119 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
             }
             quota_lines.push(grp_spans);
 
-            for b in &group.buckets {
-                let pct = (b.remaining_fraction * 100.0).clamp(0.0, 100.0);
-                let (bar_fg, sub_fg) = if pct <= 20.0 {
-                    (err_bar, p.error)
-                } else if pct <= 50.0 {
-                    (warn_bar, p.warning)
+            if group.buckets.is_empty() {
+                if !desc.is_empty() {
+                    for line in wrap_line(desc, (row_w as usize).saturating_sub(2)) {
+                        quota_lines.push(vec![(
+                            format!("  {line}"),
+                            Style::default().fg(p.fg_secondary).bg(scrim),
+                        )]);
+                    }
                 } else {
-                    (accent_bar, p.accent_primary)
-                };
-                let filled = ((b.remaining_fraction * bar_w as f64).round() as usize).min(bar_w);
-                let empty = bar_w.saturating_sub(filled);
+                    quota_lines.push(vec![(
+                        "  Quota info unavailable".to_string(),
+                        Style::default().fg(p.fg_dim).bg(scrim),
+                    )]);
+                }
+                continue;
+            }
 
+            for b in &group.buckets {
                 quota_lines.push(vec![(
                     format!("  {}", b.name),
                     Style::default().fg(p.fg_primary).bg(scrim),
                 )]);
-                quota_lines.push(vec![
-                    (
-                        "  [".to_string(),
-                        Style::default().fg(p.fg_secondary).bg(scrim),
-                    ),
-                    ("█".repeat(filled), Style::default().fg(bar_fg).bg(scrim)),
-                    ("░".repeat(empty), Style::default().fg(empty_bar).bg(scrim)),
-                    (
-                        format!("] {pct:.2}%"),
-                        Style::default().fg(p.fg_muted).bg(scrim),
-                    ),
-                ]);
                 let refresh = format_refresh_countdown(&b.reset_time, &b.description);
-                let sub_line = if !refresh.is_empty() {
-                    (
-                        format!("  {refresh}"),
-                        Style::default().fg(sub_fg).bg(scrim),
-                    )
-                } else if pct >= 99.995 {
-                    (
-                        "  Full quota available".to_string(),
-                        Style::default().fg(p.fg_muted).bg(scrim),
-                    )
-                } else {
-                    (
-                        "  Active rolling window".to_string(),
-                        Style::default().fg(p.fg_dim).bg(scrim),
-                    )
-                };
-                quota_lines.push(vec![sub_line]);
+                match (b.remaining_fraction, b.remaining_amount) {
+                    (Some(frac), _) => {
+                        let pct = (frac * 100.0).clamp(0.0, 100.0);
+                        let (bar_fg, sub_fg) = if pct <= 20.0 {
+                            (err_bar, p.error)
+                        } else if pct <= 50.0 {
+                            (warn_bar, p.warning)
+                        } else {
+                            (accent_bar, p.accent_primary)
+                        };
+                        let filled = ((frac * bar_w as f64).round() as usize).min(bar_w);
+                        let empty = bar_w.saturating_sub(filled);
+                        quota_lines.push(vec![
+                            (
+                                "  [".to_string(),
+                                Style::default().fg(p.fg_secondary).bg(scrim),
+                            ),
+                            ("█".repeat(filled), Style::default().fg(bar_fg).bg(scrim)),
+                            ("░".repeat(empty), Style::default().fg(empty_bar).bg(scrim)),
+                            (
+                                format!("] {pct:.2}%"),
+                                Style::default().fg(p.fg_muted).bg(scrim),
+                            ),
+                        ]);
+                        let sub_line = if !refresh.is_empty() {
+                            (
+                                format!("  {refresh}"),
+                                Style::default().fg(sub_fg).bg(scrim),
+                            )
+                        } else if pct >= 99.995 {
+                            (
+                                "  Full quota available".to_string(),
+                                Style::default().fg(p.fg_muted).bg(scrim),
+                            )
+                        } else {
+                            (
+                                "  Active rolling window".to_string(),
+                                Style::default().fg(p.fg_dim).bg(scrim),
+                            )
+                        };
+                        quota_lines.push(vec![sub_line]);
+                    }
+                    (None, Some(amount)) => {
+                        quota_lines.push(vec![(
+                            format!("  {amount} remaining"),
+                            Style::default().fg(p.fg_secondary).bg(scrim),
+                        )]);
+                        if !refresh.is_empty() {
+                            quota_lines.push(vec![(
+                                format!("  {refresh}"),
+                                Style::default().fg(p.accent_primary).bg(scrim),
+                            )]);
+                        }
+                    }
+                    (None, None) => {
+                        quota_lines.push(vec![(
+                            "  Quota info unavailable".to_string(),
+                            Style::default().fg(p.fg_dim).bg(scrim),
+                        )]);
+                    }
+                }
             }
         }
+        quota_lines
+    };
+
+    let mut quota_lines = build_quota_lines(mw);
+    let content_rows = quota_lines.len().max(1);
+    let desired_h = (content_rows + 10 + extra_tok_rows).min(u16::MAX as usize) as u16;
+    let box_h = desired_h.min(max_box_h);
+    if box_h < 6 {
+        return;
+    }
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(box_w) / 2,
+        y: area.y + area.height.saturating_sub(box_h) / 2,
+        width: box_w,
+        height: box_h,
+    };
+    frame.render_widget(Clear, popup);
+
+    let header_h: u16 = 6 + extra_tok_rows as u16; // Session header + divider + Account hdr + spacer
+    let quota_y = popup.y + 2 + header_h;
+    let bottom_pad = u16::from(box_h >= 11);
+    let max_y = popup.y + popup.height.saturating_sub(1 + bottom_pad);
+    let quota_view_h = max_y.saturating_sub(quota_y) as usize;
+    let scrolling = quota_view_h > 0 && content_rows > quota_view_h;
+    let row_w = if scrolling { mw.saturating_sub(2) } else { mw };
+    if scrolling {
+        quota_lines = build_quota_lines(row_w);
     }
 
     let total_quota_lines = quota_lines.len();

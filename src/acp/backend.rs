@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::acp::protocol::{
-    InitializeResult, PermissionDecision, PermissionRequest, PromptImage, PromptResult,
-    QuestionAnswer, QuestionRequest, SessionStateInit, SessionSummary, SessionUpdate,
+    InitializeResult, PermissionDecision, PermissionRequest, PromptAttachment, PromptImage,
+    PromptResult, QuestionAnswer, QuestionRequest, SessionStateInit, SessionSummary, SessionUpdate,
 };
 
 #[derive(Debug, Clone)]
@@ -68,6 +68,29 @@ pub trait AcpBackend: Send + Sync {
         images: &[PromptImage],
     ) -> Result<()>;
 
+    /// Send a prompt that may also carry audio or embedded media/PDF resources.
+    async fn start_prompt_with_attachments(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[PromptAttachment],
+    ) -> Result<()> {
+        let images: Vec<PromptImage> = attachments
+            .iter()
+            .filter_map(|a| match a {
+                PromptAttachment::Image {
+                    mime_type,
+                    data_base64,
+                } => Some(PromptImage {
+                    mime_type: mime_type.clone(),
+                    data_base64: data_base64.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        self.start_prompt(session_id, text, &images).await
+    }
+
     async fn cancel(&self, session_id: &str) -> Result<()>;
 
     async fn set_model(&self, session_id: &str, model_id: &str) -> Result<()>;
@@ -97,6 +120,19 @@ pub trait AcpBackend: Send + Sync {
     /// Copy a conversation into a new session.
     async fn fork_session(&self, _session_id: &str, _cwd: &str) -> Result<SessionStateInit> {
         bail!("this agent cannot fork conversations")
+    }
+
+    /// Copy a conversation into a new session, optionally branching after a specific agent `message_id`.
+    async fn fork_session_at(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        message_id: Option<&str>,
+    ) -> Result<SessionStateInit> {
+        match message_id.filter(|m| !m.is_empty()) {
+            None => self.fork_session(session_id, cwd).await,
+            Some(_) => bail!("this agent cannot fork at an earlier turn"),
+        }
     }
 
     /// Reopen a session without replaying its history.
@@ -157,6 +193,24 @@ impl AcpBackend for PendingAcpBackend {
         _text: &str,
         _images: &[PromptImage],
     ) -> Result<()> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn start_prompt_with_attachments(
+        &self,
+        _session_id: &str,
+        _text: &str,
+        _attachments: &[PromptAttachment],
+    ) -> Result<()> {
+        bail!("Starting agy… one moment")
+    }
+
+    async fn fork_session_at(
+        &self,
+        _session_id: &str,
+        _cwd: &str,
+        _message_id: Option<&str>,
+    ) -> Result<SessionStateInit> {
         bail!("Starting agy… one moment")
     }
 

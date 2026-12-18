@@ -21,7 +21,9 @@ use crate::app::tools::{keybindings, rename, settings, voice};
 use crate::app::vim::{self, VimAction, VimMode};
 use crate::app::{delete_sessions, keymap, panel, requests};
 use crate::config::{BackgroundPreset, BackgroundSpec, parse_background_spec};
-use crate::ui::clipboard::{copy_to_clipboard, read_clipboard_image, read_clipboard_text};
+use crate::ui::clipboard::{
+    copy_to_clipboard, read_clipboard_image, read_clipboard_media, read_clipboard_text,
+};
 use crate::ui::composer::move_row;
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
 
@@ -196,10 +198,20 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             }
             KeyCode::Char('x' | 'X') => {
                 if shift {
-                    if !app.composer.images.is_empty() {
+                    let had_images = !app.composer.images.is_empty();
+                    let had_media = !app.composer.media.is_empty();
+                    if had_images {
                         app.composer.images.clear();
                         app.sync_draft_images();
-                        app.set_toast("Cleared all attached images");
+                    }
+                    if had_media {
+                        app.composer.media.clear();
+                    }
+                    match (had_images, had_media) {
+                        (true, true) => app.set_toast("Cleared all attached files"),
+                        (true, false) => app.set_toast("Cleared all attached images"),
+                        (false, true) => app.set_toast("Cleared all attached media"),
+                        (false, false) => {}
                     }
                     if app.modal == ActiveModal::ImagePreview && app.preview_chat_image.is_none() {
                         app.modal = ActiveModal::None;
@@ -209,6 +221,8 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 } else if let Some(img) = app.composer.images.pop() {
                     app.sync_draft_images();
                     app.set_toast(format!("Removed Img #{}", img.id));
+                } else if let Some(m) = app.composer.media.pop() {
+                    app.set_toast(format!("Removed {} {}", m.kind.badge(), m.name));
                 }
                 return;
             }
@@ -793,13 +807,16 @@ async fn handle_composer_key(
     }
 
     let vim_mode = app.config.ui.vim_mode;
-    if key.code == KeyCode::Backspace
-        && !app.composer.has_text()
-        && let Some(img) = app.composer.images.pop()
-    {
-        app.sync_draft_images();
-        app.set_toast(format!("Removed Img #{}", img.id));
-        return;
+    if key.code == KeyCode::Backspace && !app.composer.has_text() {
+        if let Some(img) = app.composer.images.pop() {
+            app.sync_draft_images();
+            app.set_toast(format!("Removed Img #{}", img.id));
+            return;
+        }
+        if let Some(m) = app.composer.media.pop() {
+            app.set_toast(format!("Removed {} {}", m.kind.badge(), m.name));
+            return;
+        }
     }
     let before = (!vim_mode).then(|| vim::Snapshot::of(&app.composer));
     if editing::handle_key(&mut app.composer, key) {
@@ -944,7 +961,7 @@ fn refresh_composer_popups(app: &mut AppState) {
 async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     let raw = app.composer.text();
     let trimmed = raw.trim().to_string();
-    if trimmed.is_empty() && app.composer.images.is_empty() {
+    if trimmed.is_empty() && app.composer.images.is_empty() && app.composer.media.is_empty() {
         if app.agent_lost.is_some() {
             app.job = Some(Job::Reconnect);
         }
@@ -979,6 +996,7 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
         return;
     }
     let images = std::mem::take(&mut app.composer.images);
+    let media = std::mem::take(&mut app.composer.media);
     if !trimmed.is_empty() {
         app.composer.history.push(trimmed.clone());
     }
@@ -987,6 +1005,7 @@ async fn submit_composer(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
     let prompt = Prompt {
         text: trimmed,
         images,
+        media,
         model: None,
     };
     send_or_hold(app, backend, prompt).await;
@@ -1002,11 +1021,13 @@ fn remove_typed_command(app: &mut AppState) {
     app.composer.replace_trigger_span(row, col, "");
 }
 
-/// Empty the editor but keep attached images, which belong to the next prompt.
+/// Empty the editor but keep attached files, which belong to the next prompt.
 fn clear_composer_text(app: &mut AppState) {
     let images = std::mem::take(&mut app.composer.images);
+    let media = std::mem::take(&mut app.composer.media);
     app.composer.clear();
     app.composer.images = images;
+    app.composer.media = media;
 }
 
 pub(super) async fn open_session_switcher(
@@ -1468,6 +1489,7 @@ async fn handle_confirm_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, k
             app.modal = ActiveModal::None;
             if let Some(text) = app.confirm.take().and_then(|c| c.text) {
                 let images = std::mem::take(&mut app.composer.images);
+                let media = std::mem::take(&mut app.composer.media);
                 if !text.trim().is_empty()
                     && app.composer.history.last().map(String::as_str) != Some(text.as_str())
                 {
@@ -1481,6 +1503,7 @@ async fn handle_confirm_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, k
                     Prompt {
                         text,
                         images,
+                        media,
                         model: None,
                     },
                 )
@@ -1960,9 +1983,24 @@ fn paste_image_from_clipboard(app: &mut AppState) {
             app.sync_draft_images();
             app.set_toast(msg);
         }
-        Err(e) => {
-            app.set_toast(e);
-        }
+        Err(e) => match read_clipboard_media(app.composer.next_media_id) {
+            Some(Ok(att)) => {
+                app.composer.next_media_id += 1;
+                let msg = keymap::with_current_keys(
+                    &app.config.keys,
+                    &format!(
+                        "Attached {} {} ({}) · Alt+X remove",
+                        att.kind.badge(),
+                        att.name,
+                        att.size_label()
+                    ),
+                );
+                app.composer.media.push(att);
+                app.set_toast(msg);
+            }
+            Some(Err(media_err)) => app.set_toast(media_err),
+            None => app.set_toast(e),
+        },
     }
 }
 

@@ -11,6 +11,12 @@ use crate::app::tools::{ESC, Tool};
 /// In front of the name of one of agy's settings.
 const AGY: &str = "agy:";
 
+#[derive(Debug, Clone)]
+pub struct MultiSetting {
+    pub spec: SettingSpec,
+    pub original: Option<Value>,
+}
+
 pub fn open(app: &mut AppState) {
     app.reload_agy_settings();
     let panel = panel(app);
@@ -229,6 +235,10 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: Option<&str>) -> bool {
             let Some(spec) = find(app, id) else {
                 return false;
             };
+            if let SettingKind::MultiChoice(_) = &spec.kind {
+                open_multi(app, spec);
+                return true;
+            }
             match app.agy_settings.stepped(&spec, forward) {
                 // Enter on a free text types it
                 Some(value) if key.code != KeyCode::Enter || !spec.is_text() => {
@@ -257,6 +267,126 @@ fn find(app: &AppState, id: &str) -> Option<SettingSpec> {
     let key = id.strip_prefix(AGY)?;
     let mut specs = app.agy_settings.specs.iter();
     specs.find(|s| s.key == key).cloned()
+}
+
+fn multi_item_label<'a>(setting_key: &str, item: &'a str) -> &'a str {
+    if setting_key == "usageIndicators" {
+        match item {
+            "context" => "Context window (ctx % on prompt divider)",
+            "quota" => "Model quota (% remaining in status line)",
+            "reset" => "Quota reset time (countdown in status line)",
+            _ => item,
+        }
+    } else {
+        item
+    }
+}
+
+fn open_multi(app: &mut AppState, spec: SettingSpec) {
+    let original = app.agy_settings.values.get(&spec.key).cloned();
+    app.tools.multi_setting = Some(MultiSetting { spec, original });
+    refresh_multi(app);
+}
+
+fn refresh_multi(app: &mut AppState) {
+    let Some(ms) = app.tools.multi_setting.as_ref() else {
+        return;
+    };
+    let SettingKind::MultiChoice(options) = &ms.spec.kind else {
+        return;
+    };
+    let selected = app.agy_settings.list(&ms.spec.key);
+    let mut panel = Panel::new(Tool::MultiSetting, &ms.spec.label)
+        .button("Space toggle", key(KeyCode::Char(' ')))
+        .button("Enter save", key(KeyCode::Enter))
+        .button("Esc cancel", ESC);
+    if !ms.spec.help.is_empty() {
+        panel.notes = vec![ms.spec.help.clone()];
+    }
+    panel.rows = options
+        .iter()
+        .map(|opt| {
+            let on = selected.iter().any(|s| s == opt);
+            Row::new(opt.clone(), multi_item_label(&ms.spec.key, opt))
+                .mark(if on { "✓" } else { " " })
+                .detail(if on { "on" } else { "off" })
+        })
+        .collect();
+    app.show_panel(panel);
+}
+
+pub fn handle_multi_key(app: &mut AppState, key_ev: KeyEvent, id: Option<&str>) -> bool {
+    let Some(ms) = app.tools.multi_setting.clone() else {
+        return false;
+    };
+    let SettingKind::MultiChoice(options) = &ms.spec.kind else {
+        return false;
+    };
+    match key_ev.code {
+        KeyCode::Char(' ') => {
+            let Some(item) = id else {
+                return true;
+            };
+            let mut current = app.agy_settings.list(&ms.spec.key);
+            let enabling = !current.iter().any(|s| s == item);
+            if enabling {
+                current.push(item.to_string());
+                // Preserve canonical option order
+                current.sort_by_key(|v| options.iter().position(|o| o == v).unwrap_or(usize::MAX));
+            } else {
+                current.retain(|s| s != item);
+            }
+            app.agy_settings
+                .values
+                .insert(ms.spec.key.clone(), json!(current));
+            if ms.spec.key == "usageIndicators"
+                && enabling
+                && matches!(item, "quota" | "reset")
+                && app.usage_data.is_none()
+            {
+                app.refresh_usage(0);
+            }
+            refresh_multi(app);
+            true
+        }
+        KeyCode::Enter => {
+            let current = app.agy_settings.list(&ms.spec.key);
+            let val = if current.is_empty() && ms.spec.default == json!([]) {
+                None
+            } else {
+                Some(json!(current))
+            };
+            restore_multi_original(app, &ms.spec.key, ms.original);
+            save(app, &ms.spec, val);
+            app.tools.multi_setting = None;
+            let row_id = format!("{AGY}{}", ms.spec.key);
+            let mut p = panel(app);
+            p.select_id(&row_id);
+            app.show_panel(p);
+            true
+        }
+        KeyCode::Esc | KeyCode::Char('q') => {
+            restore_multi_original(app, &ms.spec.key, ms.original);
+            app.tools.multi_setting = None;
+            let row_id = format!("{AGY}{}", ms.spec.key);
+            let mut p = panel(app);
+            p.select_id(&row_id);
+            app.show_panel(p);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn restore_multi_original(app: &mut AppState, key: &str, original: Option<Value>) {
+    match original {
+        Some(val) => {
+            app.agy_settings.values.insert(key.to_string(), val);
+        }
+        None => {
+            app.agy_settings.values.shift_remove(key);
+        }
+    }
 }
 
 pub fn typed(app: &mut AppState, key: &str, text: &str) {

@@ -287,8 +287,9 @@ pub fn composer_height(app: &AppState, area_width: u16) -> u16 {
         content_w,
     );
     let lines = visual.len().clamp(1, 6) as u16;
-    let attach_h = if app.composer.images.is_empty() { 0 } else { 5 };
-    lines + 3 + attach_h // 1 top hairline + optional attachments + N input lines + 1 bottom hairline + 1 hint line
+    let img_h = if app.composer.images.is_empty() { 0 } else { 5 };
+    let media_h = if app.composer.media.is_empty() { 0 } else { 1 };
+    lines + 3 + img_h + media_h // 1 top hairline + optional attachments + N input lines + 1 bottom hairline + 1 hint line
 }
 
 pub fn render_composer(
@@ -326,7 +327,10 @@ pub fn render_composer(
     );
     // Where `!commands` run. Hidden while writing to agy.
     let shell = app.typing_shell_command();
-    let idle = !app.composer.has_text() && app.composer.images.is_empty() && !app.streaming;
+    let idle = !app.composer.has_text()
+        && app.composer.images.is_empty()
+        && app.composer.media.is_empty()
+        && !app.streaming;
     if (shell || idle) && chunks[0].height > 0 {
         let end = sidebar_x.unwrap_or(area.x + area.width);
         let room = end.saturating_sub(area.x + 6);
@@ -342,7 +346,7 @@ pub fn render_composer(
     }
 
     let has_images = !app.composer.images.is_empty() && chunks[1].height >= 6;
-    let text_chunk = if has_images {
+    let after_images = if has_images {
         let split = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(5), Constraint::Min(1)])
@@ -351,6 +355,16 @@ pub fn render_composer(
         split[1]
     } else {
         chunks[1]
+    };
+    let text_chunk = if !app.composer.media.is_empty() && after_images.height >= 2 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(after_images);
+        render_media_strip(frame, split[0], app);
+        split[1]
+    } else {
+        after_images
     };
 
     let input_area = Rect {
@@ -384,6 +398,7 @@ pub fn render_composer(
 
     let display_lines: Vec<Line<'static>> = if !app.composer.has_text()
         && app.composer.images.is_empty()
+        && app.composer.media.is_empty()
         && !is_focused
     {
         vec![Line::from(vec![
@@ -511,6 +526,21 @@ pub fn render_composer(
         }
     }
     draw_hline(chunks[2], frame.buffer_mut(), p.divider, bg, None);
+    if app.agy_settings.list_has("usageIndicators", "context") && app.context_size > 0 {
+        let pct = crate::app::status::context_used_percent(app.context_used, app.context_size);
+        let label = format!(" ctx {pct:.0}% ");
+        let lw = text_width(&label);
+        if chunks[2].width >= lw + 4 {
+            put_str(
+                frame.buffer_mut(),
+                chunks[2].right().saturating_sub(lw + 2),
+                chunks[2].y,
+                &label,
+                Style::default().fg(p.fg_muted).bg(bg),
+                lw,
+            );
+        }
+    }
     let shell_hint = "Enter run · agy sees the output with your next message";
     let legend = if shell {
         format!("  {shell_hint}")
@@ -954,6 +984,52 @@ fn render_attachment_strip(frame: &mut Frame, area: Rect, app: &mut AppState) {
         app.composer_image_nav_rects = nav_rects;
     }
     app.kitty_placements.extend(kitty_out);
+}
+
+fn render_media_strip(frame: &mut Frame, area: Rect, app: &AppState) {
+    if app.composer.media.is_empty() || area.width < 8 {
+        return;
+    }
+    let p = &app.palette;
+    let bg = p.bg_base;
+    let mut x = area.x + 2;
+    let right_edge = area.x + area.width.saturating_sub(2);
+    let hint = format!("{} remove", with_current_keys(&app.config.keys, "Alt+X"));
+    let hint_w = text_width(&hint);
+    let chip_limit = right_edge.saturating_sub(hint_w + 2);
+    let buf = frame.buffer_mut();
+
+    for m in &app.composer.media {
+        let label = format!("[{} {} {}]", m.kind.badge(), m.name, m.size_label());
+        let w = text_width(&label);
+        if x + 4 > chip_limit && x > area.x + 2 {
+            break;
+        }
+        let max_w = chip_limit.saturating_sub(x).max(4);
+        let shown = if w > max_w {
+            fit(&label, max_w as usize)
+        } else {
+            label
+        };
+        let style = Style::default()
+            .fg(p.accent_secondary)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD);
+        let used = text_width(&shown);
+        put_str(buf, x, area.y, &shown, style, max_w);
+        x = x.saturating_add(used + 2);
+    }
+
+    if x < right_edge && right_edge.saturating_sub(x) >= hint_w {
+        put_str(
+            buf,
+            right_edge - hint_w,
+            area.y,
+            &hint,
+            Style::default().fg(p.fg_muted).bg(bg),
+            hint_w,
+        );
+    }
 }
 
 fn render_floating_popup(

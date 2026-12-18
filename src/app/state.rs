@@ -12,9 +12,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::acp::agy_api::AgyApi;
 use crate::acp::backend::BackendEvent;
 use crate::acp::protocol::{
-    AvailableCommand, ConfigOption, ModeInfo, ModelInfo, PermissionRequest, QuestionRequest,
-    SessionStateInit, SessionSummary, SessionUpdate, ToolCallData, ToolContentBlock,
-    is_sign_in_error,
+    AutoReviewInfo, AvailableCommand, ConfigOption, ModeInfo, ModelInfo, PermissionRequest,
+    QuestionRequest, SessionStateInit, SessionSummary, SessionUpdate, ToolCallData,
+    ToolContentBlock, is_sign_in_error,
 };
 use crate::app::agy_data::{
     UsageData, fetch_agy_usage, load_cached_usage, mock_usage_data, save_cached_usage,
@@ -51,7 +51,7 @@ use crate::config::{
 use crate::diff::DiffDocument;
 use crate::markdown::Join;
 use crate::theme::ThemePalette;
-use crate::ui::clipboard::ImageAttachment;
+use crate::ui::clipboard::{ImageAttachment, MediaAttachment};
 use crate::ui::diff_inspector::DiffRows;
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
 
@@ -149,6 +149,7 @@ impl AgentKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentStatus {
     Running,
+    Waiting,
     Done,
     Failed,
 }
@@ -344,6 +345,7 @@ pub struct ToolCallRecord {
     pub diffs: Vec<DiffDocument>,
     pub command_line: Option<String>,
     pub output_preview: String,
+    pub auto_review: Option<AutoReviewInfo>,
     pub started_at: Instant,
     pub duration_ms: Option<u64>,
 }
@@ -392,6 +394,7 @@ pub enum Turn {
         prompt_index: usize,
         text: String,
         images: Vec<ImageAttachment>,
+        media: Vec<MediaAttachment>,
     },
     Assistant {
         thinking: String,
@@ -400,6 +403,7 @@ pub enum Turn {
         thinking_duration_ms: u64,
         text: String,
         streaming: bool,
+        message_id: Option<String>,
     },
     /// The user stopped agy here.
     Interrupted,
@@ -442,6 +446,8 @@ pub struct ComposerState {
     pub images: Vec<ImageAttachment>,
     pub next_image_id: usize,
     pub image_offset: usize,
+    pub media: Vec<MediaAttachment>,
+    pub next_media_id: usize,
     pub vim: VimState,
 }
 
@@ -459,6 +465,8 @@ impl Default for ComposerState {
             images: Vec::new(),
             next_image_id: 1,
             image_offset: 0,
+            media: Vec::new(),
+            next_media_id: 1,
             vim: VimState::default(),
         }
     }
@@ -474,7 +482,7 @@ impl ComposerState {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.has_text() && self.images.is_empty()
+        !self.has_text() && self.images.is_empty() && self.media.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -487,6 +495,7 @@ impl ComposerState {
         self.cmd_popup.active = false;
         self.images.clear();
         self.image_offset = 0;
+        self.media.clear();
         self.vim.on_clear();
     }
 
@@ -1317,7 +1326,14 @@ impl AppState {
     /// True when the user can see live quota in the modal or status line.
     pub fn wants_live_usage(&self) -> bool {
         self.modal == ActiveModal::UsageModal
-            || self.config.ui.status_line.iter().any(|s| s == "quota")
+            || self
+                .config
+                .ui
+                .status_line
+                .iter()
+                .any(|s| s == "quota" || s == "reset")
+            || self.agy_settings.list_has("usageIndicators", "quota")
+            || self.agy_settings.list_has("usageIndicators", "reset")
     }
 
     pub fn usage_retry_backoff(&self) -> Duration {
@@ -1334,7 +1350,15 @@ impl AppState {
         }
         if self.modal == ActiveModal::UsageModal {
             Some(Duration::from_secs(15))
-        } else if self.config.ui.status_line.iter().any(|s| s == "quota") {
+        } else if self
+            .config
+            .ui
+            .status_line
+            .iter()
+            .any(|s| s == "quota" || s == "reset")
+            || self.agy_settings.list_has("usageIndicators", "quota")
+            || self.agy_settings.list_has("usageIndicators", "reset")
+        {
             Some(Duration::from_secs(if self.streaming { 20 } else { 30 }))
         } else {
             None
@@ -1654,10 +1678,16 @@ impl AppState {
 
     /// Show a request from agy, or keep it until the one on screen is answered.
     fn receive_request(&mut self, req: AgentRequest) {
-        let id = Some(req.session_id());
-        let known = req.session_id().is_empty()
-            || self.session_id.as_deref() == id
-            || self.btw.as_ref().map(|b| b.session_id.as_str()) == id
+        let id = req.session_id();
+        let child_agent = !id.is_empty()
+            && self
+                .tracked_agents
+                .iter()
+                .any(|a| a.conversation_id.as_deref() == Some(id));
+        let known = id.is_empty()
+            || self.session_id.as_deref() == Some(id)
+            || self.btw.as_ref().map(|b| b.session_id.as_str()) == Some(id)
+            || child_agent
             || self.session_id.is_none();
         if !known {
             self.stale_requests.push(req);
@@ -1665,6 +1695,7 @@ impl AppState {
         }
         if self.needs_answer() {
             self.waiting_requests.push_back(req);
+            self.sync_waiting_agents();
             return;
         }
         if self.modal == ActiveModal::ThemePicker {
@@ -1706,6 +1737,7 @@ impl AppState {
             }
         };
         self.show_request(req);
+        self.sync_waiting_agents();
         self.queue_notification(req_kind, req_body);
     }
 
@@ -1735,6 +1767,7 @@ impl AppState {
         } else {
             self.modal_behind = ActiveModal::None;
         }
+        self.sync_waiting_agents();
     }
 
     /// agy does not wait for these answers anymore. Returns them, to tell agy so.
@@ -1752,7 +1785,33 @@ impl AppState {
             dropped.push(open);
             self.request_answered();
         }
+        self.sync_waiting_agents();
         dropped
+    }
+
+    fn sync_waiting_agents(&mut self) {
+        let waiting_for = |cid: &str| {
+            self.pending_permission
+                .as_ref()
+                .is_some_and(|p| p.session_id == cid)
+                || self
+                    .question
+                    .as_ref()
+                    .is_some_and(|q| q.request.session_id == cid)
+                || self.waiting_requests.iter().any(|r| r.session_id() == cid)
+        };
+        for agent in &mut self.tracked_agents {
+            let Some(cid) = agent.conversation_id.as_deref() else {
+                continue;
+            };
+            if waiting_for(cid) {
+                if agent.status == AgentStatus::Running {
+                    agent.status = AgentStatus::Waiting;
+                }
+            } else if agent.status == AgentStatus::Waiting {
+                agent.status = AgentStatus::Running;
+            }
+        }
     }
 
     pub fn queue_notification(&mut self, kind: NotificationKind, body: String) {
@@ -1883,7 +1942,7 @@ impl AppState {
             + self
                 .tracked_agents
                 .iter()
-                .filter(|a| a.status == AgentStatus::Running)
+                .filter(|a| matches!(a.status, AgentStatus::Running | AgentStatus::Waiting))
                 .count()
     }
 
@@ -2348,7 +2407,7 @@ impl AppState {
             || self
                 .tracked_agents
                 .iter()
-                .any(|a| a.status == AgentStatus::Running);
+                .any(|a| matches!(a.status, AgentStatus::Running | AgentStatus::Waiting));
         self.streaming
             || has_running_tool
             || has_running_agent
@@ -2379,11 +2438,21 @@ impl AppState {
     }
 
     pub fn push_user_turn_with_images(&mut self, text: String, images: Vec<ImageAttachment>) {
+        self.push_user_turn_with_attachments(text, images, Vec::new());
+    }
+
+    pub fn push_user_turn_with_attachments(
+        &mut self,
+        text: String,
+        images: Vec<ImageAttachment>,
+        media: Vec<MediaAttachment>,
+    ) {
         self.prompt_count += 1;
         self.turns.push(Turn::User {
             prompt_index: self.prompt_count,
             text,
             images,
+            media,
         });
         self.conv_follow_tail = true;
         self.thinking_follow_tail = true;
@@ -2467,6 +2536,7 @@ impl AppState {
             text: String::new(),
             // Replayed history is not live work
             streaming: self.streaming,
+            message_id: None,
         });
         self.turns.len() - 1
     }
@@ -2610,7 +2680,7 @@ impl AppState {
         self.thinking_needs_sep = false;
         self.orchestrator_phase = OrchestratorPhase::Idle;
         for agent in &mut self.tracked_agents {
-            if agent.status == AgentStatus::Running {
+            if matches!(agent.status, AgentStatus::Running | AgentStatus::Waiting) {
                 agent.status = AgentStatus::Done;
                 agent.duration_ms = Some(agent.started_at.elapsed().as_millis() as u64);
             }
@@ -2625,11 +2695,54 @@ impl AppState {
             }
         }
         for agent in &mut self.tracked_agents {
-            if agent.status == AgentStatus::Running {
+            if matches!(agent.status, AgentStatus::Running | AgentStatus::Waiting) {
                 agent.status = AgentStatus::Failed;
                 agent.duration_ms = Some(agent.started_at.elapsed().as_millis() as u64);
             }
         }
+    }
+
+    /// Completed assistant turns with ACP `messageId`s for per-turn `/fork`, as `(turn_idx, message_id, preview)`.
+    pub fn forkable_turns(&self) -> Vec<(usize, String, String)> {
+        let mut last_user: Option<String> = None;
+        let mut out = Vec::new();
+        for (idx, turn) in self.turns.iter().enumerate() {
+            match turn {
+                Turn::User { text, .. } => {
+                    let line = text
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim();
+                    if !line.is_empty() {
+                        last_user = Some(line.chars().take(60).collect());
+                    }
+                }
+                Turn::Assistant {
+                    message_id: Some(mid),
+                    text,
+                    ..
+                } if !mid.is_empty() => {
+                    let ans = text
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim();
+                    let preview = match (&last_user, ans.is_empty()) {
+                        (Some(u), false) => {
+                            let a: String = ans.chars().take(50).collect();
+                            format!("{u} -> {a}")
+                        }
+                        (Some(u), true) => u.clone(),
+                        (None, false) => ans.chars().take(80).collect(),
+                        (None, true) => mid.clone(),
+                    };
+                    out.push((idx, mid.clone(), preview));
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     pub fn esc_armed(&self) -> bool {
@@ -2663,7 +2776,7 @@ impl AppState {
         match ev {
             BackendEvent::SessionUpdate { session_id, update } => {
                 if let Some(b) = self.btw.as_mut().filter(|b| b.session_id == session_id) {
-                    if let SessionUpdate::AgentMessageChunk { content } = update {
+                    if let SessionUpdate::AgentMessageChunk { content, .. } = update {
                         b.answer.push_str(&content.text);
                         self.refresh_open_btw();
                     }
@@ -2770,7 +2883,7 @@ impl AppState {
                 match result {
                     Err(_) if interrupted => {}
                     Ok(res) => {
-                        if let Some(u) = res.usage {
+                        if let Some(u) = res.effective_usage() {
                             self.total_input_tokens += u.input_tokens;
                             self.total_output_tokens += u.output_tokens;
                             self.total_cached_read_tokens += u.cached_read_tokens;
@@ -2845,16 +2958,23 @@ impl AppState {
                 }
                 self.render_dirty = true;
             }
-            SessionUpdate::AgentThoughtChunk { content } => {
+            SessionUpdate::AgentThoughtChunk {
+                content,
+                message_id,
+            } => {
                 self.speed.add(&content.text);
                 let idx = self.ensure_assistant_turn();
                 if let Turn::Assistant {
                     thinking,
                     thinking_started_at,
                     thinking_duration_ms,
+                    message_id: turn_msg_id,
                     ..
                 } = &mut self.turns[idx]
                 {
+                    if let Some(mid) = message_id.filter(|s| !s.is_empty()) {
+                        *turn_msg_id = Some(mid);
+                    }
                     if thinking_started_at.is_none() {
                         self.thinking_base_ms = *thinking_duration_ms;
                         *thinking_started_at = Some(Instant::now());
@@ -2876,11 +2996,22 @@ impl AppState {
                 }
                 self.render_dirty = true;
             }
-            SessionUpdate::AgentMessageChunk { content } => {
+            SessionUpdate::AgentMessageChunk {
+                content,
+                message_id,
+            } => {
                 self.speed.add(&content.text);
                 let idx = self.ensure_assistant_turn();
                 self.pause_thinking();
-                if let Turn::Assistant { text, .. } = &mut self.turns[idx] {
+                if let Turn::Assistant {
+                    text,
+                    message_id: turn_msg_id,
+                    ..
+                } = &mut self.turns[idx]
+                {
+                    if let Some(mid) = message_id.filter(|s| !s.is_empty()) {
+                        *turn_msg_id = Some(mid);
+                    }
                     text.push_str(&content.text);
                 }
                 self.render_dirty = true;
@@ -2975,6 +3106,7 @@ impl AppState {
             }
         }
 
+        let auto_review = tc.auto_review();
         let cmd_extracted = extract_command_line(&tc);
         let out_snippet = extract_output_snippet(&tc);
         let locations: Vec<String> = tc.locations.iter().map(|l| l.path.clone()).collect();
@@ -2995,6 +3127,9 @@ impl AppState {
             if !out_snippet.is_empty() {
                 // Each update has all of the output so far
                 rec.output_preview = truncate_tail(&out_snippet, 2000);
+            }
+            if auto_review.is_some() {
+                rec.auto_review = auto_review;
             }
             rec.status = status;
             if matches!(status, ToolStatus::Completed | ToolStatus::Failed)
@@ -3030,6 +3165,7 @@ impl AppState {
                 diffs,
                 command_line,
                 output_preview: truncate_tail(&out_snippet, 2000),
+                auto_review,
                 started_at: Instant::now(),
                 duration_ms,
             });

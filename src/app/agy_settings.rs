@@ -41,6 +41,8 @@ const HANDLED_ELSEWHERE: &[&str] = &["$schema", "model"];
 pub enum SettingKind {
     Toggle,
     Choice(Vec<String>),
+    /// Multiple items from a fixed list (stored as JSON array of strings).
+    MultiChoice(Vec<String>),
     /// Free text, with values to step through.
     Text(Vec<String>),
     Number,
@@ -103,12 +105,18 @@ pub fn parse_schema(raw: &str) -> Option<Vec<SettingSpec>> {
             continue;
         }
         let choices = strings(spec.get("enum"));
+        let item_choices = spec
+            .get("items")
+            .and_then(|items| items.get("enum"))
+            .map(|e| strings(Some(e)))
+            .unwrap_or_default();
         let kind = match spec.get("type").and_then(Value::as_str) {
             Some("boolean") => SettingKind::Toggle,
             Some("string") if !choices.is_empty() => SettingKind::Choice(choices),
             Some("string") => SettingKind::Text(strings(spec.get("examples"))),
+            Some("array") if !item_choices.is_empty() => SettingKind::MultiChoice(item_choices),
             Some("integer" | "number") => SettingKind::Number,
-            // Lists and objects need a real editor
+            // Other lists and objects need a real editor
             _ => continue,
         };
         let help = spec
@@ -122,6 +130,7 @@ pub fn parse_schema(raw: &str) -> Option<Vec<SettingSpec>> {
             .map_or_else(|| humanize(key), str::to_string);
         let default = spec.get("default").cloned().unwrap_or_else(|| match kind {
             SettingKind::Toggle => json!(false),
+            SettingKind::MultiChoice(_) => json!([]),
             _ => json!(""),
         });
         out.push(SettingSpec {
@@ -153,6 +162,14 @@ pub fn load_specs(downloaded: Option<&Path>) -> Vec<SettingSpec> {
                             }
                         }
                         SettingKind::Choice(theirs)
+                    }
+                    (SettingKind::MultiChoice(ours), SettingKind::MultiChoice(mut theirs)) => {
+                        for v in ours {
+                            if !theirs.contains(v) {
+                                theirs.push(v.clone());
+                            }
+                        }
+                        SettingKind::MultiChoice(theirs)
                     }
                     (SettingKind::Text(ours), SettingKind::Text(_)) => {
                         SettingKind::Text(ours.clone())
@@ -206,21 +223,44 @@ impl AgySettings {
         self.get(key).as_str().unwrap_or("").to_string()
     }
 
+    pub fn list(&self, key: &str) -> Vec<String> {
+        self.get(key)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    }
+
+    pub fn list_has(&self, key: &str, item: &str) -> bool {
+        self.get(key)
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(item)))
+    }
+
     pub fn display(&self, spec: &SettingSpec) -> String {
         match self.get(&spec.key) {
             Value::Bool(b) => if b { "on" } else { "off" }.to_string(),
             Value::String(s) if s.is_empty() => "default".to_string(),
             Value::String(s) => s,
+            Value::Array(arr) => {
+                let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                if items.is_empty() {
+                    "off".to_string()
+                } else {
+                    items.join(", ")
+                }
+            }
             other => other.to_string(),
         }
     }
 
-    /// The value one step to the right or left. None if it has to be typed.
+    /// The value one step to the right or left. None if it has to be typed or multi-selected.
     pub fn stepped(&self, spec: &SettingSpec, forward: bool) -> Option<Value> {
         let options = match &spec.kind {
             SettingKind::Toggle => return Some(json!(!self.is_on(&spec.key))),
             SettingKind::Choice(v) | SettingKind::Text(v) => v,
-            SettingKind::Number => return None,
+            SettingKind::MultiChoice(_) | SettingKind::Number => return None,
         };
         if options.is_empty() {
             return None;
@@ -362,5 +402,35 @@ mod tests {
         assert!(get("gone").is_none() && get("nested").is_none());
         assert!(get("toolPermission").is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parses_and_displays_usage_indicators_multi_choice() {
+        let mut s = AgySettings {
+            specs: load_specs(None),
+            values: Map::new(),
+        };
+        let ui = s
+            .specs
+            .iter()
+            .find(|x| x.key == "usageIndicators")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            ui.kind,
+            SettingKind::MultiChoice(vec![
+                "context".to_string(),
+                "quota".to_string(),
+                "reset".to_string(),
+            ])
+        );
+        assert_eq!(s.display(&ui), "off");
+        assert!(!s.list_has("usageIndicators", "context"));
+        s.values
+            .insert("usageIndicators".to_string(), json!(["context", "quota"]));
+        assert_eq!(s.display(&ui), "context, quota");
+        assert!(s.list_has("usageIndicators", "context"));
+        assert!(!s.list_has("usageIndicators", "reset"));
+        assert_eq!(s.stepped(&ui, true), None);
     }
 }

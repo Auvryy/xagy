@@ -14,9 +14,9 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use crate::acp::agy_api::{AgyApi, TOKEN_VARIABLE, new_token};
 use crate::acp::backend::{AcpBackend, BackendEvent};
 use crate::acp::protocol::{
-    InitializeResult, PermissionDecision, PermissionRequest, PermissionRequestParams, PromptImage,
-    PromptResult, QuestionAnswer, QuestionRequest, SessionListResult, SessionStateInit,
-    SessionSummary, SessionUpdateNotification,
+    InitializeResult, PermissionDecision, PermissionRequest, PermissionRequestParams,
+    PromptAttachment, PromptImage, PromptResult, QuestionAnswer, QuestionRequest,
+    SessionListResult, SessionStateInit, SessionSummary, SessionUpdateNotification,
 };
 use crate::app::agy_data::resolve_command;
 use crate::app::models::agy_settings_path;
@@ -165,6 +165,7 @@ impl StdioAcpBackend {
                                         session_id: parsed.session_id,
                                         tool_call: parsed.tool_call,
                                         options: parsed.options,
+                                        meta: parsed.meta,
                                     })
                                 })
                         }
@@ -393,17 +394,57 @@ impl AcpBackend for StdioAcpBackend {
         text: &str,
         images: &[PromptImage],
     ) -> Result<()> {
+        let attachments: Vec<PromptAttachment> = images
+            .iter()
+            .map(|img| PromptAttachment::Image {
+                mime_type: img.mime_type.clone(),
+                data_base64: img.data_base64.clone(),
+            })
+            .collect();
+        self.start_prompt_with_attachments(session_id, text, &attachments)
+            .await
+    }
+
+    async fn start_prompt_with_attachments(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[PromptAttachment],
+    ) -> Result<()> {
         self.unused.lock().await.remove(session_id);
         let (id, rx) = self.expect_response().await?;
 
-        let mut blocks: Vec<Value> = images
+        let mut blocks: Vec<Value> = attachments
             .iter()
-            .map(|img| {
-                json!({
+            .map(|att| match att {
+                PromptAttachment::Image {
+                    mime_type,
+                    data_base64,
+                } => json!({
                     "type": "image",
-                    "data": img.data_base64,
-                    "mimeType": img.mime_type,
-                })
+                    "data": data_base64,
+                    "mimeType": mime_type,
+                }),
+                PromptAttachment::Audio {
+                    mime_type,
+                    data_base64,
+                } => json!({
+                    "type": "audio",
+                    "data": data_base64,
+                    "mimeType": mime_type,
+                }),
+                PromptAttachment::Resource {
+                    uri,
+                    mime_type,
+                    blob_base64,
+                } => json!({
+                    "type": "resource",
+                    "resource": {
+                        "uri": uri,
+                        "mimeType": mime_type,
+                        "blob": blob_base64,
+                    }
+                }),
             })
             .collect();
         if !text.is_empty() || blocks.is_empty() {
@@ -521,10 +562,30 @@ impl AcpBackend for StdioAcpBackend {
     }
 
     async fn fork_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
+        self.fork_session_at(session_id, cwd, None).await
+    }
+
+    async fn fork_session_at(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        message_id: Option<&str>,
+    ) -> Result<SessionStateInit> {
         let mut params = json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] });
         let dirs = self.extra_dirs.lock().await.clone();
         if !dirs.is_empty() {
             params["additionalDirectories"] = json!(dirs);
+        }
+        if let Some(mid) = message_id.filter(|m| !m.is_empty()) {
+            params["_meta"] = json!({
+                "jetbrains": {
+                    "air": {
+                        "fork": {
+                            "messageId": mid
+                        }
+                    }
+                }
+            });
         }
         let res = self.request("session/fork", params).await?;
         Ok(serde_json::from_value(res)?)

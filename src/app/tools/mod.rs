@@ -37,8 +37,10 @@ pub enum Tool {
     CodeSearch,
     Credits,
     Feedback,
+    Fork,
     Hooks,
     Keybindings,
+    MultiSetting,
     Permissions,
     Projects,
     Question,
@@ -79,6 +81,8 @@ pub struct ToolState {
     voice_number: u64,
     /// The task whose output is open.
     pub task_shown: String,
+    pub multi_setting: Option<settings::MultiSetting>,
+    pub fork_turns: Vec<(usize, String, String)>,
 }
 
 /// Returns false if the key means nothing here.
@@ -99,12 +103,24 @@ pub async fn handle_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: 
         (Tool::CodeSearch, _) => code_search::handle_key(app, key, id),
         (Tool::Credits, Some(id)) => credits::handle_key(app, key, id),
         (Tool::Feedback, Some(id)) => feedback::handle_key(app, key, id),
+        (Tool::Fork, Some(id)) => {
+            if key.code == KeyCode::Enter {
+                if let Ok(idx) = id.parse::<usize>() {
+                    app.close_panel();
+                    crate::app::run_command::fork_at_selected(app, backend, idx).await;
+                }
+                true
+            } else {
+                false
+            }
+        }
         (Tool::Hooks, _) => hooks::handle_key(app, key, id),
         (Tool::Permissions, _) => permissions::handle_key(app, backend, key, id).await,
         (Tool::Projects, Some(id)) => projects::handle_key(app, backend, key, id).await,
         (Tool::Question, Some(id)) => answer(app, backend, key, id).await,
         (Tool::Remote, Some(id)) => remote::handle_key(app, key, id),
         (Tool::Settings, _) => settings::handle_key(app, key, id),
+        (Tool::MultiSetting, _) => settings::handle_multi_key(app, key, id),
         (Tool::Voice, _) => voice::handle_key(app, key),
         (Tool::Tasks | Tool::TaskOutput, _) => tasks::handle_key(app, backend, tool, key, id).await,
         (Tool::Keybindings, Some(id)) => keybindings::handle_key(app, key, id),

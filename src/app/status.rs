@@ -15,6 +15,7 @@ pub const STATUS_ITEMS: &[(&str, &str)] = &[
     ("branch", "Git branch"),
     ("conversation", "Name of the conversation"),
     ("quota", "Quota left"),
+    ("reset", "Quota reset countdown"),
     ("tasks", "Running background tasks"),
     ("script", "What your own command prints"),
 ];
@@ -29,6 +30,30 @@ pub const TITLE_ITEMS: &[(&str, &str)] = &[
     ("script", "What your own command prints"),
 ];
 
+/// Percentage of context used against `size` or an optional auto-compaction override ceiling.
+pub fn context_used_percent_with_override(
+    used: u64,
+    size: u64,
+    override_limit: Option<u64>,
+) -> f64 {
+    if size == 0 {
+        return 0.0;
+    }
+    let ceiling = match override_limit.filter(|&v| v > 0) {
+        Some(limit) => limit.min(size),
+        None => size,
+    };
+    (used as f64 * 100.0 / ceiling.max(1) as f64).clamp(0.0, 100.0)
+}
+
+/// Percentage of context used, honoring `AGY_CLI_AUTO_COMPACT_OVERRIDE` when set.
+pub fn context_used_percent(used: u64, size: u64) -> f64 {
+    let override_limit = std::env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    context_used_percent_with_override(used, size, override_limit)
+}
+
 /// The value of an item now. Empty if there is nothing to show.
 pub fn item(app: &AppState, id: &str) -> String {
     match id {
@@ -36,8 +61,10 @@ pub fn item(app: &AppState, id: &str) -> String {
         "mode" => app.current_mode_label(),
         // agy tells the size with its first answer
         "context" if app.context_size > 0 => {
-            let part = app.context_used as f64 / app.context_size as f64;
-            format!("{:.0}% ctx", (part * 100.0).min(100.0))
+            format!(
+                "{:.0}% ctx",
+                context_used_percent(app.context_used, app.context_size)
+            )
         }
         "speed" => match app.speed.per_second() {
             Some(speed) if app.streaming => format!("~{speed:.0} t/s"),
@@ -49,8 +76,22 @@ pub fn item(app: &AppState, id: &str) -> String {
         "quota" => app
             .usage_data
             .as_ref()
-            .and_then(|u| u.lowest_remaining())
-            .map(|p| format!("{p:.2}% quota"))
+            .and_then(|u| {
+                let model = app.current_model_label();
+                u.active_remaining(Some(&model))
+                    .map(|p| format!("{p:.2}% quota"))
+                    .or_else(|| {
+                        u.active_group(Some(&model))
+                            .and_then(|g| g.buckets.iter().find_map(|b| b.remaining_amount))
+                            .map(|n| format!("{n} left"))
+                    })
+            })
+            .unwrap_or_default(),
+        "reset" => app
+            .usage_data
+            .as_ref()
+            .and_then(|u| u.active_reset_countdown(Some(&app.current_model_label())))
+            .map(|d| format!("resets {d}"))
             .unwrap_or_default(),
         "tasks" => match app.running_tasks() {
             0 => String::new(),
@@ -62,6 +103,42 @@ pub fn item(app: &AppState, id: &str) -> String {
         "app" => "xagy".to_string(),
         _ => String::new(),
     }
+}
+
+/// Top status-line items, including opt-in `usageIndicators` (`quota` / `reset`) when enabled.
+pub fn status_line_parts(app: &AppState) -> Vec<String> {
+    let mut out = parts(app, &app.config.ui.status_line, &app.status_script);
+    let want_quota = app.agy_settings.list_has("usageIndicators", "quota")
+        && !app.config.ui.status_line.iter().any(|s| s == "quota");
+    let want_reset = app.agy_settings.list_has("usageIndicators", "reset")
+        && !app.config.ui.status_line.iter().any(|s| s == "reset");
+    if (want_quota || want_reset)
+        && let Some(u) = &app.usage_data
+    {
+        let model = app.current_model_label();
+        let pct = want_quota
+            .then(|| u.active_remaining(Some(&model)))
+            .flatten();
+        let reset = want_reset
+            .then(|| u.active_reset_countdown(Some(&model)))
+            .flatten();
+        let badge = match (pct, reset) {
+            (Some(p), Some(r)) => format!("{p:.0}% ({r})"),
+            (Some(p), None) => format!("{p:.0}% quota"),
+            (None, Some(r)) => format!("resets {r}"),
+            (None, None) => {
+                if want_quota {
+                    item(app, "quota")
+                } else {
+                    String::new()
+                }
+            }
+        };
+        if !badge.is_empty() {
+            out.push(badge);
+        }
+    }
+    out
 }
 
 /// The items that have something to show, in the user's order.
@@ -113,4 +190,44 @@ pub fn git_branch(folder: &Path) -> Option<String> {
         Some(branch) => branch.to_string(),
         None => head.chars().take(7).collect(),
     })
+}
+
+/// Version control system enclosing `folder`, if any (`"jj"`, `"git"`, or `"hg"`).
+pub fn vcs_kind(folder: &Path) -> Option<&'static str> {
+    for dir in folder.ancestors() {
+        if dir.join(".jj").is_dir() {
+            return Some("jj");
+        }
+        if dir.join(".git").exists() {
+            return Some("git");
+        }
+        if dir.join(".hg").is_dir() {
+            return Some("hg");
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_percent_respects_auto_compact_override() {
+        assert_eq!(context_used_percent_with_override(420, 1000, None), 42.0);
+        assert_eq!(
+            context_used_percent_with_override(420, 1000, Some(500)),
+            84.0
+        );
+        // Never clamps above 100% or exceeds raw capacity
+        assert_eq!(
+            context_used_percent_with_override(900, 1000, Some(500)),
+            100.0
+        );
+        assert_eq!(
+            context_used_percent_with_override(500, 1000, Some(2000)),
+            50.0
+        );
+        assert_eq!(context_used_percent_with_override(10, 0, Some(500)), 0.0);
+    }
 }

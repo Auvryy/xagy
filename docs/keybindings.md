@@ -36,7 +36,7 @@ These work in the prompt, the chat, the side panels and the diff view. A permiss
 | `Alt+[` / `Alt+]` | Jump to the previous / next prompt in the chat |
 | `Ctrl+Y` | Copy the latest code block |
 | `Ctrl+G` | Switch between a transparent and a solid background |
-| `Ctrl+V` | Attach an image from the clipboard |
+| `Ctrl+V` | Attach an image from the clipboard, or a media/PDF file path |
 | `Ctrl+Shift+V` | Paste text from the clipboard |
 | `Alt+P` | Enlarge the attached image |
 | `Alt+X` | Remove the last attached image |
@@ -168,9 +168,10 @@ The other [chat](#chat) keys work here too. `PageUp`, `PageDown`, `Home` and `En
 | :--- | :--- |
 | `j` / `k` or `↓` / `↑` | Scroll one line |
 | `PageDown` / `PageUp` | Scroll one page |
-| `n` / `p` | Next / previous file |
+| `/` | Filter files (`f:pattern`, `-f:pattern`) and diff text |
+| `n` / `p` (or `N`) | Next / previous file (within the active filter) |
 | `s` | Switch between unified and side by side |
-| `q` or `Esc` | Close |
+| `q` or `Esc` | Clear active filter, or close |
 
 ## Pickers and dialogs
 
@@ -366,8 +367,9 @@ These are handled by `xagy`:
 | :--- | :--- |
 | `/new` or `/clear` | Start a new conversation |
 | `/resume [text]` | Resume a past conversation, filtered by `text` |
-| `/fork` or `/branch` | Continue in a copy of this conversation |
+| `/fork [pick\|<n>]` or `/branch` | Continue in a copy of this conversation, or fork from an earlier turn |
 | `/btw <question>` | Ask a side question without changing this conversation |
+| `/attach <file>` | Attach an image, audio, video, or PDF file |
 | `/model [text]` | Choose the model, filtered by `text` |
 | `/model <name> <prompt>` | Send one prompt to another model |
 | `/effort <level>` | Set the thinking level |

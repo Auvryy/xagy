@@ -329,8 +329,13 @@ fn render_tools_tab(frame: &mut Frame, area: Rect, app: &mut AppState) {
             };
             let cursor = if selected { "▸" } else { " " };
             let detail = tc.command_line.as_deref().unwrap_or(&tc.title);
+            let ar_tag = match &tc.auto_review {
+                Some(ar) if ar.escalated => " [escalated]",
+                Some(_) => " [auto]",
+                None => "",
+            };
             let label = fit(
-                &format!("{} {}", tc.name, detail),
+                &format!("{} {detail}{ar_tag}", tc.name),
                 inner_w.saturating_sub(5),
             );
             lines.push(Line::from(vec![
@@ -760,13 +765,13 @@ fn render_agents_tab(frame: &mut Frame, area: Rect, app: &AppState) {
     let mut ordered: Vec<&crate::app::state::TrackedAgent> = app
         .tracked_agents
         .iter()
-        .filter(|a| a.status == AgentStatus::Running)
+        .filter(|a| matches!(a.status, AgentStatus::Running | AgentStatus::Waiting))
         .collect();
     ordered.extend(
         app.tracked_agents
             .iter()
             .rev()
-            .filter(|a| a.status != AgentStatus::Running),
+            .filter(|a| !matches!(a.status, AgentStatus::Running | AgentStatus::Waiting)),
     );
     for agent in ordered {
         if lines.len() >= inner.height as usize {
@@ -774,6 +779,7 @@ fn render_agents_tab(frame: &mut Frame, area: Rect, app: &AppState) {
         }
         let (sym, col) = match agent.status {
             AgentStatus::Running => (spin, p.warning),
+            AgentStatus::Waiting => ('?', p.warning),
             AgentStatus::Done => ('✓', p.success),
             AgentStatus::Failed => ('✗', p.error),
         };
@@ -785,6 +791,12 @@ fn render_agents_tab(frame: &mut Frame, area: Rect, app: &AppState) {
             Span::styled(format!("{sym} "), Style::default().fg(col).bg(bg)),
             Span::styled(hdr, Style::default().fg(p.fg_primary).bg(bg)),
         ]));
+        if agent.status == AgentStatus::Waiting && lines.len() < inner.height as usize {
+            lines.push(Line::from(Span::styled(
+                "  waiting for approval",
+                Style::default().fg(p.warning).bg(bg),
+            )));
+        }
         if !agent.task.is_empty() && lines.len() < inner.height as usize {
             lines.push(Line::from(Span::styled(
                 format!("  {}", fit(&agent.task, inner_w.saturating_sub(2))),
@@ -853,6 +865,17 @@ fn push_tool_activity_lines(
         ]));
     }
 
+    if let Some(ar) = &tc.auto_review {
+        let txt = match &ar.reason {
+            Some(reason) => format!("  auto-review: {} — {reason}", ar.decision),
+            None => format!("  auto-review: {}", ar.decision),
+        };
+        let col = if ar.escalated { p.warning } else { p.fg_dim };
+        out.push(Line::from(Span::styled(
+            fit(&txt, inner_w),
+            Style::default().fg(col).bg(bg),
+        )));
+    }
     if !tc.output_preview.trim().is_empty() {
         let mut wrapped_out = Vec::new();
         for raw in tc.output_preview.lines() {

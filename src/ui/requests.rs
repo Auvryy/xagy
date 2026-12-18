@@ -21,8 +21,23 @@ pub fn render_permission(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let base = Style::default().bg(p.bg_elevated);
     let (title, text) = describe(request);
     let mut lines = Vec::new();
-    if app.session_id.as_ref() != Some(&request.session_id) && app.btw.is_some() {
-        lines.push(("For your side question".to_string(), base.fg(p.warning)));
+    if app.session_id.as_ref() != Some(&request.session_id) {
+        if app
+            .btw
+            .as_ref()
+            .is_some_and(|b| b.session_id == request.session_id)
+        {
+            lines.push(("For your side question".to_string(), base.fg(p.warning)));
+        } else if let Some(agent) = app
+            .tracked_agents
+            .iter()
+            .find(|a| a.conversation_id.as_deref() == Some(request.session_id.as_str()))
+        {
+            lines.push((
+                format!("For {} ({})", agent.name, agent.kind.tag()),
+                base.fg(p.warning),
+            ));
+        }
     }
     for (line, tone) in text {
         let style = base.fg(color(tone, &p));

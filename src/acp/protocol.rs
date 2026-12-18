@@ -38,6 +38,36 @@ pub struct InitializeResult {
     pub auth_methods: Vec<AuthMethod>,
 }
 
+impl InitializeResult {
+    pub fn supports_audio_prompt(&self) -> bool {
+        self.agent_capabilities
+            .pointer("/promptCapabilities/audio")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    pub fn supports_embedded_context(&self) -> bool {
+        self.agent_capabilities
+            .pointer("/promptCapabilities/embeddedContext")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    pub fn supports_auto_review(&self) -> bool {
+        self.agent_capabilities
+            .pointer("/_meta/antigravity/autoReview")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    pub fn supports_turn_usage(&self) -> bool {
+        self.agent_capabilities
+            .pointer("/_meta/antigravity/turnUsage")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+}
+
 /// A way to sign in, as offered by the agent.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AuthMethod {
@@ -170,6 +200,19 @@ pub struct PromptResult {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub usage: Option<TokenUsage>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
+}
+
+impl PromptResult {
+    /// Returns `usage` directly, or falls back to `_meta.antigravity.turnUsage` when present.
+    pub fn effective_usage(&self) -> Option<TokenUsage> {
+        if let Some(u) = &self.usage {
+            return Some(u.clone());
+        }
+        let raw = self.meta.as_ref()?.pointer("/antigravity/turnUsage")?;
+        serde_json::from_value(raw.clone()).ok()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -212,6 +255,81 @@ pub enum ToolContentBlock {
     Other,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoReviewInfo {
+    pub decision: String,
+    pub reason: Option<String>,
+    pub escalated: bool,
+}
+
+/// Extract auto-review metadata from `_meta.antigravity.autoReview` (or `_meta.autoReview`).
+pub fn extract_auto_review(meta: Option<&Value>) -> Option<AutoReviewInfo> {
+    let raw = meta.and_then(|m| {
+        m.pointer("/antigravity/autoReview")
+            .or_else(|| m.pointer("/autoReview"))
+    })?;
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let escalated = lower.contains("escalat")
+            || lower.contains("ask")
+            || lower.contains("review")
+            || lower.contains("prompt");
+        return Some(AutoReviewInfo {
+            decision: trimmed.to_string(),
+            reason: None,
+            escalated,
+        });
+    }
+    let obj = raw.as_object()?;
+    let str_key = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let bool_key = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_bool))
+    };
+    let reason = str_key(&[
+        "reason",
+        "trigger",
+        "escalationTrigger",
+        "escalationReason",
+        "explanation",
+        "message",
+    ]);
+    let raw_decision = str_key(&["decision", "status", "outcome", "verdict", "action"]);
+    let escalated_flag = bool_key(&["escalated"]);
+    let approved_flag = bool_key(&["autoApproved", "approved"]);
+    let escalated = escalated_flag == Some(true)
+        || approved_flag == Some(false)
+        || raw_decision.as_deref().is_some_and(|d| {
+            let l = d.to_ascii_lowercase();
+            l.contains("escalat")
+                || l.contains("ask")
+                || l.contains("review")
+                || l.contains("prompt")
+        });
+    let decision = raw_decision.unwrap_or_else(|| {
+        if escalated {
+            "escalated".to_string()
+        } else {
+            "auto-approved".to_string()
+        }
+    });
+    Some(AutoReviewInfo {
+        decision,
+        reason,
+        escalated,
+    })
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallData {
@@ -234,6 +352,14 @@ pub struct ToolCallData {
     pub raw_output: Option<Value>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub content: Vec<ToolContentBlock>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
+}
+
+impl ToolCallData {
+    pub fn auto_review(&self) -> Option<AutoReviewInfo> {
+        extract_auto_review(self.meta.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -250,11 +376,17 @@ pub enum SessionUpdate {
     UserMessageChunk {
         content: TextChunk,
     },
+    #[serde(rename_all = "camelCase")]
     AgentThoughtChunk {
         content: TextChunk,
+        #[serde(default)]
+        message_id: Option<String>,
     },
+    #[serde(rename_all = "camelCase")]
     AgentMessageChunk {
         content: TextChunk,
+        #[serde(default)]
+        message_id: Option<String>,
     },
     ToolCall(ToolCallData),
     ToolCallUpdate(ToolCallData),
@@ -311,6 +443,8 @@ pub struct PermissionRequestParams {
     pub tool_call: Option<ToolCallData>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub options: Vec<PermissionOption>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +453,14 @@ pub struct PermissionRequest {
     pub session_id: String,
     pub tool_call: Option<ToolCallData>,
     pub options: Vec<PermissionOption>,
+    pub meta: Option<Value>,
+}
+
+impl PermissionRequest {
+    pub fn auto_review(&self) -> Option<AutoReviewInfo> {
+        extract_auto_review(self.meta.as_ref())
+            .or_else(|| self.tool_call.as_ref().and_then(ToolCallData::auto_review))
+    }
 }
 
 /// A question or form from the agent (`elicitation/create`).
@@ -463,6 +605,23 @@ pub struct PromptImage {
     pub data_base64: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptAttachment {
+    Image {
+        mime_type: String,
+        data_base64: String,
+    },
+    Audio {
+        mime_type: String,
+        data_base64: String,
+    },
+    Resource {
+        uri: String,
+        mime_type: String,
+        blob_base64: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum PermissionDecision {
     Selected(String),
@@ -593,5 +752,97 @@ mod tests {
         assert_eq!(keys, ["q1", "q2", "q10"]);
         assert_eq!(q.fields[0].description.as_deref(), Some("Extra detail"));
         assert_eq!(q.fields[1].description, None);
+    }
+
+    #[test]
+    fn parses_v1530_capabilities_message_ids_auto_review_and_turn_usage() {
+        let init: InitializeResult = serde_json::from_value(serde_json::json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "promptCapabilities": {
+                    "image": true,
+                    "audio": true,
+                    "embeddedContext": true
+                },
+                "_meta": {
+                    "antigravity": {
+                        "autoReview": true,
+                        "turnUsage": true
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        assert!(init.supports_audio_prompt());
+        assert!(init.supports_embedded_context());
+        assert!(init.supports_auto_review());
+        assert!(init.supports_turn_usage());
+
+        let thought: SessionUpdateNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "thinking" },
+                "messageId": "step-1"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            thought.update,
+            SessionUpdate::AgentThoughtChunk { message_id: Some(ref id), .. } if id == "step-1"
+        ));
+
+        let msg: SessionUpdateNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "hello" }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            msg.update,
+            SessionUpdate::AgentMessageChunk {
+                message_id: None,
+                ..
+            }
+        ));
+
+        let escalated = extract_auto_review(Some(&serde_json::json!({
+            "antigravity": {
+                "autoReview": {
+                    "decision": "escalated",
+                    "escalationTrigger": "destructive command"
+                }
+            }
+        })))
+        .unwrap();
+        assert!(escalated.escalated);
+        assert_eq!(escalated.decision, "escalated");
+        assert_eq!(escalated.reason.as_deref(), Some("destructive command"));
+
+        let approved = extract_auto_review(Some(&serde_json::json!({
+            "antigravity": { "autoReview": { "autoApproved": true } }
+        })))
+        .unwrap();
+        assert!(!approved.escalated);
+        assert_eq!(approved.decision, "auto-approved");
+
+        assert!(extract_auto_review(None).is_none());
+
+        let result: PromptResult = serde_json::from_value(serde_json::json!({
+            "stopReason": "end_turn",
+            "_meta": {
+                "antigravity": {
+                    "turnUsage": {
+                        "inputTokens": 42,
+                        "outputTokens": 12
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let u = result.effective_usage().unwrap();
+        assert_eq!((u.input_tokens, u.output_tokens), (42, 12));
     }
 }

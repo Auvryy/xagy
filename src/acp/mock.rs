@@ -11,14 +11,17 @@ use crate::acp::backend::{AcpBackend, BackendEvent};
 use crate::acp::protocol::{
     AgentInfo, AvailableCommand, ConfigOption, ConfigOptionChoice, InitializeResult, ModeInfo,
     ModelInfo, ModelsState, ModesState, PermissionDecision, PermissionOption, PermissionRequest,
-    PromptImage, PromptResult, QuestionAnswer, QuestionRequest, SessionStateInit, SessionSummary,
-    SessionUpdate, TextChunk, TokenUsage, ToolCallData, ToolContentBlock, ToolLocation,
+    PromptAttachment, PromptImage, PromptResult, QuestionAnswer, QuestionRequest, SessionStateInit,
+    SessionSummary, SessionUpdate, TextChunk, TokenUsage, ToolCallData, ToolContentBlock,
+    ToolLocation,
 };
 
 pub struct MockAcpBackend {
     event_tx: mpsc::UnboundedSender<BackendEvent>,
     cancelled: Arc<Mutex<bool>>,
     pub last_sent_images: Arc<Mutex<Vec<PromptImage>>>,
+    pub last_sent_attachments: Arc<Mutex<Vec<PromptAttachment>>>,
+    pub last_fork_message_id: Arc<Mutex<Option<String>>>,
     pub last_prompt: Arc<Mutex<String>>,
     pub answers: Arc<Mutex<Vec<QuestionAnswer>>>,
     /// What the local server answers, by method.
@@ -32,6 +35,8 @@ impl MockAcpBackend {
             event_tx,
             cancelled: Arc::new(Mutex::new(false)),
             last_sent_images: Arc::new(Mutex::new(Vec::new())),
+            last_sent_attachments: Arc::new(Mutex::new(Vec::new())),
+            last_fork_message_id: Arc::new(Mutex::new(None)),
             last_prompt: Arc::default(),
             answers: Arc::default(),
             api_answers: Mutex::default(),
@@ -93,6 +98,7 @@ impl MockAcpBackend {
                            without blocking the UI event loop."
                         .to_string(),
                 },
+                message_id: Some("step-1".to_string()),
             },
         );
         self.emit(
@@ -111,6 +117,7 @@ impl MockAcpBackend {
                 raw_input: None,
                 raw_output: Some(json!({ "lines": 180 })),
                 content: vec![],
+                meta: None,
             }),
         );
         self.emit(
@@ -140,6 +147,7 @@ impl MockAcpBackend {
                                \"sessionId\": session_id }\n    }))\n}"
                         .to_string(),
                 }],
+                meta: None,
             }),
         );
         self.emit(
@@ -164,6 +172,7 @@ impl MockAcpBackend {
                            open the Diff Inspector, and `[t]` to expand Thinking."
                         .to_string(),
                 },
+                message_id: Some("step-5".to_string()),
             },
         );
         self.emit(
@@ -185,7 +194,14 @@ impl AcpBackend for MockAcpBackend {
                 name: "xagy Demo ACP Server".to_string(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
             }),
-            agent_capabilities: json!({ "loadSession": true }),
+            agent_capabilities: json!({
+                "loadSession": true,
+                "promptCapabilities": {
+                    "image": true,
+                    "audio": true,
+                    "embeddedContext": true
+                }
+            }),
             auth_methods: vec![],
         })
     }
@@ -360,10 +376,42 @@ impl AcpBackend for MockAcpBackend {
         text: &str,
         images: &[PromptImage],
     ) -> Result<()> {
+        let attachments: Vec<PromptAttachment> = images
+            .iter()
+            .map(|img| PromptAttachment::Image {
+                mime_type: img.mime_type.clone(),
+                data_base64: img.data_base64.clone(),
+            })
+            .collect();
+        self.start_prompt_with_attachments(session_id, text, &attachments)
+            .await
+    }
+
+    async fn start_prompt_with_attachments(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[PromptAttachment],
+    ) -> Result<()> {
         *self.cancelled.lock().await = false;
-        *self.last_sent_images.lock().await = images.to_vec();
+        let images: Vec<PromptImage> = attachments
+            .iter()
+            .filter_map(|a| match a {
+                PromptAttachment::Image {
+                    mime_type,
+                    data_base64,
+                } => Some(PromptImage {
+                    mime_type: mime_type.clone(),
+                    data_base64: data_base64.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        *self.last_sent_images.lock().await = images.clone();
+        *self.last_sent_attachments.lock().await = attachments.to_vec();
         *self.last_prompt.lock().await = text.to_string();
         let img_count = images.len();
+        let media_count = attachments.len().saturating_sub(img_count);
         let tx = self.event_tx.clone();
         let sid = session_id.to_string();
         let prompt = text.to_string();
@@ -381,6 +429,7 @@ impl AcpBackend for MockAcpBackend {
                         result: Ok(PromptResult {
                             stop_reason: Some("cancelled".to_string()),
                             usage: None,
+                            meta: None,
                         }),
                     });
                     return;
@@ -392,6 +441,7 @@ impl AcpBackend for MockAcpBackend {
                             kind: Some("text".to_string()),
                             text: t.to_string(),
                         },
+                        message_id: None,
                     },
                 });
                 tokio::time::sleep(Duration::from_millis(60)).await;
@@ -448,13 +498,15 @@ impl AcpBackend for MockAcpBackend {
                             kind: "reject_once".to_string(),
                         },
                     ],
+                    meta: None,
                 }));
             }
 
-            let img_note = if img_count > 0 {
-                format!(" (with {img_count} image attachment(s))")
-            } else {
-                String::new()
+            let img_note = match (img_count, media_count) {
+                (0, 0) => String::new(),
+                (i, 0) => format!(" (with {i} image attachment(s))"),
+                (0, m) => format!(" (with {m} media attachment(s))"),
+                (i, m) => format!(" (with {i} image + {m} media attachment(s))"),
             };
             let reply = format!(
                 "Received your prompt{img_note}: **{}**\n\n```toml\n[theme]\nmode = \"dark\"\nglass = true\n```\n",
@@ -472,6 +524,7 @@ impl AcpBackend for MockAcpBackend {
                             kind: Some("text".to_string()),
                             text: s,
                         },
+                        message_id: Some("step-10".to_string()),
                     },
                 });
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -501,6 +554,7 @@ impl AcpBackend for MockAcpBackend {
                         thought_tokens: 28,
                         total_tokens: 2092,
                     }),
+                    meta: None,
                 }),
             });
         });
@@ -548,6 +602,19 @@ impl AcpBackend for MockAcpBackend {
     }
 
     async fn fork_session(&self, session_id: &str, cwd: &str) -> Result<SessionStateInit> {
+        self.fork_session_at(session_id, cwd, None).await
+    }
+
+    async fn fork_session_at(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        message_id: Option<&str>,
+    ) -> Result<SessionStateInit> {
+        if message_id == Some("invalid") {
+            bail!("fork point message \"invalid\" is not a message of this agent");
+        }
+        *self.last_fork_message_id.lock().await = message_id.map(str::to_string);
         let mut init = self.new_session(cwd).await?;
         init.session_id = format!("{session_id}-fork");
         Ok(init)

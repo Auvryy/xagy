@@ -2,7 +2,7 @@
 
 xagy starts `agy acp --disable-telemetry` as a child process and speaks the Agent Client Protocol (ACP) with it: JSON-RPC 2.0 over stdin and stdout, one JSON object per line.
 
-The wire facts below were observed with **agy 1.5.23**. Other versions may differ. What xagy does with them comes from the code:
+The wire facts below were observed with **agy 1.5.30**. Other versions may differ. What xagy does with them comes from the code:
 
 | File | Role |
 | :--- | :--- |
@@ -43,7 +43,7 @@ When stdout closes, all waiting requests fail and the app gets `BackendEvent::Di
 | `session/new` | `cwd`, `mcpServers: []` | Startup, `/new`, `/clear`, `Ctrl+N` in the session list. Also `additionalDirectories` if folders were added. |
 | `session/load` | `sessionId`, `cwd`, `mcpServers: []` | `--session`, `--continue`, picking a session in the list, reconnecting |
 | `session/resume` | Same as load | `/add-dir`. Reopens the session without replaying it. |
-| `session/fork` | Same as load | `/fork` and `/btw`. Returns a new `sessionId`. |
+| `session/fork` | Same as load, plus optional `_meta.jetbrains.air.fork.messageId` | `/fork` (latest or per-turn) and `/btw`. Returns a new `sessionId`. |
 | `session/list` | `cwd` | Opening the session list |
 | `session/prompt` | `sessionId`, `prompt` | Sending a prompt |
 | `session/cancel` | `sessionId` | Interrupting. This is a notification, so it has no `id` and no response. |
@@ -121,15 +121,17 @@ The mode ids seen were `default`, `accept-edits`, `auto` and `plan`. The config 
     "sessionId": "...",
     "prompt": [
       { "type": "image", "data": "<base64>", "mimeType": "image/png" },
+      { "type": "audio", "data": "<base64>", "mimeType": "audio/wav" },
+      { "type": "resource", "resource": { "uri": "file:///...", "mimeType": "application/pdf", "blob": "<base64>" } },
       { "type": "text", "text": "..." }
     ]
   }
 }
 ```
 
-Images come before the text. The text block is left out when there is only an image. `@file` references are sent as plain text. Commands from agy, such as `/compact`, are also sent as ordinary prompt text.
+Images, audio, and embedded media resources (`audio/*`, `video/*`, `application/pdf`) come before the text. The text block is left out when there is only an attachment. `@file` references are sent as plain text. Commands from agy, such as `/compact`, are also sent as ordinary prompt text.
 
-The response arrives only when the whole turn is over:
+The response arrives only when the whole turn is over (and may also include `_meta.antigravity.turnUsage`):
 
 ```json
 {
@@ -154,8 +156,8 @@ While a turn runs, agy sends `session/update` notifications. `params.update.sess
 | Kind | Content | Effect in xagy |
 | :--- | :--- | :--- |
 | `user_message_chunk` | `content: { type, text }` | Adds to the user turn (seen when a session is replayed) |
-| `agent_thought_chunk` | `content: { type, text }` | Adds to the thinking text |
-| `agent_message_chunk` | `content: { type, text }` | Adds to the answer |
+| `agent_thought_chunk` | `content: { type, text }`, optional `messageId` | Adds to the thinking text and records the turn's fork ID |
+| `agent_message_chunk` | `content: { type, text }`, optional `messageId` | Adds to the answer and records the turn's fork ID |
 | `tool_call`, `tool_call_update` | See below | Creates or updates the tool with that `toolCallId` |
 | `available_commands_update` | `availableCommands: [{ name, description }]` | Fills the `/` menu |
 | `config_option_update` | `configOptions` | Updates the current model and mode |
@@ -169,16 +171,23 @@ The commands agy offered were `goal`, `compact`, `schedule`, `browser`, `plan`, 
 
 ### Tool calls
 
-Both tool updates carry `toolCallId`, `name`, `args`, `status`, `kind`, `title`, `locations`, `rawInput`, `rawOutput` and `content`. Only `toolCallId` is required by xagy.
+Both tool updates carry `toolCallId`, `name`, `args`, `status`, `kind`, `title`, `locations`, `rawInput`, `rawOutput`, `content`, and optional `_meta.antigravity.autoReview`. Only `toolCallId` is required by xagy.
 
 - **Status:** `completed`, `failed` (or `error`) and `pending` are recognized. Anything else counts as in progress. An update without a status keeps the old one.
 - **Diffs:** file edits include `{ "type": "diff", "path", "oldText", "newText" }` in `content`. xagy builds its diff view from this and does not read the file from disk.
 - **Output:** text is taken from `text` and `content` blocks and from `rawOutput`. Only the last 2000 characters are kept.
 - **Command line:** taken from well-known keys in `args` or `rawInput`, such as `CommandLine`, `command` or `Path`.
+- **Auto-review:** `_meta.antigravity.autoReview` reports whether a tool call was auto-approved or escalated in `auto` / `accept-edits` modes.
 
 ## Permissions
 
-agy asks with a request of its own, `session/request_permission`. Its params hold `sessionId`, `toolCall` and `options`, where each option has `optionId`, `name` and `kind`.
+agy asks with a request of its own, `session/request_permission`. Its params hold `sessionId`, `toolCall`, `options` (where each option has `optionId`, `name` and `kind`), and optional `_meta.antigravity.autoReview`.
+
+When per-turn forking is requested, `session/fork` accepts `_meta`:
+
+```json
+{ "_meta": { "jetbrains": { "air": { "fork": { "messageId": "step-5" } } } } }
+```
 
 ```text
 agy   -> request  session/request_permission (id 12)
@@ -250,23 +259,25 @@ Keep fields in `src/acp/protocol.rs` optional with `#[serde(default)]` where pos
 
 ## Offered by agy, not used by xagy
 
-Observed in the `initialize` result of agy 1.5.23:
+Observed in the `initialize` result of agy 1.5.30:
 
-- **Prompt capabilities:** `embeddedContext`. xagy sends only text and image blocks. Audio was reported as not supported.
-- **`_meta.antigravity`:** `tier` and `systemPrompt.append`. The session result also has `_meta.antigravity.tier`.
+- **Prompt capabilities:** `image`, `audio`, and `embeddedContext` (`xagy` sends `image`, `audio`, and embedded `resource` blocks for audio, video, and PDF).
+- **MCP capabilities:** `mcpCapabilities.http: true` (xagy sends `mcpServers: []` and lets agy load its configured servers).
+- **`_meta.antigravity`:** `tier` and `systemPrompt.append` are unused by xagy; `autoReview` and `turnUsage` are supported. The session result also includes `_meta.antigravity.tier`.
 
 ## Not part of ACP
 
 Some features bypass the protocol (`src/app/agy_data.rs`, `src/app/models.rs`):
 
-- `/usage` calls `RetrieveUserQuotaSummary` on agy's local server (showing the last cached quota at startup until the live call finishes). If that fails, it runs `agy usage --json`, which takes seconds. It refreshes immediately when `/usage` opens, after each turn (plus a short follow-up), when the terminal window regains focus, and periodically while open or shown in the status bar.
+- `/usage` calls `RetrieveUserQuotaSummary` on agy's local server (showing the last cached quota at startup until the live call finishes). If that fails, it runs `agy usage --json`, which takes seconds. Quota buckets may include `remaining_fraction`, `remaining_amount` (counted buckets), or omit both when unavailable. It refreshes immediately when `/usage` opens, after each turn (plus a short follow-up), when the terminal window regains focus, and periodically while open or shown in the status bar.
 - `/rename`, `/rewind`, `/artifact`, `/projects`, the background commands in `/tasks` and voice input also use agy's local server (`src/acp/agy_api.rs`). It listens on `127.0.0.1` and only accepts requests with a token that xagy makes at each start. Google does not document it.
 - `/mcp`, `/plugins`, `/agents` and `/changelog` run the `agy` command with that name.
+- `xagy login` (`--status`, `--no-browser`), `xagy logout`, and `xagy doctor` use `agy login` / `agy logout` when available and fall back to ACP `authenticate` / `logout`.
 - `/agy` runs `agy --conversation <id>` in the terminal.
 - Deleting in the session list runs `agy conversations clean`. If one ID is unknown, agy deletes none, so xagy leaves that one out and tries again. A running `agy acp` keeps listing deleted sessions it had open, so xagy hides them.
 - agy saves a session as soon as it is opened. xagy deletes the ones it opened but never sent a message to, when it leaves them and when it ends, also if the terminal window is closed.
 - After `/btw`, `agy conversations clean --yes <id>` removes the copy that was made for it.
-- `/settings` and the model picker read and write `~/.gemini/antigravity-cli/settings.json`.
+- `/settings` and the model picker read and write `~/.gemini/antigravity-cli/settings.json` (including `usageIndicators`: `context`, `quota`, `reset`).
 
 The commands and the settings file are those of `agy`, even if `[backend] command` names another agent. xagy then does not delete unused sessions by itself.
 

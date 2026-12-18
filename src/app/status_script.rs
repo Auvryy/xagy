@@ -65,7 +65,21 @@ impl Place {
 /// What the commands get on stdin.
 fn facts(app: &AppState) -> Value {
     let (used, size) = (app.context_used, app.context_size);
-    let percent = (used as f64 * 100.0 / size.max(1) as f64).clamp(0.0, 100.0);
+    let percent = crate::app::status::context_used_percent(used, size);
+    let effort = app
+        .config_options
+        .iter()
+        .find(|o| o.id == "thought_level" || o.category.as_deref() == Some("thought_level"))
+        .and_then(|o| o.current_value.clone());
+    let mut model_obj = json!({
+        "id": app.current_model_id,
+        "display_name": app.current_model_label(),
+    });
+    if let Some(eff) = effort {
+        model_obj["effort"] = json!(eff);
+    }
+    let sandbox_enabled =
+        app.config.backend.sandbox || app.agy_settings.is_on("enableTerminalSandbox");
     let mut facts = json!({
         "product": "xagy",
         "version": env!("CARGO_PKG_VERSION"),
@@ -74,10 +88,7 @@ fn facts(app: &AppState) -> Value {
         "session_id": app.session_id,
         "conversation_id": app.session_id,
         "conversation_title": app.session_title,
-        "model": {
-            "id": app.current_model_id,
-            "display_name": app.current_model_label(),
-        },
+        "model": model_obj,
         "context_window": {
             "total_input_tokens": app.total_input_tokens,
             "total_output_tokens": app.total_output_tokens,
@@ -93,7 +104,53 @@ fn facts(app: &AppState) -> Value {
         "tool_confirmation_pending": app.needs_answer(),
         "task_count": app.running_tasks(),
         "terminal_width": app.screen.area.width,
+        "sandbox": { "enabled": sandbox_enabled },
     });
+    if let Some(vcs) = crate::app::status::vcs_kind(std::path::Path::new(&app.cwd)) {
+        facts["vcs"] = json!({ "type": vcs });
+    }
+    if !app.tracked_agents.is_empty() {
+        let subagents: Vec<Value> = app
+            .tracked_agents
+            .iter()
+            .map(|a| {
+                let st = match a.status {
+                    crate::app::state::AgentStatus::Running => "running",
+                    crate::app::state::AgentStatus::Waiting => "waiting",
+                    crate::app::state::AgentStatus::Done => "completed",
+                    crate::app::state::AgentStatus::Failed => "failed",
+                };
+                json!({
+                    "name": a.name,
+                    "role": a.kind.tag(),
+                    "status": st,
+                })
+            })
+            .collect();
+        facts["subagents"] = Value::Array(subagents);
+    }
+    if let Some(usage) = &app.usage_data {
+        let mut quota_map = serde_json::Map::new();
+        for g in &usage.groups {
+            for b in &g.buckets {
+                if b.id.is_empty() {
+                    continue;
+                }
+                let mut entry = serde_json::Map::new();
+                if let Some(frac) = b.remaining_fraction {
+                    entry.insert("remaining_fraction".to_string(), json!(frac));
+                }
+                if let Some(amt) = b.remaining_amount {
+                    entry.insert("remaining_amount".to_string(), json!(amt));
+                }
+                if !b.reset_time.is_empty() {
+                    entry.insert("reset_time".to_string(), json!(b.reset_time));
+                }
+                quota_map.insert(b.id.clone(), Value::Object(entry));
+            }
+        }
+        facts["quota"] = Value::Object(quota_map);
+    }
     if app.config.ui.vim_mode {
         facts["vim"] = json!({ "mode": app.composer.vim.mode.label() });
     }

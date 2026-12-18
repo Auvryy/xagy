@@ -645,6 +645,7 @@ async fn mouse_drag_highlights_and_auto_copies_without_sidebar_leak() {
         thinking_started_at: None,
         thinking_duration_ms: 0,
         streaming: false,
+        message_id: None,
     });
     app.render_dirty = true;
 
@@ -1122,6 +1123,7 @@ async fn selection_hugs_text_without_trailing_white_and_copies_connected_line() 
         thinking_started_at: None,
         thinking_duration_ms: 0,
         streaming: false,
+        message_id: None,
     });
     app.render_dirty = true;
 
@@ -1457,7 +1459,8 @@ async fn usage_modal_shows_countdown_never_overflows_and_keeps_cached_bars_while
                 name: "Weekly Limit Remaining".to_string(),
                 description: "refreshes in 4d".to_string(),
                 window: "weekly".to_string(),
-                remaining_fraction: 0.09,
+                remaining_fraction: Some(0.09),
+                remaining_amount: None,
                 reset_time: "2030-12-08T06:51:30Z".to_string(),
             }],
         }],
@@ -2124,6 +2127,7 @@ fn permission(id: u64) -> BackendEvent {
             name: format!("Allow {id}"),
             kind: "allow_once".into(),
         }],
+        meta: None,
     })
 }
 
@@ -2240,6 +2244,7 @@ async fn messages_are_held_while_agy_works_if_agy_is_set_to_queue() {
         result: Ok(xagy::acp::protocol::PromptResult {
             stop_reason: Some(reason.into()),
             usage: None,
+            meta: None,
         }),
     };
     app.handle_backend_event(finish("cancelled"));
@@ -2708,6 +2713,7 @@ fn run_request(command: &str) -> BackendEvent {
         session_id: "demo-session-001".into(),
         tool_call: serde_json::from_value(call).ok(),
         options: vec![option("Allow", "allow_once"), option("Deny", "reject_once")],
+        meta: None,
     })
 }
 
@@ -3096,7 +3102,8 @@ async fn usage_shows_decimal_percentages_reversed_bars_and_refreshes_immediately
                     name: "Weekly Limit Remaining".to_string(),
                     description: String::new(),
                     window: "weekly".to_string(),
-                    remaining_fraction: 0.9964,
+                    remaining_fraction: Some(0.9964),
+                    remaining_amount: None,
                     reset_time: String::new(),
                 },
                 xagy::app::agy_data::QuotaBucket {
@@ -3104,7 +3111,8 @@ async fn usage_shows_decimal_percentages_reversed_bars_and_refreshes_immediately
                     name: "Five Hour Limit Remaining".to_string(),
                     description: String::new(),
                     window: "5h".to_string(),
-                    remaining_fraction: 0.25,
+                    remaining_fraction: Some(0.25),
+                    remaining_amount: None,
                     reset_time: String::new(),
                 },
             ],
@@ -3114,7 +3122,7 @@ async fn usage_shows_decimal_percentages_reversed_bars_and_refreshes_immediately
 
     // Status line quota shows 2 decimals, never rounding 99.64% to 100%
     assert_eq!(xagy::app::status::item(&app, "quota"), "25.00% quota");
-    app.usage_data.as_mut().unwrap().groups[0].buckets[1].remaining_fraction = 0.9964;
+    app.usage_data.as_mut().unwrap().groups[0].buckets[1].remaining_fraction = Some(0.9964);
     assert_eq!(xagy::app::status::item(&app, "quota"), "99.64% quota");
 
     // Opening /usage updates even if data was fetched 1s ago (demo updates to mock immediately)
@@ -3143,7 +3151,7 @@ async fn usage_shows_decimal_percentages_reversed_bars_and_refreshes_immediately
         lines[bot_border_y - 1]
     );
 
-    app.usage_data.as_mut().unwrap().groups[0].buckets[1].remaining_fraction = 0.25;
+    app.usage_data.as_mut().unwrap().groups[0].buckets[1].remaining_fraction = Some(0.25);
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let txt = buffer_to_string(&term);
     assert!(txt.contains("25.00%"));
@@ -3433,6 +3441,7 @@ async fn clicking_files_tab_or_file_row_focuses_and_opens_diff_inspector() {
             locations: Vec::new(),
             raw_input: None,
             raw_output: None,
+            meta: None,
             content: vec![ToolContentBlock::Diff {
                 path: "src/main.rs".to_string(),
                 old_text: Some("fn main() {}\n".to_string()),
@@ -3557,6 +3566,7 @@ async fn persists_composer_draft_images_and_session_chat_images() {
         result: Ok(xagy::acp::protocol::PromptResult {
             stop_reason: Some("end_turn".to_string()),
             usage: None,
+            meta: None,
         }),
     });
 
@@ -3617,6 +3627,7 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
                 text: "Finished indexing files.".to_string(),
                 ..Default::default()
             },
+            message_id: None,
         },
     });
     app.handle_backend_event(BackendEvent::PromptFinished {
@@ -3624,6 +3635,7 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
         result: Ok(xagy::acp::protocol::PromptResult {
             stop_reason: Some("end_turn".to_string()),
             usage: None,
+            meta: None,
         }),
     });
     assert!(app.notify.is_none());
@@ -3638,6 +3650,7 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
                 text: "Updated config and tests pass.".to_string(),
                 ..Default::default()
             },
+            message_id: None,
         },
     });
     app.handle_backend_event(BackendEvent::PromptFinished {
@@ -3645,6 +3658,7 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
         result: Ok(xagy::acp::protocol::PromptResult {
             stop_reason: Some("end_turn".to_string()),
             usage: None,
+            meta: None,
         }),
     });
     let n_done = app.notify.take().unwrap();
@@ -3665,6 +3679,7 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
                 text: "Should I apply this migration now?".to_string(),
                 ..Default::default()
             },
+            message_id: None,
         },
     });
     app.handle_backend_event(BackendEvent::PromptFinished {
@@ -3672,6 +3687,7 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
         result: Ok(xagy::acp::protocol::PromptResult {
             stop_reason: Some("end_turn".to_string()),
             usage: None,
+            meta: None,
         }),
     });
     let n_reply = app.notify.take().unwrap();
@@ -3721,6 +3737,7 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
                 name: "Allow once".to_string(),
                 kind: "allow_once".to_string(),
             }],
+            meta: None,
         },
     ));
     let n_perm = app.notify.take().unwrap();
@@ -3754,7 +3771,6 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
     assert!(screen.contains("Notifications"));
     assert!(screen.contains("Delivery"));
     assert!(screen.contains("Notify when"));
-    assert!(screen.contains("Test notification"));
 
     // Navigate to notif_mode and change Auto -> Desktop, then run Test notification
     let mode_idx = app
@@ -3780,6 +3796,8 @@ async fn notifications_distinguish_done_reply_question_permission_and_error() {
         .position(|r| r.id == "notif_test")
         .unwrap();
     app.panel.as_mut().unwrap().selected = test_idx;
+    let scrolled = draw(&mut app);
+    assert!(scrolled.contains("Test notification"));
     press(&mut app, &backend, KeyCode::Enter).await;
     assert!(app.notify.take().is_some());
 
@@ -4629,6 +4647,7 @@ async fn send_failure_restores_one_shot_model_and_caps_shell_context() {
         xagy::app::send::Prompt {
             text: "try once".to_string(),
             images: Vec::new(),
+            media: Vec::new(),
             model: Some("claude-opus-5-5-medium".to_string()),
         },
     )
@@ -4686,6 +4705,7 @@ async fn usage_and_context_show_cached_and_thought_tokens_and_poll_backs_off() {
                 thought_tokens: 28,
                 total_tokens: 2192,
             }),
+            meta: None,
         }),
     });
 
@@ -4753,6 +4773,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
     app.turns.push(Turn::User {
         text: "first".to_string(),
         images: Vec::new(),
+        media: Vec::new(),
         prompt_index: 10,
     });
     app.handle_backend_event(BackendEvent::SessionUpdate {
@@ -4762,6 +4783,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
                 kind: Some("text".to_string()),
                 text: "step 1".to_string(),
             },
+            message_id: None,
         },
     });
     tokio::time::sleep(Duration::from_millis(12)).await;
@@ -4778,6 +4800,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
             raw_input: None,
             raw_output: None,
             content: Vec::new(),
+            meta: None,
         }),
     });
     assert_eq!(app.activity_label(), "Running tool");
@@ -4795,6 +4818,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
             raw_input: None,
             raw_output: None,
             content: Vec::new(),
+            meta: None,
         }),
     });
     assert_eq!(app.activity_label(), "Working");
@@ -4806,6 +4830,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
                 kind: Some("text".to_string()),
                 text: "step 2".to_string(),
             },
+            message_id: None,
         },
     });
     tokio::time::sleep(Duration::from_millis(12)).await;
@@ -4835,6 +4860,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
     app.turns.push(Turn::User {
         text: "p1".to_string(),
         images: Vec::new(),
+        media: Vec::new(),
         prompt_index: 11,
     });
     let a1 = app.turns.len();
@@ -4845,6 +4871,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
         streaming: true,
         thinking_started_at: None,
         thinking_duration_ms: 0,
+        message_id: None,
     });
 
     app.begin_prompt();
@@ -4855,6 +4882,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
     app.turns.push(Turn::User {
         text: "p2".to_string(),
         images: Vec::new(),
+        media: Vec::new(),
         prompt_index: 12,
     });
     let a2 = app.turns.len();
@@ -4865,6 +4893,7 @@ async fn multi_step_thinking_duration_activity_label_and_concurrent_prompts() {
         streaming: true,
         thinking_started_at: None,
         thinking_duration_ms: 0,
+        message_id: None,
     });
 
     app.handle_backend_event(BackendEvent::PromptFinished {

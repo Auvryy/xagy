@@ -160,7 +160,10 @@ pub struct QuotaBucket {
     pub name: String,
     pub description: String,
     pub window: String,
-    pub remaining_fraction: f64,
+    #[serde(default)]
+    pub remaining_fraction: Option<f64>,
+    #[serde(default)]
+    pub remaining_amount: Option<i64>,
     pub reset_time: String,
 }
 
@@ -222,8 +225,89 @@ impl UsageData {
         self.groups
             .iter()
             .flat_map(|g| &g.buckets)
-            .map(|b| b.remaining_fraction * 100.0)
+            .filter_map(|b| b.remaining_fraction.map(|f| f * 100.0))
             .reduce(f64::min)
+    }
+
+    /// Group matching the active model label, or the first group with metered buckets.
+    pub fn active_group(&self, model_label: Option<&str>) -> Option<&QuotaGroup> {
+        if let Some(label) = model_label.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = label.to_ascii_lowercase();
+            let family = if lower.contains("claude") || lower.contains("gpt") {
+                Some("claude")
+            } else if lower.contains("gemini") || lower.contains("orchestrator") {
+                Some("gemini")
+            } else {
+                None
+            };
+            if let Some(fam) = family
+                && let Some(found) = self.groups.iter().find(|g| {
+                    !g.buckets.is_empty()
+                        && (g.name.to_ascii_lowercase().contains(fam)
+                            || g.description.to_ascii_lowercase().contains(fam))
+                })
+            {
+                return Some(found);
+            }
+            if let Some(found) = self.groups.iter().find(|g| {
+                !g.buckets.is_empty()
+                    && lower
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .filter(|w| w.len() >= 4)
+                        .any(|w| {
+                            g.name.to_ascii_lowercase().contains(w)
+                                || g.description.to_ascii_lowercase().contains(w)
+                        })
+            }) {
+                return Some(found);
+            }
+        }
+        self.groups.iter().find(|g| !g.buckets.is_empty())
+    }
+
+    /// Lowest remaining percentage for the active model's quota group, falling back across all groups.
+    pub fn active_remaining(&self, model_label: Option<&str>) -> Option<f64> {
+        self.active_group(model_label)
+            .and_then(|g| {
+                g.buckets
+                    .iter()
+                    .filter_map(|b| b.remaining_fraction.map(|f| f * 100.0))
+                    .reduce(f64::min)
+            })
+            .or_else(|| self.lowest_remaining())
+    }
+
+    /// Shortest non-empty reset duration countdown (e.g. `"3h 15m"`) for the active model's group.
+    pub fn active_reset_countdown(&self, model_label: Option<&str>) -> Option<String> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let from_group = |g: &QuotaGroup| -> Option<String> {
+            let best_timed = g
+                .buckets
+                .iter()
+                .filter_map(|b| {
+                    let target = parse_rfc3339_utc_secs(&b.reset_time)?;
+                    let diff = target - now_secs;
+                    (diff > 0).then(|| {
+                        let dur =
+                            format_duration_countdown_from(&b.reset_time, &b.description, now_secs);
+                        (!dur.is_empty()).then_some((diff, dur))
+                    })?
+                })
+                .min_by_key(|(diff, _)| *diff)
+                .map(|(_, dur)| dur);
+            if best_timed.is_some() {
+                return best_timed;
+            }
+            g.buckets.iter().find_map(|b| {
+                let dur = format_duration_countdown_from(&b.reset_time, &b.description, now_secs);
+                (!dur.is_empty()).then_some(dur)
+            })
+        };
+        self.active_group(model_label)
+            .and_then(from_group)
+            .or_else(|| self.groups.iter().find_map(from_group))
     }
 }
 
@@ -250,12 +334,17 @@ fn parse_usage(data: &Value) -> Option<UsageData> {
         name: or(text(b, &["name", "displayName"]), "Limit Remaining"),
         description: text(b, &["description"]),
         window: text(b, &["window"]),
-        // The server leaves out a zero
         remaining_fraction: ["remaining_fraction", "remainingFraction"]
             .iter()
             .find_map(|n| b[*n].as_f64())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0),
+            .map(|f| f.clamp(0.0, 1.0)),
+        remaining_amount: ["remaining_amount", "remainingAmount"]
+            .iter()
+            .find_map(|n| {
+                b[*n]
+                    .as_i64()
+                    .or_else(|| b[*n].as_str().and_then(|s| s.parse::<i64>().ok()))
+            }),
         reset_time: text(b, &["reset_time", "resetTime"]),
     };
     let group = |g: &Value| QuotaGroup {
@@ -287,7 +376,8 @@ pub fn mock_usage_data() -> UsageData {
                         name: "Weekly Limit Remaining".to_string(),
                         description: "Refreshes over a rolling 7-day window.".to_string(),
                         window: "weekly".to_string(),
-                        remaining_fraction: 0.72,
+                        remaining_fraction: Some(0.72),
+                        remaining_amount: None,
                         reset_time: "2026-12-08T06:51:30Z".to_string(),
                     },
                     QuotaBucket {
@@ -295,7 +385,8 @@ pub fn mock_usage_data() -> UsageData {
                         name: "Five Hour Limit Remaining".to_string(),
                         description: "Refreshes on a 5-hour rolling window.".to_string(),
                         window: "5h".to_string(),
-                        remaining_fraction: 0.85,
+                        remaining_fraction: Some(0.85),
+                        remaining_amount: None,
                         reset_time: "2026-12-03T18:00:00Z".to_string(),
                     },
                 ],
@@ -309,7 +400,8 @@ pub fn mock_usage_data() -> UsageData {
                         name: "Weekly Limit Remaining".to_string(),
                         description: "Full quota available.".to_string(),
                         window: "weekly".to_string(),
-                        remaining_fraction: 1.0,
+                        remaining_fraction: Some(1.0),
+                        remaining_amount: None,
                         reset_time: String::new(),
                     },
                     QuotaBucket {
@@ -317,7 +409,8 @@ pub fn mock_usage_data() -> UsageData {
                         name: "Five Hour Limit Remaining".to_string(),
                         description: "Full quota available.".to_string(),
                         window: "5h".to_string(),
-                        remaining_fraction: 1.0,
+                        remaining_fraction: Some(1.0),
+                        remaining_amount: None,
                         reset_time: String::new(),
                     },
                 ],
@@ -677,12 +770,16 @@ mod tests {
         };
         assert_eq!(
             (week.id.as_str(), week.remaining_fraction),
-            ("gemini-weekly", 0.25)
+            ("gemini-weekly", Some(0.25))
         );
         assert_eq!(week.reset_time, "2026-12-08T06:51:30Z");
         assert_eq!(
-            (hours.name.as_str(), hours.remaining_fraction),
-            ("Limit Remaining", 0.0)
+            (
+                hours.name.as_str(),
+                hours.remaining_fraction,
+                hours.remaining_amount
+            ),
+            ("Limit Remaining", None, None)
         );
         assert!(parse_usage(&serde_json::json!({})).is_none());
     }
@@ -712,7 +809,7 @@ mod tests {
         assert_eq!(parsed.description, "Quota summary");
         assert_eq!(parsed.groups.len(), 1);
         assert_eq!(parsed.groups[0].buckets.len(), 2);
-        assert!((parsed.groups[0].buckets[0].remaining_fraction - 0.1515).abs() < 1e-4);
+        assert!((parsed.groups[0].buckets[0].remaining_fraction.unwrap() - 0.1515).abs() < 1e-4);
     }
 
     #[test]
@@ -813,5 +910,34 @@ mod tests {
         assert_eq!(parse_rfc3339_utc_secs("2026-12-03Tééééééééé"), None);
         assert_eq!(parse_rfc3339_utc_secs("abcd-ef-ghTij:kl:mnZ"), None);
         assert_eq!(parse_rfc3339_utc_secs("2026-99-03T07:00:00Z"), None);
+    }
+
+    #[test]
+    fn parses_counted_missing_and_informational_quota_buckets() {
+        let answer = serde_json::json!({
+            "description": "Shared Workspace",
+            "groups": [
+                {
+                    "name": "Workspace Pool",
+                    "description": "Shared organizational pool without per-user buckets.",
+                    "buckets": []
+                },
+                {
+                    "name": "Counted",
+                    "buckets": [
+                        { "id": "credits", "name": "Requests", "remaining_amount": 42 },
+                        { "id": "unknown", "name": "Unavailable" }
+                    ]
+                }
+            ]
+        });
+        let data = parse_usage(&answer).unwrap();
+        assert_eq!(data.groups.len(), 2);
+        assert!(data.groups[0].buckets.is_empty());
+        assert_eq!(data.groups[1].buckets[0].remaining_fraction, None);
+        assert_eq!(data.groups[1].buckets[0].remaining_amount, Some(42));
+        assert_eq!(data.groups[1].buckets[1].remaining_fraction, None);
+        assert_eq!(data.groups[1].buckets[1].remaining_amount, None);
+        assert_eq!(data.lowest_remaining(), None);
     }
 }

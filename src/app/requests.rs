@@ -99,6 +99,17 @@ pub fn describe(request: &PermissionRequest) -> (String, Vec<(String, Tone)>) {
         _ => format!("agy wants to use {name}"),
     };
     let mut lines: Vec<(String, Tone)> = Vec::new();
+    if let Some(ar) = request.auto_review() {
+        let line = if ar.escalated {
+            match ar.reason {
+                Some(reason) => (format!("Auto-review escalated: {reason}"), Tone::Warning),
+                None => ("Escalated by auto-review".to_string(), Tone::Warning),
+            }
+        } else {
+            (format!("Auto-review: {}", ar.decision), Tone::Dim)
+        };
+        lines.push(line);
+    }
     let input = call.raw_input.as_ref().or(call.args.as_ref());
     if let Some(command) = extract_command_line(call).filter(|_| call.locations.is_empty()) {
         lines.extend(command.lines().map(|l| (l.to_string(), Tone::Normal)));

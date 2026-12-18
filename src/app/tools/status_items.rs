@@ -24,7 +24,7 @@ pub fn open(app: &mut AppState, tool: Tool) {
     let on = chosen(app, tool).clone();
     let preview = match tool {
         Tool::WindowTitle => status::window_title(app),
-        _ => status::parts(app, &on, &app.status_script).join(" · "),
+        _ => status::status_line_parts(app).join(" · "),
     };
     let mut panel = Panel::new(tool, title)
         .button("Enter show or hide", super::ENTER)

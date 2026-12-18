@@ -11,3 +11,5 @@ agy-customizations
 antigravity-guide
 run-workflow
 swarm
+credentials
+creds

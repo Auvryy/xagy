@@ -37,7 +37,7 @@ enum Scope {
     /// All conversations.
     Shared,
     Project,
-    /// Only agy's own screen. `agy acp` does not read these.
+    /// Saved in `settings.json` (`agy` 1.5.30+ applies these in ACP too).
     Terminal,
 }
 
@@ -142,7 +142,7 @@ fn show(app: &mut AppState) {
     }
     scopes.push((
         Scope::Terminal,
-        " on agy's own screen, not in xagy (c copies a rule)".to_string(),
+        " in settings.json (agy 1.5.30+, c copies to shared)".to_string(),
         terminal.unwrap_or_default(),
     ));
     for (scope, place, grants) in scopes {
@@ -154,10 +154,9 @@ fn show(app: &mut AppState) {
             panel.rows.push(Row::heading(format!("{title}{place}")));
             for rule in rules {
                 let row = Row::new(format!("{}:{list}:{rule}", scope.name()), rule);
-                panel.rows.push(match (scope, *list) {
-                    (Scope::Terminal, _) => row.tone(Tone::Dim),
-                    (_, "deny") => row.tone(Tone::Bad),
-                    (_, "ask") => row.tone(Tone::Warning),
+                panel.rows.push(match *list {
+                    "deny" => row.tone(Tone::Bad),
+                    "ask" => row.tone(Tone::Warning),
                     _ => row,
                 });
             }
@@ -370,6 +369,7 @@ mod tests {
                 session_id: String::new(),
                 tool_call: serde_json::from_value(call).ok(),
                 options: Vec::new(),
+                meta: None,
             }
         };
         let run = |c: &str| rule_for(&request("run_command", json!({ "CommandLine": c })));

@@ -247,10 +247,15 @@ impl Writer<'_> {
                 prompt_index,
                 text,
                 images,
+                media,
             } => {
                 let img_offset = self.app.chat_image_offsets.get(&i).copied().unwrap_or(0);
                 let images: Vec<usize> = images.iter().map(|i| i.id).collect();
-                hash(&(0, prompt_index, text, images, img_offset))
+                let media_ids: Vec<(usize, &str, usize)> = media
+                    .iter()
+                    .map(|m| (m.id, m.name.as_str(), m.bytes.len()))
+                    .collect();
+                hash(&(0, prompt_index, text, images, media_ids, img_offset))
             }
             Turn::Interrupted => 1,
             Turn::Notice(text) => hash(&(2, text)),
@@ -293,6 +298,7 @@ impl Writer<'_> {
                 prompt_index,
                 text,
                 images,
+                media,
             } => {
                 part.is_prompt = true;
                 let avail_w = if self.width >= 24 {
@@ -504,6 +510,19 @@ impl Writer<'_> {
                             png_base64: img.thumb_png_base64.clone(),
                         });
                     }
+                }
+                for m in media {
+                    let chip = fit(
+                        &format!("📎 {} {} ({})", m.kind.badge(), m.name, m.size_label()),
+                        avail_w,
+                    );
+                    let style = Style::default()
+                        .fg(p.accent_secondary)
+                        .add_modifier(Modifier::BOLD);
+                    lines.push(
+                        Line::from(vec![Span::styled("┃ ", accent), Span::styled(chip, style)])
+                            .into(),
+                    );
                 }
                 for (line, join) in wrap_text(text, self.width - 6) {
                     let mut spans = vec![Span::styled("┃ ", accent)];

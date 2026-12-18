@@ -121,7 +121,7 @@ The last two only pass a flag to the agent. xagy does not approve tools or creat
 | `show_line_numbers` | boolean | `true` | `true`, `false` | Line numbers in chat code blocks. Diffs always show them. |
 | `syntax_theme` | string | `"base16-ocean.dark"` | See below | Colors for code blocks in the chat. |
 | `vim_mode` | boolean | `false` | `true`, `false` | Vim keys in the prompt and chat. |
-| `status_line` | list of strings | `["model", "mode", "context", "speed"]` | `model`, `mode`, `context`, `speed`, `folder`, `branch`, `conversation`, `quota`, `tasks`, `script` | Parts of the top line. `/statusline` changes it. |
+| `status_line` | list of strings | `["model", "mode", "context", "speed"]` | `model`, `mode`, `context`, `speed`, `folder`, `branch`, `conversation`, `quota`, `reset`, `tasks`, `script` | Parts of the top line. `/statusline` changes it. |
 | `window_title` | list of strings | `["conversation", "app"]` | `state`, `conversation`, `folder`, `branch`, `model`, `app`, `script` | Parts of the window title. `/title` changes it. An empty list leaves the title alone. |
 | `status_command` | string | `""` | A shell command | Prints the `script` part of the top line. See [below](#your-own-command). |
 | `title_command` | string | `""` | A shell command | Prints the `script` part of the window title. |
@@ -156,7 +156,7 @@ A shortcut is `ctrl` or `alt` with a letter, or an F key. Keys that edit text, s
 
 xagy runs it with `sh -c` (`cmd /C` on Windows) when something changes, at most every 0.3 seconds. It is stopped after 5 seconds. After 30 failures in a row it is not run again until you change it or restart xagy.
 
-The command gets JSON on stdin. The names are those of [agy's status line](https://antigravity.google/docs/cli/statusline): `cwd`, `workspace`, `conversation_id`, `session_id`, `conversation_title`, `model`, `context_window`, `agent_state`, `cycle_mode`, `pending_input_count`, `tool_confirmation_pending`, `task_count`, `terminal_width`, `vim`, `version` and `product`. xagy does not send the others.
+The command gets JSON on stdin. The names are those of [agy's status line](https://antigravity.google/docs/cli/statusline): `cwd`, `workspace`, `conversation_id`, `session_id`, `conversation_title`, `model` (including `effort`), `context_window` (`used_percentage` and `remaining_percentage` respect `AGY_CLI_AUTO_COMPACT_OVERRIDE` while `context_window_size` keeps raw capacity), `agent_state`, `cycle_mode`, `pending_input_count`, `tool_confirmation_pending`, `task_count`, `terminal_width`, `sandbox`, `vcs`, `subagents`, `quota`, `vim`, `version` and `product`. xagy does not send the others.
 
 ```bash
 #!/bin/sh
@@ -304,7 +304,7 @@ Flags take priority over the config file.
 | `-h`, `--help` | Print help. |
 | `-V`, `--version` | Print the version. |
 
-`xagy doctor`, `xagy login` and `xagy logout` check the setup, sign in and sign out. See [troubleshooting](troubleshooting.md).
+`xagy doctor`, `xagy login` (`--status`, `--no-browser`) and `xagy logout` check the setup, sign in and sign out. See [troubleshooting](troubleshooting.md).
 
 There are no flags to turn a setting back on or off the other way. For example, if the config has `sandbox = true`, edit the file to turn it off.
 
@@ -394,7 +394,11 @@ Use `Alt+Enter` or `Ctrl+J` instead. xagy turns the protocol on by itself if the
 | Paste text with `Ctrl+Shift+V`, when the terminal passes the key to xagy | `wl-paste`, `xclip` or `xsel` |
 | Attach an image with `Ctrl+V` | `wl-paste` (Wayland) or `xclip` (X11) |
 
-`Ctrl+V` also works if the clipboard holds the path of a PNG, JPEG, WebP, GIF or BMP file. `xsel` is enough for that, but not for image data.
+`Ctrl+V` also works if the clipboard holds the path or `file://` URI of a PNG, JPEG, WebP, GIF, BMP, audio, video, or PDF file. `xsel` is enough for that, but not for raw clipboard image data. You can also attach any supported file directly with `/attach <file>`.
+
+### Progress bar (OSC 9;4)
+
+In supported terminals (such as Windows Terminal, Kitty, Ghostty, WezTerm, and iTerm2, outside `tmux` / `screen`), xagy emits OSC 9;4 progress indicators while `agy` is working or waiting for an approval. Set `AGY_CLI_OSC94=on` or `AGY_CLI_OSC94=off` to override detection.
 
 On Wayland, `wl-copy` and `wl-paste` are usually in the `wl-clipboard` package. macOS and Windows need no extra tools.
 

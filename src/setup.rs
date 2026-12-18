@@ -17,7 +17,7 @@ use crate::config::{BackendConfig, Config};
 use crate::ui::clipboard::supports_kitty_graphics;
 
 /// The agy version xagy was last checked against.
-pub const TESTED_AGY: &str = "1.5.23";
+pub const TESTED_AGY: &str = "1.5.30";
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub fn install_hint() -> &'static str {

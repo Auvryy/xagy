@@ -6,6 +6,7 @@
     "allowNonWorkspaceAccess": { "title": "Files outside the workspace", "type": "boolean", "default": false, "description": "Let agy read and edit files outside the project folder." },
     "enableTerminalSandbox": { "title": "Terminal sandbox", "type": "boolean", "default": false, "description": "Run agy's commands with restricted access to your system." },
     "useG1Credits": { "title": "Use AI credits", "type": "boolean", "default": false, "description": "Spend AI credits when the plan quota runs out." },
+    "usageIndicators": { "title": "Usage indicators", "type": "array", "items": { "type": "string", "enum": ["context", "quota", "reset"] }, "default": [], "description": "Live indicators shown around the prompt and status bar: context, quota, reset." },
     "queuedMessages": { "title": "Messages while agy works", "type": "string", "enum": ["queue", "send-immediately"], "default": "queue", "description": "Hold them until agy is done, or send them right away." },
     "notifications": { "title": "Notifications", "type": "boolean", "default": false, "description": "Alert you when agy is done or needs an answer." },
     "editor": { "title": "External editor", "type": "string", "default": "auto", "examples": ["auto", "vim", "nvim", "nano", "emacs", "code --wait"], "description": "Opened with Alt+E and /open. auto uses $EDITOR." },
