@@ -99,6 +99,19 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         return;
     }
 
+    // While agy is still starting up, only allow Ctrl+C (to quit) and block typing/commands.
+    if app.connecting {
+        if ctrl && key.code == KeyCode::Char('c') {
+            stop_or_quit(app, backend).await;
+        } else if !matches!(
+            key.code,
+            KeyCode::Modifier(_) | KeyCode::Null
+        ) {
+            app.set_toast("Loading agy… please wait");
+        }
+        return;
+    }
+
     // 2. Global shortcuts (available regardless of focus)
     if ctrl {
         match key.code {
@@ -1945,6 +1958,10 @@ async fn cycle_agent_mode(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {
 }
 
 pub fn handle_paste_event(app: &mut AppState, text: &str) {
+    if app.connecting {
+        app.set_toast("Loading agy… please wait");
+        return;
+    }
     match app.modal {
         ActiveModal::SessionSwitcher => {
             let clean: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();

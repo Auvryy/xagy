@@ -13,6 +13,7 @@ use crate::ui::diff_inspector::render_diff_inspector;
 use crate::ui::header::render_header;
 use crate::ui::modals::render_modal;
 use crate::ui::sidebar::render_sidebar;
+use crate::ui::welcome::render_welcome;
 
 /// Narrower terminals show the chat only.
 pub const SIDEBAR_MIN_WIDTH: u16 = 96;
@@ -52,6 +53,25 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
             text.style(Style::default().fg(app.palette.fg_primary)),
             area,
         );
+        return;
+    }
+
+    if app.connecting {
+        // Full-screen loading view: hide sidebar and composer until startup finishes.
+        // `app.sidebar_open` is untouched so the sidebar reopens automatically afterward.
+        app.main_pane_rect = area;
+        app.composer_rect = Rect::default();
+        app.sidebar_rect = None;
+        render_welcome(
+            area,
+            frame.buffer_mut(),
+            &app.config.keys,
+            &app.activity.days,
+            &app.palette,
+            true,
+            app.spinner_tick,
+        );
+        app.screen.clone_from(frame.buffer_mut());
         return;
     }
 

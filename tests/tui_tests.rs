@@ -3064,26 +3064,44 @@ async fn the_start_screen_has_a_tab_chip_and_the_activity_graph() {
 }
 
 #[tokio::test]
-async fn connecting_startup_renders_immediately_and_queues_prompts_until_ready() {
+async fn connecting_startup_renders_immediately_and_blocks_typing_until_ready() {
     let (mut app, backend, _rx) = setup_demo_app().await;
     app.session_id = None;
+    app.sidebar_open = true;
     app.connecting = true;
     app.is_demo = false;
     assert!(app.is_animating());
 
     let screen = draw(&mut app);
-    assert!(screen.contains("Connecting…"));
+    assert!(screen.contains("Loading agy…"));
+    assert!(screen.contains("Ctrl+C to quit"));
+    assert_eq!(app.composer_rect, ratatui::layout::Rect::default());
+    assert!(app.sidebar_rect.is_none());
+    assert!(app.sidebar_open);
 
     // Usage refresh while connecting records loading state without spawning fallback
     app.refresh_usage(0);
     assert!(app.usage_loading);
 
-    // Submitting a prompt while connecting queues it instead of triggering Job::Reconnect
+    // Typing, pasting, and Enter while connecting are blocked with loading feedback
     type_keys(&mut app, &backend, "hello while starting").await;
     press(&mut app, &backend, KeyCode::Enter).await;
+    handle_paste_event(&mut app, "pasted while starting");
+    assert!(!app.composer.has_text());
     assert!(app.job.is_none());
-    assert_eq!(app.queued.len(), 1);
-    assert_eq!(app.queued[0].text, "hello while starting");
+    assert!(app.queued.is_empty());
+    assert_eq!(
+        app.toast.as_ref().map(|t| t.message.as_str()),
+        Some("Loading agy… please wait")
+    );
+
+    // Once connected, sidebar/composer restore automatically and typing works again
+    app.connecting = false;
+    let _ = draw(&mut app);
+    assert!(app.composer_rect.height > 0);
+    assert!(app.sidebar_rect.is_some());
+    type_keys(&mut app, &backend, "ready now").await;
+    assert_eq!(app.composer.text(), "ready now");
 }
 
 #[tokio::test]

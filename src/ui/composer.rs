@@ -228,34 +228,52 @@ pub fn wrap_composer(
         let mut buf_w = 0usize;
         let mut is_first_wrap = true;
         let mut seg_start = 0usize;
+        // Byte index and char count right after the last whitespace grapheme in `buf`.
+        let mut last_ws: Option<(usize, usize)> = None;
+        let mut line_vis_start = visual.len();
+        let mut char_idx = 0usize;
 
-        let mut char_idx = 0;
         for g in line.graphemes(true) {
             let width = column_width(g);
+            let is_ws = g.chars().all(char::is_whitespace);
             if buf_w + width > content_w && !buf.is_empty() {
-                visual.push(WrappedLine {
-                    is_prompt_start: row_idx == 0 && is_first_wrap,
-                    row_idx,
-                    char_start: seg_start,
-                    text: std::mem::take(&mut buf),
-                });
-                buf_w = 0;
+                // Wrap after the last whitespace so words stay intact on the next line.
+                if !is_ws
+                    && let Some((split_byte, split_chars)) = last_ws
+                    && split_byte > 0
+                    && split_byte < buf.len()
+                {
+                    let head = buf[..split_byte].to_string();
+                    let tail = buf[split_byte..].to_string();
+                    visual.push(WrappedLine {
+                        is_prompt_start: row_idx == 0 && is_first_wrap,
+                        row_idx,
+                        char_start: seg_start,
+                        text: head,
+                    });
+                    seg_start += split_chars;
+                    buf_w = tail.graphemes(true).map(column_width).sum();
+                    buf = tail;
+                } else {
+                    visual.push(WrappedLine {
+                        is_prompt_start: row_idx == 0 && is_first_wrap,
+                        row_idx,
+                        char_start: seg_start,
+                        text: std::mem::take(&mut buf),
+                    });
+                    buf_w = 0;
+                    seg_start = char_idx;
+                }
+                last_ws = None;
                 is_first_wrap = false;
-                seg_start = char_idx;
             }
             let chars = g.chars().count();
-            if row_idx == cursor_row && (char_idx..char_idx + chars).contains(&cursor_col) {
-                cur_vis_row = visual.len();
-                cur_vis_col = buf_w;
-            }
             buf.push_str(g);
             buf_w += width;
             char_idx += chars;
-        }
-
-        if row_idx == cursor_row && cursor_col >= line.chars().count() {
-            cur_vis_row = visual.len();
-            cur_vis_col = buf_w;
+            if is_ws {
+                last_ws = Some((buf.len(), char_idx - seg_start));
+            }
         }
 
         visual.push(WrappedLine {
@@ -264,6 +282,34 @@ pub fn wrap_composer(
             char_start: seg_start,
             text: buf,
         });
+
+        if row_idx == cursor_row {
+            let mut found = false;
+            for (offset, seg) in visual[line_vis_start..].iter().enumerate() {
+                let mut col_w = 0usize;
+                let mut seg_char_idx = seg.char_start;
+                for g in seg.text.graphemes(true) {
+                    let chars = g.chars().count();
+                    if (seg_char_idx..seg_char_idx + chars).contains(&cursor_col) {
+                        cur_vis_row = line_vis_start + offset;
+                        cur_vis_col = col_w;
+                        found = true;
+                        break;
+                    }
+                    col_w += column_width(g);
+                    seg_char_idx += chars;
+                }
+                if found {
+                    break;
+                }
+            }
+            if !found {
+                let last = visual.len() - 1;
+                cur_vis_row = last;
+                cur_vis_col = visual[last].text.graphemes(true).map(column_width).sum();
+            }
+        }
+        line_vis_start = visual.len();
     }
 
     if visual.is_empty() {
@@ -396,7 +442,17 @@ pub fn render_composer(
         .map(|(ri, l)| style_composer_line(app, ri, l))
         .collect();
 
-    let display_lines: Vec<Line<'static>> = if !app.composer.has_text()
+    let display_lines: Vec<Line<'static>> = if app.connecting {
+        const SPIN: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
+        let spin = SPIN[app.spinner_tick % SPIN.len()];
+        vec![Line::from(vec![
+            Span::styled(format!("{spin} "), Style::default().fg(p.warning).bg(bg)),
+            Span::styled(
+                "Loading agy… please wait before typing",
+                Style::default().fg(p.fg_muted).bg(bg),
+            ),
+        ])]
+    } else if !app.composer.has_text()
         && app.composer.images.is_empty()
         && app.composer.media.is_empty()
         && !is_focused
@@ -501,7 +557,7 @@ pub fn render_composer(
         app.copy_rows.insert(y, (input_area.x + 2, join));
     }
 
-    if is_focused {
+    if is_focused && !app.connecting {
         let vis_y = cur_vis_row.saturating_sub(scroll_y) as u16;
         let x = input_area.x + 2 + cur_vis_col as u16;
         let y = input_area.y + vis_y;
@@ -568,7 +624,9 @@ pub fn render_composer(
         line(&hints)
     };
     let dim = Style::default().fg(p.fg_dim).bg(bg);
-    let legend_line = if app.config.ui.vim_mode {
+    let legend_line = if app.connecting {
+        Line::from(Span::styled("  Loading agy… · Ctrl+C quit", dim))
+    } else if app.config.ui.vim_mode {
         let vim = &app.composer.vim;
         let (label, hint) = match (app.focus, vim.mode) {
             (Focus::Composer, VimMode::Insert) if shell => ("INSERT", shell_hint),
@@ -604,7 +662,7 @@ pub fn render_composer(
     );
 
     // Floating @file or /command autocomplete popup
-    if app.modal != ActiveModal::None {
+    if app.modal != ActiveModal::None || app.connecting {
         return;
     }
     let (title, max_w, rows): (String, u16, Vec<String>) = if app.composer.file_popup.active {
@@ -1085,6 +1143,25 @@ mod tests {
         assert_eq!(cur_row, 3);
         assert_eq!(cur_col, 40);
         assert!(cur_col <= 70);
+    }
+
+    #[test]
+    fn wrap_composer_wraps_on_word_boundaries_instead_of_cutting_words() {
+        let lines = vec!["one two three four".to_string()];
+        // Width 10: "one two " (8) fits; "three" pushes to 13 so it wraps to the next line intact.
+        let (visual, cur_row, cur_col) = wrap_composer(&lines, 0, 9, 10);
+        assert_eq!(visual[0].text, "one two ");
+        assert_eq!(visual[1].text, "three four");
+        assert_eq!(visual[0].char_start, 0);
+        assert_eq!(visual[1].char_start, 8);
+        // Cursor at char 9 ('h' in "three") is row 1, col 1.
+        assert_eq!((cur_row, cur_col), (1, 1));
+
+        let lines = vec!["hello world from xagy".to_string()];
+        let (visual, _, _) = wrap_composer(&lines, 0, 0, 10);
+        assert_eq!(visual[0].text, "hello ");
+        assert_eq!(visual[1].text, "world from");
+        assert_eq!(visual[2].text, " xagy");
     }
 
     #[test]

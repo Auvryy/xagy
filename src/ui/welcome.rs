@@ -141,6 +141,8 @@ pub fn render_welcome(
     keys: &Keys,
     days: &Days,
     palette: &ThemePalette,
+    connecting: bool,
+    spinner_tick: usize,
 ) {
     if area.width < 28 || area.height < 10 {
         return;
@@ -154,7 +156,7 @@ pub fn render_welcome(
     let today = Local::now().date_naive();
     let room = |h: u16| area.height >= LOGO_H + 8 + h;
     let graph_h = match () {
-        () if days.is_empty() => 0,
+        () if connecting || days.is_empty() => 0,
         () if room(FULL) && area.width >= 60 => FULL,
         () if room(2) => 2,
         () => 0,
@@ -208,6 +210,32 @@ pub fn render_welcome(
             style.fg(palette.fg_muted),
             w,
         );
+    }
+
+    if connecting {
+        const SPIN: [char; 8] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
+        let spin = SPIN[spinner_tick % SPIN.len()];
+        let status = format!("{spin} Loading agy…");
+        let note = "Please wait… · Ctrl+C to quit";
+        let y = sub_y + 2;
+        if y < area.bottom().saturating_sub(1) {
+            let w = text_width(&status).min(area.width);
+            put_str(
+                buf,
+                centered(w),
+                y,
+                &status,
+                style.fg(palette.warning).add_modifier(Modifier::BOLD),
+                w,
+            );
+        }
+        if y + 1 < area.bottom().saturating_sub(1) {
+            let w = text_width(note);
+            if w <= area.width {
+                put_str(buf, centered(w), y + 1, note, style.fg(palette.fg_muted), w);
+            }
+        }
+        return;
     }
 
     let lines = [

@@ -99,6 +99,8 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
             &app.config.keys,
             days,
             &app.palette,
+            app.connecting,
+            app.spinner_tick,
         );
         return;
     }
