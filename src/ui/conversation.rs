@@ -144,6 +144,27 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
     for (y, row) in (inner.y..).zip(&rows) {
         app.copy_rows.insert(y, (inner.x + row.gutter, row.join));
     }
+    if app.modal == ActiveModal::None && !app.diff_inspector_open {
+        for (line_start, cb) in app.transcript.code_blocks() {
+            if line_start >= app.conv_scroll && line_start < app.conv_scroll + view_h {
+                let row_idx = line_start - app.conv_scroll;
+                let y = inner.y + row_idx as u16;
+                if let Some(row) = rows.get(row_idx)
+                    && row.line.spans.len() >= 3
+                {
+                    let prefix_w =
+                        row.line.spans[0].width() as u16 + row.line.spans[1].width() as u16;
+                    let badge_w = row.line.spans[2].width() as u16;
+                    let x = inner.x.saturating_add(prefix_w);
+                    let w = badge_w.min(inner.right().saturating_sub(x));
+                    if w > 0 {
+                        app.code_copy_rects
+                            .push((cb.index, Rect::new(x, y, w, 1)));
+                    }
+                }
+            }
+        }
+    }
     let lines: Vec<Line> = rows.into_iter().map(|r| r.line).collect();
     let para = Paragraph::new(lines).style(Style::default().bg(app.palette.bg_base));
 

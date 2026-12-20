@@ -888,6 +888,8 @@ pub struct AppState {
     pub session_rows_rect: Option<Rect>,
     /// The "Jump to bottom" button, while the chat is scrolled up.
     pub jump_rect: Option<Rect>,
+    /// Clickable copy badges on visible code block headers `(block_index, rect)`.
+    pub code_copy_rects: Vec<(usize, Rect)>,
     pub session_selected: usize,
     pub session_scroll: usize,
     pub model_families: Vec<ModelFamily>,
@@ -1150,6 +1152,7 @@ impl AppState {
             session_modal_rect: None,
             session_rows_rect: None,
             jump_rect: None,
+            code_copy_rects: Vec::new(),
             session_selected: 0,
             session_scroll: 0,
             model_families: Vec::new(),

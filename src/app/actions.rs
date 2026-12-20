@@ -1816,6 +1816,16 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 }
                 return;
             }
+            if let Some(&(block_idx, _)) = app.code_copy_rects.iter().find(|(_, r)| hit(*r)) {
+                if let Some((code, lang, index)) = app
+                    .transcript
+                    .code_block(block_idx)
+                    .map(|cb| (cb.code.clone(), cb.language.clone(), cb.index))
+                {
+                    copy_block(app, &code, &lang, index);
+                }
+                return;
+            }
             if let Some(&(turn_idx, delta, max_offset, _)) =
                 app.chat_image_nav_rects.iter().find(|(_, _, _, r)| hit(*r))
             {
@@ -2227,17 +2237,22 @@ fn jump_prompt(app: &mut AppState, forward: bool) {
     }
 }
 
+fn copy_block(app: &mut AppState, code: &str, language: &str, index: usize) {
+    copy_to_clipboard(code);
+    let lines = code.lines().count().max(1);
+    let text = format!("Copied {language} code block #{index} ({lines} lines)");
+    app.set_toast(text);
+}
+
 /// Copy the lowest code block on screen.
 fn copy_code_block(app: &mut AppState) {
     let bottom = app.conv_scroll + app.main_pane_rect.height as usize;
-    if let Some(cb) = app.transcript.code_above(bottom) {
-        copy_to_clipboard(&cb.code);
-        let lines = cb.code.lines().count().max(1);
-        let text = format!(
-            "Copied {} code block #{} ({lines} lines)",
-            cb.language, cb.index
-        );
-        app.set_toast(text);
+    if let Some((code, lang, index)) = app
+        .transcript
+        .code_above(bottom)
+        .map(|cb| (cb.code.clone(), cb.language.clone(), cb.index))
+    {
+        copy_block(app, &code, &lang, index);
     } else {
         app.set_toast("No code block to copy");
     }

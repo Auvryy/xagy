@@ -39,6 +39,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     status_script::refresh(app);
     app.jump_rect = None;
     app.tab_chip_rect = None;
+    app.code_copy_rects.clear();
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);

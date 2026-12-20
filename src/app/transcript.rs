@@ -101,6 +101,20 @@ impl Transcript {
         above.or_else(|| all().next()).map(|(_, c)| c)
     }
 
+    /// Code blocks in the chat, with the line where each header starts.
+    pub fn code_blocks(&self) -> impl Iterator<Item = (usize, &CodeBlock)> {
+        let parts = self.parts.iter();
+        parts.flat_map(|p| p.code.iter().map(|c| (p.start + c.line_offset, c)))
+    }
+
+    /// Look up a rendered code block by its displayed `#index`.
+    pub fn code_block(&self, index: usize) -> Option<&CodeBlock> {
+        self.parts
+            .iter()
+            .flat_map(|p| p.code.iter())
+            .find(|c| c.index == index)
+    }
+
     /// The message at a line, and how far into it the line is.
     fn place(&self, line: usize) -> Option<(usize, f64)> {
         let i = self.parts.partition_point(|p| p.start + p.shown <= line);

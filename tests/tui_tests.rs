@@ -5702,3 +5702,39 @@ async fn agent_embed_renders_static_html_tables_and_interactive_widget_links_inl
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn clicking_code_block_copy_header_copies_that_block() {
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    app.turns = vec![Turn::Assistant {
+        thinking: String::new(),
+        thinking_expanded: false,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+        text: "First:\n\n```bash\necho first\n```\n\nSecond:\n\n```bash\necho second\n```".to_string(),
+        streaming: false,
+        message_id: Some("copy-click-1".to_string()),
+    }];
+
+    let _ = draw(&mut app);
+    assert_eq!(app.code_copy_rects.len(), 2);
+    let (first_idx, first_rect) = app.code_copy_rects[0];
+    assert_eq!(first_idx, 1);
+
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: first_rect.x,
+            row: first_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+
+    assert_eq!(
+        app.toast.as_ref().map(|t| t.message.as_str()),
+        Some("Copied bash code block #1 (1 lines)")
+    );
+}
