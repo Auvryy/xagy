@@ -17,7 +17,7 @@ use crate::config::{BackendConfig, Config};
 use crate::ui::clipboard::supports_kitty_graphics;
 
 /// The agy version xagy was last checked against.
-pub const TESTED_AGY: &str = "1.5.30";
+pub const TESTED_AGY: &str = "1.6.1";
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub fn install_hint() -> &'static str {
@@ -93,15 +93,102 @@ async fn signed_in(backend: &StdioAcpBackend) -> Result<()> {
     Ok(())
 }
 
-/// Let the user pick one of the ways to sign in that the agent offers.
+/// True when `cfg` launches the native `agy` CLI (rather than a custom ACP backend).
+pub fn is_agy_backend(cfg: &BackendConfig) -> bool {
+    Path::new(&cfg.command)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("agy"))
+        && cfg.args.first().is_none_or(|a| a == "acp")
+}
+
+async fn run_agy_auth_probe(cfg: &BackendConfig, args: &[&str]) -> Option<std::process::Output> {
+    if !is_agy_backend(cfg) {
+        return None;
+    }
+    let out = tokio::process::Command::new(resolve_command(&cfg.command))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let stderr_l = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    if !out.status.success()
+        && (stderr_l.contains("unknown flag")
+            || stderr_l.contains("flag provided but not defined")
+            || stderr_l.contains("unknown command"))
+    {
+        return None;
+    }
+    Some(out)
+}
+
+/// Check whether the user is signed in, preferring native `agy login --status`.
+pub async fn login_status(cfg: &BackendConfig) -> Result<bool> {
+    if let Some(out) = run_agy_auth_probe(cfg, &["login", "--status"]).await {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stdout.trim().is_empty() {
+            print!("{stdout}");
+        } else if !stderr.trim().is_empty() {
+            eprint!("{stderr}");
+        }
+        return Ok(out.status.success());
+    }
+    let (backend, _, _rx) = connect(cfg).await?;
+    match signed_in(&backend).await {
+        Ok(()) => {
+            println!("Signed in.");
+            Ok(true)
+        }
+        Err(e) if is_sign_in_error(&format!("{e:#}")) => {
+            println!("Not signed in.");
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Sign in using native `agy login` when available, or fall back to ACP auth methods.
 pub async fn login(cfg: &BackendConfig) -> Result<()> {
+    login_with_options(cfg, false).await
+}
+
+pub async fn login_with_options(cfg: &BackendConfig, no_browser: bool) -> Result<()> {
+    if is_agy_backend(cfg) {
+        let mut args = vec!["login"];
+        if no_browser {
+            args.push("--no-browser");
+        }
+        match tokio::process::Command::new(resolve_command(&cfg.command))
+            .args(&args)
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => return Ok(()),
+            Ok(_) => bail!("Sign-in did not finish"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    login_acp(cfg, no_browser).await
+}
+
+/// Let the user pick one of the ways to sign in that the agent offers.
+async fn login_acp(cfg: &BackendConfig, no_browser: bool) -> Result<()> {
     let (backend, init, _rx) = connect(cfg).await?;
     let mut methods = init.auth_methods;
     if methods.is_empty() {
         bail!("This agent offers no way to sign in from here. Run it once by itself.");
     }
     // Signing in from a terminal works everywhere, also over SSH
-    methods.sort_by_key(|m| m.id != "oauth-personal" && m.kind.as_deref() != Some("terminal"));
+    methods.sort_by_key(|m| {
+        if no_browser {
+            m.kind.as_deref() != Some("terminal")
+        } else {
+            m.id != "oauth-personal" && m.kind.as_deref() != Some("terminal")
+        }
+    });
 
     println!("\nSign in to agy\n");
     for (i, m) in methods.iter().enumerate() {
@@ -163,6 +250,11 @@ async fn sign_in_with(
 }
 
 pub async fn logout(cfg: &BackendConfig) -> Result<()> {
+    if let Some(out) = run_agy_auth_probe(cfg, &["logout"]).await
+        && out.status.success()
+    {
+        return Ok(());
+    }
     let (backend, _, _rx) = connect(cfg).await?;
     backend.logout().await
 }
@@ -226,9 +318,17 @@ pub async fn doctor(cfg: &BackendConfig) -> bool {
                     &format!("newer than {TESTED_AGY}, the last one tested. Usually fine."),
                 );
             }
-            match signed_in(&backend).await {
-                Ok(()) => r.ok("account", "signed in"),
-                Err(e) if is_sign_in_error(&format!("{e:#}")) => {
+            let probe = run_agy_auth_probe(cfg, &["login", "--status"]).await;
+            if let Some(out) = probe {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let line = stdout
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("signed in");
+                    r.ok("account", line);
+                } else {
                     r.bad("account", "not signed in", "Run: xagy login");
                     drop(backend);
                     if ask_yes("\n  Sign in now?") {
@@ -238,11 +338,25 @@ pub async fn doctor(cfg: &BackendConfig) -> bool {
                         }
                     }
                 }
-                Err(e) => r.bad(
-                    "account",
-                    &format!("{e:#}"),
-                    "Check your internet connection, then run: agy update",
-                ),
+            } else {
+                match signed_in(&backend).await {
+                    Ok(()) => r.ok("account", "signed in"),
+                    Err(e) if is_sign_in_error(&format!("{e:#}")) => {
+                        r.bad("account", "not signed in", "Run: xagy login");
+                        drop(backend);
+                        if ask_yes("\n  Sign in now?") {
+                            match login(cfg).await {
+                                Ok(()) => r.problems -= 1,
+                                Err(e) => println!("  {e:#}"),
+                            }
+                        }
+                    }
+                    Err(e) => r.bad(
+                        "account",
+                        &format!("{e:#}"),
+                        "Check your internet connection, then run: agy update",
+                    ),
+                }
             }
         }
     }
@@ -364,5 +478,19 @@ mod tests {
         assert!(version_parts("1.5.100") > version_parts("1.5.23"));
         assert!(version_parts("2.0.0-beta") > version_parts(TESTED_AGY));
         assert!(version_parts("") < version_parts(TESTED_AGY));
+    }
+
+    #[test]
+    fn recognizes_native_agy_backend() {
+        let mut cfg = BackendConfig::default();
+        assert!(is_agy_backend(&cfg));
+        cfg.command = "/usr/local/bin/agy".to_string();
+        cfg.args = vec!["acp".to_string(), "--disable-telemetry".to_string()];
+        assert!(is_agy_backend(&cfg));
+        cfg.args = vec!["serve".to_string()];
+        assert!(!is_agy_backend(&cfg));
+        cfg.command = "custom-acp-agent".to_string();
+        cfg.args = vec![];
+        assert!(!is_agy_backend(&cfg));
     }
 }

@@ -100,6 +100,95 @@ pub struct Notification {
     pub workspace: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Osc94State {
+    Hidden,
+    Indeterminate,
+    Paused,
+}
+
+pub fn format_osc94(state: Osc94State) -> &'static str {
+    match state {
+        Osc94State::Hidden => "\x1b]9;4;0;0\x07",
+        Osc94State::Indeterminate => "\x1b]9;4;3;0\x07",
+        Osc94State::Paused => "\x1b]9;4;4;0\x07",
+    }
+}
+
+pub fn osc94_enabled_with(
+    override_env: Option<&str>,
+    term_program: Option<&str>,
+    wt_session: bool,
+    kitty: bool,
+    vte_version: Option<&str>,
+    in_tmux: bool,
+    in_screen: bool,
+) -> bool {
+    if let Some(raw) = override_env {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" => return false,
+            "on" | "1" | "true" | "yes" => return true,
+            _ => {}
+        }
+    }
+    if in_screen && !in_tmux {
+        return false;
+    }
+    if in_tmux {
+        // Matches agy 1.6.1: tmux forwards OSC 9;4 when progressbar is enabled in terminal-features.
+        return true;
+    }
+    if wt_session || kitty {
+        return true;
+    }
+    if let Some(tp) = term_program {
+        let lower = tp.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "ghostty"
+                | "wezterm"
+                | "iterm.app"
+                | "foot"
+                | "rio"
+                | "contour"
+                | "mintty"
+                | "tabby"
+                | "konsole"
+        ) {
+            return true;
+        }
+    }
+    vte_version
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .is_some_and(|v| v >= 7900)
+}
+
+pub fn osc94_enabled() -> bool {
+    let non_empty = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
+    osc94_enabled_with(
+        std::env::var("AGY_CLI_OSC94").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        non_empty("WT_SESSION"),
+        non_empty("KITTY_WINDOW_ID"),
+        std::env::var("VTE_VERSION").ok().as_deref(),
+        non_empty("TMUX"),
+        non_empty("STY"),
+    )
+}
+
+pub fn desired_osc94_state(app: &crate::app::state::AppState) -> Osc94State {
+    if app.needs_answer() {
+        Osc94State::Paused
+    } else if app.streaming
+        || app.btw.as_ref().is_some_and(|b| !b.done)
+        || app.shells.iter().any(|t| t.took.is_none())
+    {
+        Osc94State::Indeterminate
+    } else {
+        Osc94State::Hidden
+    }
+}
+
 /// Format a crisp notification header: `xagy — Done` (or `xagy (project) — Done`).
 /// Avoids dot separators (which collide with desktop shell timestamps like `· now`) and hides
 /// redundant home directory or duplicate `xagy` folder names.
@@ -598,5 +687,81 @@ mod tests {
 
         let osc9 = format_osc(&n, true, false);
         assert!(osc9.starts_with("\x1b]9;xagy (demo) — Approval needed — Run rm: -rf next\x07"));
+    }
+
+    #[test]
+    fn detects_osc94_terminals_tmux_screen_and_overrides() {
+        assert_eq!(format_osc94(Osc94State::Hidden), "\x1b]9;4;0;0\x07");
+        assert_eq!(format_osc94(Osc94State::Indeterminate), "\x1b]9;4;3;0\x07");
+        assert_eq!(format_osc94(Osc94State::Paused), "\x1b]9;4;4;0\x07");
+
+        // Overrides always win
+        assert!(osc94_enabled_with(
+            Some("on"),
+            None,
+            false,
+            false,
+            None,
+            false,
+            true
+        ));
+        assert!(!osc94_enabled_with(
+            Some("off"),
+            Some("ghostty"),
+            true,
+            true,
+            Some("8000"),
+            true,
+            false
+        ));
+
+        // tmux enabled by default (agy 1.6.1); GNU screen suppressed unless overridden
+        assert!(osc94_enabled_with(
+            None, None, false, false, None, true, false
+        ));
+        assert!(!osc94_enabled_with(
+            None,
+            Some("ghostty"),
+            false,
+            false,
+            None,
+            false,
+            true
+        ));
+
+        // Terminal detection
+        assert!(osc94_enabled_with(
+            None,
+            Some("WezTerm"),
+            false,
+            false,
+            None,
+            false,
+            false
+        ));
+        assert!(osc94_enabled_with(
+            None, None, true, false, None, false, false
+        ));
+        assert!(osc94_enabled_with(
+            None, None, false, true, None, false, false
+        ));
+        assert!(osc94_enabled_with(
+            None,
+            None,
+            false,
+            false,
+            Some("7900"),
+            false,
+            false
+        ));
+        assert!(!osc94_enabled_with(
+            None,
+            Some("Apple_Terminal"),
+            false,
+            false,
+            Some("7800"),
+            false,
+            false
+        ));
     }
 }

@@ -398,7 +398,7 @@ Use `Alt+Enter` or `Ctrl+J` instead. xagy turns the protocol on by itself if the
 
 ### Progress bar (OSC 9;4)
 
-In supported terminals (such as Windows Terminal, Kitty, Ghostty, WezTerm, and iTerm2, outside `tmux` / `screen`), xagy emits OSC 9;4 progress indicators while `agy` is working or waiting for an approval. Set `AGY_CLI_OSC94=on` or `AGY_CLI_OSC94=off` to override detection.
+In supported terminals (such as Windows Terminal, Kitty, Ghostty, WezTerm, and iTerm2, including inside `tmux`, and outside GNU `screen`), xagy emits OSC 9;4 progress indicators while `agy` is working or waiting for an approval. Set `AGY_CLI_OSC94=on` or `AGY_CLI_OSC94=off` to override detection.
 
 On Wayland, `wl-copy` and `wl-paste` are usually in the `wl-clipboard` package. macOS and Windows need no extra tools.
 

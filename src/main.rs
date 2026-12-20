@@ -167,7 +167,14 @@ enum Command {
     /// Check for problems and how to fix them
     Doctor,
     /// Sign in to agy, or switch account
-    Login,
+    Login {
+        /// Sign in from the terminal without opening a browser
+        #[arg(long)]
+        no_browser: bool,
+        /// Check whether you are signed in (exits 0 if signed in, 1 otherwise)
+        #[arg(long)]
+        status: bool,
+    },
     /// Sign out of agy
     Logout,
 }
@@ -252,8 +259,16 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
                 std::process::ExitCode::FAILURE
             });
         }
-        Some(Command::Login) => {
-            setup::login(&config.backend).await?;
+        Some(Command::Login { no_browser, status }) => {
+            if status {
+                let ok = setup::login_status(&config.backend).await?;
+                return Ok(if ok {
+                    OK
+                } else {
+                    std::process::ExitCode::FAILURE
+                });
+            }
+            setup::login_with_options(&config.backend, no_browser).await?;
             return Ok(OK);
         }
         Some(Command::Logout) => {
@@ -856,6 +871,8 @@ async fn run_event_loop(
     let mut kitty_resized = false;
     let mut last_cursor: Option<VimMode> = None;
     let mut last_title = String::new();
+    let osc94_on = xagy::app::notify::osc94_enabled();
+    let mut last_osc94 = xagy::app::notify::Osc94State::Hidden;
     // In a task of its own: xagy must also end while it waits for something
     let (closing_tx, mut closing) = mpsc::unbounded_channel::<()>();
     tokio::spawn(async move {
@@ -907,6 +924,14 @@ async fn run_event_loop(
             if title != last_title {
                 let _ = execute!(io::stdout(), SetTitle(&title));
                 last_title = title;
+            }
+            if osc94_on {
+                let next_osc94 = xagy::app::notify::desired_osc94_state(app);
+                if next_osc94 != last_osc94 {
+                    let _ = io::stdout()
+                        .write_all(xagy::app::notify::format_osc94(next_osc94).as_bytes());
+                    last_osc94 = next_osc94;
+                }
             }
             let _ = io::stdout().write_all(b"\x1b[?2026l");
             let _ = io::stdout().flush();
@@ -960,6 +985,7 @@ async fn run_event_loop(
                 last_cursor = None;
                 last_title.clear();
                 last_kitty_keys.clear();
+                last_osc94 = xagy::app::notify::Osc94State::Hidden;
             }
             reader = EventStream::new();
             if let Err(e) = result {
@@ -1253,6 +1279,11 @@ fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    if xagy::app::notify::osc94_enabled() {
+        let _ = io::stdout().write_all(
+            xagy::app::notify::format_osc94(xagy::app::notify::Osc94State::Hidden).as_bytes(),
+        );
+    }
     let _ = write_kitty_clear(&mut io::stdout());
     let _ = execute!(
         io::stdout(),
@@ -1274,6 +1305,11 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
 
 /// Give the terminal back without a `Terminal`, after a crash or while xagy hangs.
 fn restore_screen() {
+    if xagy::app::notify::osc94_enabled() {
+        let _ = io::stdout().write_all(
+            xagy::app::notify::format_osc94(xagy::app::notify::Osc94State::Hidden).as_bytes(),
+        );
+    }
     let _ = write_kitty_clear(&mut io::stdout());
     let _ = execute!(
         io::stdout(),

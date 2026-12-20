@@ -851,6 +851,8 @@ pub struct AppState {
     pub diff_scroll: usize,
     pub diff_max_scroll: usize,
     pub diff_style: DiffStyle,
+    pub diff_filter: String,
+    pub diff_filter_editing: bool,
 
     // Composer & modals
     pub composer: ComposerState,
@@ -1122,6 +1124,8 @@ impl AppState {
             diff_scroll: 0,
             diff_max_scroll: 0,
             diff_style,
+            diff_filter: String::new(),
+            diff_filter_editing: false,
             composer: ComposerState::default(),
             modal: ActiveModal::None,
             session_list: Vec::new(),
@@ -2322,6 +2326,7 @@ impl AppState {
         self.session_id = Some(init.session_id.clone());
         self.stop_working();
         self.diff_inspector_open = false;
+        self.diff_filter_editing = false;
         self.conv_follow_tail = true;
         self.preview_chat_image = None;
         self.usage_scroll = 0;
@@ -2351,6 +2356,8 @@ impl AppState {
             self.total_thought_tokens = 0;
             self.total_tokens = 0;
             self.diff_selected_file = 0;
+            self.diff_filter.clear();
+            self.diff_filter_editing = false;
             self.speed.reset();
         }
         self.cached_session_images = if self.turns.is_empty() {
@@ -2702,13 +2709,29 @@ impl AppState {
         }
     }
 
+    /// Indices into `changed_files` matching the current `/diff` filter.
+    pub fn filtered_changed_file_indices(&self) -> Vec<usize> {
+        let filter = crate::ui::diff_inspector::parse_diff_filter(&self.diff_filter);
+        self.changed_files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| crate::ui::diff_inspector::file_matches_filter(f, &filter))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     /// Completed assistant turns with ACP `messageId`s for per-turn `/fork`, as `(turn_idx, message_id, preview)`.
     pub fn forkable_turns(&self) -> Vec<(usize, String, String)> {
         let mut last_user: Option<String> = None;
         let mut out = Vec::new();
         for (idx, turn) in self.turns.iter().enumerate() {
             match turn {
-                Turn::User { text, .. } => {
+                Turn::User {
+                    text,
+                    images,
+                    media,
+                    ..
+                } => {
                     let line = text
                         .lines()
                         .find(|l| !l.trim().is_empty())
@@ -2716,6 +2739,10 @@ impl AppState {
                         .trim();
                     if !line.is_empty() {
                         last_user = Some(line.chars().take(60).collect());
+                    } else if !images.is_empty() || !media.is_empty() {
+                        last_user = Some("(attached media)".to_string());
+                    } else {
+                        last_user = None;
                     }
                 }
                 Turn::Assistant {

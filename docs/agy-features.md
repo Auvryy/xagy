@@ -1,6 +1,6 @@
 # agy features in xagy
 
-xagy runs your installed `agy`, so both use the same models, tools, MCP servers, plugins, skills, hooks and chat history. This page lists what `agy` offers and where to find it in xagy. It was checked against **agy 1.5.30**.
+xagy runs your installed `agy`, so both use the same models, tools, MCP servers, plugins, skills, hooks and chat history. This page lists what `agy` offers and where to find it in xagy. It was checked against **agy 1.6.1**.
 
 "Same" means that the command does the same job. It can look different.
 
@@ -103,6 +103,7 @@ Press `e` there to open `settings.json` in your editor.
 | `agy update` | Run `agy update`, or type `/update` in xagy |
 | `agy login` / `agy logout` | `xagy login` (`--status`, `--no-browser`) and `xagy logout` delegate to `agy` when available |
 | `agy mcp`, `agy plugin`, `agy conversations` | Run them with `agy`. Both programs see the changes. `/resume` can also delete conversations. |
+| `agy agentview`, `agy server`, `--hub` | Run them with `agy` when you want its multi-conversation Agent View, shared server, or local browser UI |
 
 ## When agy gets new features
 

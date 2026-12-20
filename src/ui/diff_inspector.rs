@@ -7,13 +7,118 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::AppState;
-use crate::app::state::{display_path, wrap_code};
+use crate::app::state::{ChangedFileRecord, display_path, wrap_code};
 use crate::config::DiffStyle;
 use crate::diff::{DiffDocument, DiffLineKind, SplitDiffCell};
 use crate::markdown::{Join, Row};
 use crate::theme::ThemePalette;
 use crate::ui::layout::{draw_hline, render_sleek_scrollbar};
 use crate::ui::modals::{put_str, text_width};
+
+/// Parsed `/diff` filter supporting `f:<pat>`, `-f:<pat>`, and content search terms.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffFilter {
+    pub include_paths: Vec<String>,
+    pub exclude_paths: Vec<String>,
+    pub content_terms: Vec<String>,
+}
+
+impl DiffFilter {
+    pub fn is_empty(&self) -> bool {
+        self.include_paths.is_empty()
+            && self.exclude_paths.is_empty()
+            && self.content_terms.is_empty()
+    }
+}
+
+pub fn parse_diff_filter(raw: &str) -> DiffFilter {
+    let mut filter = DiffFilter::default();
+    for token in raw.split_whitespace() {
+        let lower = token.to_lowercase();
+        if let Some(pat) = lower.strip_prefix("-f:") {
+            if !pat.is_empty() {
+                filter.exclude_paths.push(pat.to_string());
+            }
+        } else if let Some(pat) = lower.strip_prefix("f:") {
+            if !pat.is_empty() {
+                filter.include_paths.push(pat.to_string());
+            }
+        } else {
+            filter.content_terms.push(lower);
+        }
+    }
+    filter
+}
+
+/// Case-insensitive glob match (`*` and `?`), or substring match when no wildcard is present.
+pub fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
+    let p = pattern.replace('\\', "/").to_lowercase();
+    let t = text.replace('\\', "/").to_lowercase();
+    if !p.contains('*') && !p.contains('?') {
+        return t.contains(&p);
+    }
+    let pb: Vec<char> = p.chars().collect();
+    let tb: Vec<char> = t.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == '?' || pb[pi] == tb[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pb.len() && pb[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == '*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
+pub fn path_matches(path: &str, filter: &DiffFilter) -> bool {
+    if !filter.include_paths.is_empty()
+        && !filter
+            .include_paths
+            .iter()
+            .any(|pat| wildcard_match_ci(pat, path))
+    {
+        return false;
+    }
+    if filter
+        .exclude_paths
+        .iter()
+        .any(|pat| wildcard_match_ci(pat, path))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn file_matches_filter(file: &ChangedFileRecord, filter: &DiffFilter) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    if !path_matches(&file.path, filter) {
+        return false;
+    }
+    filter.content_terms.iter().all(|term| {
+        file.path.to_lowercase().contains(term)
+            || file
+                .latest_diff
+                .unified
+                .iter()
+                .any(|l| l.kind != DiffLineKind::HunkHeader && l.text.to_lowercase().contains(term))
+    })
+}
 
 /// The open diff as rows for the screen, until it or the look changes.
 #[derive(Debug, Default)]
@@ -27,74 +132,198 @@ const SPLIT_GUTTER: usize = 7;
 const UNIFIED_GUTTER: usize = 12;
 
 pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) {
+    if app.changed_files.is_empty() {
+        return;
+    }
+    let matched = app.filtered_changed_file_indices();
+    if !matched.is_empty() && !matched.contains(&app.diff_selected_file) {
+        app.diff_selected_file = matched[0];
+        app.diff_scroll = 0;
+    }
+    let parsed = parse_diff_filter(&app.diff_filter);
+    let show_filter_bar = app.diff_filter_editing || !app.diff_filter.is_empty();
     let p = &app.palette;
     let bg = p.bg_base;
-    let Some(file) = app.changed_files.get(app.diff_selected_file) else {
-        return;
-    };
-    let doc = &file.latest_diff;
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(area);
+    let (header_area, filter_area, hline_area, body_area) = if show_filter_bar {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(area);
+        (chunks[0], Some(chunks[1]), chunks[2], chunks[3])
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(area);
+        (chunks[0], None, chunks[1], chunks[2])
+    };
 
     let other = match app.diff_style {
         DiffStyle::Unified => "split",
         DiffStyle::Split => "unified",
     };
-    let mut hints = vec!["[Esc] close".to_string(), format!("[s] {other}")];
-    if app.changed_files.len() > 1 {
-        let (at, all) = (app.diff_selected_file + 1, app.changed_files.len());
-        hints.insert(1, format!("[n/p] file {at}/{all}"));
-    }
-    let counts = [
-        (format!("  +{}", doc.additions), p.diff_add_fg),
-        (format!(" -{}", doc.deletions), p.diff_del_fg),
+    let esc_hint = if !app.diff_filter.is_empty() {
+        "[Esc] clear"
+    } else {
+        "[Esc] close"
+    };
+    let mut hints = vec![
+        esc_hint.to_string(),
+        "[/] filter".to_string(),
+        format!("[s] {other}"),
     ];
-    let counts_w: u16 = counts.iter().map(|c| text_width(&c.0)).sum();
+    if matched.is_empty() {
+        hints.insert(1, format!("[n/p] 0/{}", app.changed_files.len()));
+    } else if matched.len() > 1 || !app.diff_filter.is_empty() {
+        let pos = matched
+            .iter()
+            .position(|&i| i == app.diff_selected_file)
+            .unwrap_or(0)
+            + 1;
+        hints.insert(1, format!("[n/p] file {pos}/{}", matched.len()));
+    }
+
+    let bold = Style::default().bg(bg).add_modifier(Modifier::BOLD);
+    let active_file = (!matched.is_empty())
+        .then(|| app.changed_files.get(app.diff_selected_file))
+        .flatten();
+    let counts = active_file.map(|f| {
+        [
+            (format!("  +{}", f.latest_diff.additions), p.diff_add_fg),
+            (format!(" -{}", f.latest_diff.deletions), p.diff_del_fg),
+        ]
+    });
+    let counts_w: u16 = counts
+        .as_ref()
+        .map_or(0, |cs| cs.iter().map(|c| text_width(&c.0)).sum());
     let title_w = text_width("  DIFF // ");
     let room = area.width.saturating_sub(title_w + counts_w + 4);
     while hints.len() > 1 && text_width(&hints.join("  ")) + 16 > room {
         hints.pop();
     }
     let hints = hints.join("  ");
+    let display_name = active_file.map_or("(no matches)", |f| f.latest_diff.path.as_str());
     let path = display_path(
-        &doc.path,
+        display_name,
         room.saturating_sub(text_width(&hints)).max(8) as usize,
     );
-    let bold = Style::default().bg(bg).add_modifier(Modifier::BOLD);
     let mut spans = vec![
         Span::styled("  DIFF // ", bold.fg(p.accent_primary)),
         Span::styled(path, bold.fg(p.fg_primary)),
     ];
-    for (text, color) in counts {
-        spans.push(Span::styled(text, Style::default().fg(color).bg(bg)));
+    if let Some(cs) = counts {
+        for (text, color) in cs {
+            spans.push(Span::styled(text, Style::default().fg(color).bg(bg)));
+        }
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), chunks[0]);
+    frame.render_widget(Paragraph::new(Line::from(spans)), header_area);
     let hints_w = text_width(&hints);
     put_str(
         frame.buffer_mut(),
-        chunks[0].right().saturating_sub(hints_w + 2),
-        chunks[0].y,
+        header_area.right().saturating_sub(hints_w + 2),
+        header_area.y,
         &hints,
         Style::default().fg(p.fg_dim).bg(bg),
         hints_w,
     );
-    draw_hline(chunks[1], frame.buffer_mut(), p.divider, bg, None);
+
+    if let Some(fa) = filter_area {
+        let count_lbl = format!("{}/{} files", matched.len(), app.changed_files.len());
+        let count_w = text_width(&count_lbl);
+        let label = "  Filter: ";
+        let label_w = text_width(label);
+        let label_style = if app.diff_filter_editing {
+            bold.fg(p.accent_primary)
+        } else {
+            Style::default().fg(p.fg_muted).bg(bg)
+        };
+        let buf = frame.buffer_mut();
+        put_str(buf, fa.x, fa.y, label, label_style, label_w);
+        let query_room = fa.width.saturating_sub(label_w + count_w + 4);
+        if app.diff_filter.is_empty() && app.diff_filter_editing {
+            put_str(buf, fa.x + label_w, fa.y, "▏", bold.fg(p.accent_primary), 1);
+            if query_room > 2 {
+                put_str(
+                    buf,
+                    fa.x + label_w + 1,
+                    fa.y,
+                    "type text, f:*.rs, or -f:tests…",
+                    Style::default().fg(p.fg_dim).bg(bg),
+                    query_room - 1,
+                );
+            }
+        } else {
+            let mut shown = app.diff_filter.as_str();
+            let max_text = query_room.saturating_sub(u16::from(app.diff_filter_editing));
+            while text_width(shown) > max_text {
+                let mut chars = shown.chars();
+                chars.next();
+                shown = chars.as_str();
+            }
+            let text = if app.diff_filter_editing {
+                format!("{shown}▏")
+            } else {
+                shown.to_string()
+            };
+            put_str(
+                buf,
+                fa.x + label_w,
+                fa.y,
+                &text,
+                Style::default().fg(p.fg_primary).bg(bg),
+                query_room,
+            );
+        }
+        put_str(
+            buf,
+            fa.right().saturating_sub(count_w + 2),
+            fa.y,
+            &count_lbl,
+            Style::default().fg(p.fg_dim).bg(bg),
+            count_w,
+        );
+    }
+
+    draw_hline(hline_area, frame.buffer_mut(), p.divider, bg, None);
 
     let inner = Rect {
-        x: chunks[2].x.saturating_add(2),
-        y: chunks[2].y,
-        width: chunks[2].width.saturating_sub(4),
-        height: chunks[2].height,
+        x: body_area.x.saturating_add(2),
+        y: body_area.y,
+        width: body_area.width.saturating_sub(4),
+        height: body_area.height,
     };
+
+    let Some(file) = active_file else {
+        app.diff_max_scroll = 0;
+        app.diff_scroll = 0;
+        let msg = format!(
+            "No changed files match \"{}\" (press / to edit or Esc to clear)",
+            app.diff_filter
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::default().fg(p.fg_dim).bg(bg),
+            ))),
+            inner,
+        );
+        return;
+    };
+    let doc = &file.latest_diff;
+
     let key = {
         let mut hasher = DefaultHasher::new();
+        (&doc.path, &app.diff_filter).hash(&mut hasher);
         for line in &doc.unified {
             (&line.text, line.old_line, line.new_line).hash(&mut hasher);
         }
@@ -104,8 +333,8 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
     };
     if app.diff_rows.key != key {
         let rows = match app.diff_style {
-            DiffStyle::Unified => unified(doc, inner.width as usize, p),
-            DiffStyle::Split => split(doc, inner.width as usize, p),
+            DiffStyle::Unified => unified(doc, inner.width as usize, p, &parsed.content_terms),
+            DiffStyle::Split => split(doc, inner.width as usize, p, &parsed.content_terms),
         };
         app.diff_rows = DiffRows { key, rows };
     }
@@ -136,9 +365,9 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
 
     if total > view_h {
         let sb_area = Rect {
-            x: chunks[2].x + chunks[2].width.saturating_sub(1),
+            x: body_area.x + body_area.width.saturating_sub(1),
             width: 1,
-            ..chunks[2]
+            ..body_area
         };
         render_sleek_scrollbar(frame, sb_area, total, view_h, app.diff_scroll, p);
     }
@@ -157,7 +386,71 @@ fn number(line: Option<usize>, width: usize) -> String {
     format!("{text:>width$}")
 }
 
-fn unified(doc: &DiffDocument, width: usize, p: &ThemePalette) -> Vec<Row> {
+fn match_term_at(chars: &[(usize, char)], start: usize, term: &[char]) -> Option<usize> {
+    if term.is_empty() {
+        return None;
+    }
+    let mut ti = 0usize;
+    let mut i = start;
+    while ti < term.len() {
+        let (_, ch) = *chars.get(i)?;
+        for lc in ch.to_lowercase() {
+            if term.get(ti) != Some(&lc) {
+                return None;
+            }
+            ti += 1;
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
+fn highlight_terms_spans(
+    text: &str,
+    terms: &[String],
+    base: Style,
+    hl: Style,
+) -> Vec<Span<'static>> {
+    if terms.is_empty() || text.is_empty() {
+        return vec![Span::styled(text.to_string(), base)];
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let parsed_terms: Vec<Vec<char>> = terms
+        .iter()
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().collect())
+        .collect();
+    let mut out = Vec::new();
+    let mut run_start = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let best_end = parsed_terms
+            .iter()
+            .filter_map(|t| match_term_at(&chars, i, t))
+            .max();
+        if let Some(end_idx) = best_end {
+            let match_start = chars[i].0;
+            let match_end = chars.get(end_idx).map_or(text.len(), |&(b, _)| b);
+            if run_start < match_start {
+                out.push(Span::styled(text[run_start..match_start].to_string(), base));
+            }
+            out.push(Span::styled(text[match_start..match_end].to_string(), hl));
+            run_start = match_end;
+            i = end_idx;
+        } else {
+            i += 1;
+        }
+    }
+    if run_start < text.len() {
+        out.push(Span::styled(text[run_start..].to_string(), base));
+    }
+    if out.is_empty() {
+        out.push(Span::styled(String::new(), base));
+    }
+    out
+}
+
+fn unified(doc: &DiffDocument, width: usize, p: &ThemePalette, terms: &[String]) -> Vec<Row> {
     let mut out = Vec::new();
     for l in &doc.unified {
         let (sign, number_fg, fg, bg) = match l.kind {
@@ -172,12 +465,15 @@ fn unified(doc: &DiffDocument, width: usize, p: &ThemePalette) -> Vec<Row> {
         let (old, new) = (number(l.old_line, 4), number(l.new_line, 4));
         let mut gutter = format!("{old} {new} {sign} ");
         let gutter_w = gutter.len();
+        let text_style = Style::default().fg(fg).bg(bg);
+        let hl_style = Style::default()
+            .fg(fg)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
         let mut join = Join::Newline;
         for part in wrap_code(&l.text, width.saturating_sub(gutter_w)) {
-            let spans = vec![
-                Span::styled(gutter, Style::default().fg(number_fg).bg(bg)),
-                Span::styled(part, Style::default().fg(fg).bg(bg)),
-            ];
+            let mut spans = vec![Span::styled(gutter, Style::default().fg(number_fg).bg(bg))];
+            spans.extend(highlight_terms_spans(&part, terms, text_style, hl_style));
             out.push(Row {
                 line: Line::from(spans),
                 gutter: gutter_w as u16,
@@ -194,7 +490,7 @@ fn half_width(width: usize) -> usize {
     width.saturating_sub(3) / 2
 }
 
-fn split(doc: &DiffDocument, width: usize, p: &ThemePalette) -> Vec<Row> {
+fn split(doc: &DiffDocument, width: usize, p: &ThemePalette, terms: &[String]) -> Vec<Row> {
     let half = half_width(width);
     let divider = || Span::styled(" │ ", Style::default().fg(p.divider).bg(p.bg_base));
     let mut out = Vec::new();
@@ -210,15 +506,13 @@ fn split(doc: &DiffDocument, width: usize, p: &ThemePalette) -> Vec<Row> {
         let (left, right) = (parts(&row.left), parts(&row.right));
         for i in 0..left.len().max(right.len()).max(1) {
             let mut line = Line::default();
-            line.push_span(split_cell(row.left.as_ref(), left.get(i), i == 0, half, p));
+            for sp in split_cell(row.left.as_ref(), left.get(i), i == 0, half, p, terms) {
+                line.push_span(sp);
+            }
             line.push_span(divider());
-            line.push_span(split_cell(
-                row.right.as_ref(),
-                right.get(i),
-                i == 0,
-                half,
-                p,
-            ));
+            for sp in split_cell(row.right.as_ref(), right.get(i), i == 0, half, p, terms) {
+                line.push_span(sp);
+            }
             out.push(Row {
                 line,
                 gutter: 0,
@@ -235,9 +529,13 @@ fn split_cell(
     first: bool,
     width: usize,
     p: &ThemePalette,
-) -> Span<'static> {
+    terms: &[String],
+) -> Vec<Span<'static>> {
     let (Some(cell), Some(text)) = (cell, text) else {
-        return Span::styled(" ".repeat(width), Style::default().bg(p.bg_base));
+        return vec![Span::styled(
+            " ".repeat(width),
+            Style::default().bg(p.bg_base),
+        )];
     };
     let (fg, bg, sign) = match cell.kind {
         DiffLineKind::Add => (p.diff_add_fg, p.diff_add_bg, '+'),
@@ -250,8 +548,63 @@ fn split_cell(
         " ".repeat(SPLIT_GUTTER)
     };
     let pad = width.saturating_sub(SPLIT_GUTTER + text_width(text) as usize);
-    Span::styled(
-        format!("{gutter}{text}{}", " ".repeat(pad)),
-        Style::default().fg(fg).bg(bg),
-    )
+    let base = Style::default().fg(fg).bg(bg);
+    let hl = base.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    let mut spans = vec![Span::styled(gutter, base)];
+    spans.extend(highlight_terms_spans(text, terms, base, hl));
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), base));
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_diff_filter_and_matches_paths_and_content() {
+        let parsed = parse_diff_filter("f:src/*.rs -f:*test* PrintLn");
+        assert_eq!(parsed.include_paths, vec!["src/*.rs"]);
+        assert_eq!(parsed.exclude_paths, vec!["*test*"]);
+        assert_eq!(parsed.content_terms, vec!["println"]);
+
+        assert!(wildcard_match_ci("src/*.rs", "src/ui/diff.rs"));
+        assert!(!wildcard_match_ci("src/*.rs", "docs/readme.md"));
+        assert!(wildcard_match_ci("ui/", "src/ui/diff.rs"));
+        assert!(wildcard_match_ci("src\\*.rs", "src/main.rs"));
+        assert!(wildcard_match_ci("a?c.rs", "abc.rs"));
+        assert!(!wildcard_match_ci("a?c.rs", "abbc.rs"));
+
+        let f_main = ChangedFileRecord {
+            path: "src/main.rs".to_string(),
+            additions: 1,
+            deletions: 0,
+            latest_diff: DiffDocument::from_texts("src/main.rs", "", "println!(\"hi\");\n"),
+            tool_call_id: "1".to_string(),
+        };
+        let f_test = ChangedFileRecord {
+            path: "src/main_test.rs".to_string(),
+            additions: 1,
+            deletions: 0,
+            latest_diff: DiffDocument::from_texts("src/main_test.rs", "", "println!(\"t\");\n"),
+            tool_call_id: "2".to_string(),
+        };
+        let f_doc = ChangedFileRecord {
+            path: "docs/note.md".to_string(),
+            additions: 1,
+            deletions: 0,
+            latest_diff: DiffDocument::from_texts("docs/note.md", "", "println example\n"),
+            tool_call_id: "3".to_string(),
+        };
+
+        assert!(file_matches_filter(&f_main, &parsed));
+        assert!(!file_matches_filter(&f_test, &parsed));
+        assert!(!file_matches_filter(&f_doc, &parsed));
+        assert!(file_matches_filter(&f_doc, &DiffFilter::default()));
+        assert!(!file_matches_filter(
+            &f_main,
+            &parse_diff_filter("nonexistent")
+        ));
+    }
 }

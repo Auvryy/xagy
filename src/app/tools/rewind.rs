@@ -31,7 +31,7 @@ fn messages(answer: &Value) -> Vec<Message> {
     let steps = answer["steps"].as_array().map_or(&[][..], Vec::as_slice);
     let text = |step: &Value| {
         let input = &step["userInput"];
-        match input["userResponse"].as_str() {
+        let text = match input["userResponse"].as_str() {
             Some(text) if !text.is_empty() => text.to_string(),
             _ => input["items"]
                 .as_array()
@@ -40,6 +40,15 @@ fn messages(answer: &Value) -> Vec<Message> {
                 .filter_map(|i| i["text"].as_str())
                 .collect::<Vec<_>>()
                 .join("\n"),
+        };
+        if !text.trim().is_empty() {
+            text
+        } else if input["media"].as_array().is_some_and(|a| !a.is_empty())
+            || input["items"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            "(attached media)".to_string()
+        } else {
+            String::new()
         }
     };
     steps
@@ -280,13 +289,21 @@ mod tests {
             {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"userResponse": "one"}},
             {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE"},
             {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": "two"}]}},
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"media": [{"mimeType": "image/png"}]}},
             {"type": "CORTEX_STEP_TYPE_USER_INPUT"},
         ]});
         let found: Vec<_> = messages(&answer)
             .into_iter()
             .map(|m| (m.step, m.text))
             .collect();
-        assert_eq!(found, [(0, "one".to_string()), (2, "two".to_string())]);
+        assert_eq!(
+            found,
+            [
+                (0, "one".to_string()),
+                (2, "two".to_string()),
+                (3, "(attached media)".to_string()),
+            ]
+        );
         assert!(messages(&json!({})).is_empty());
     }
 }

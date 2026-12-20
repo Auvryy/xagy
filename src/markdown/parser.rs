@@ -75,8 +75,10 @@ pub fn render_markdown(
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TASKLISTS);
 
+    // Expand local `<agent-embed>` HTML artifacts before parsing Markdown.
+    let expanded = crate::markdown::embed::expand_agent_embeds(raw);
     // A code block that is still being written counts as one
-    let parser = Parser::new_ext(raw, opts);
+    let parser = Parser::new_ext(expanded.as_ref(), opts);
     let mut out = RenderedMarkdown::default();
 
     let mut style_stack: Vec<Style> = vec![Style::default().fg(palette.fg_primary)];
@@ -297,7 +299,10 @@ pub fn render_markdown(
                 TagEnd::Link | TagEnd::Image => {
                     style_stack.pop();
                     // Otherwise nobody could see or open the address
-                    if let Some(url) = links.pop().filter(|u| u.starts_with("http")) {
+                    if let Some(url) = links
+                        .pop()
+                        .filter(|u| u.starts_with("http") || u.starts_with("file://"))
+                    {
                         let shown = if in_table {
                             current_cell.ends_with(&url)
                         } else {

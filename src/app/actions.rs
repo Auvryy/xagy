@@ -120,7 +120,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                 return;
             }
             KeyCode::Char('v' | 'V') => {
-                if shift {
+                if shift || (app.diff_inspector_open && app.diff_filter_editing) {
                     paste_text_from_clipboard(app);
                 } else if app.modal == ActiveModal::None {
                     paste_image_from_clipboard(app);
@@ -329,6 +329,11 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         | ActiveModal::None => {}
     }
 
+    if app.diff_inspector_open && app.diff_filter_editing {
+        handle_diff_filter_key(app, key);
+        return;
+    }
+
     // While the chat is scrolled up, Esc goes back to the bottom first
     if key.code == KeyCode::Esc
         && app.scrolled_up()
@@ -380,7 +385,24 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     // 4. Diff Inspector focus
     if app.diff_inspector_open && app.focus == Focus::DiffInspector {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q' | 'd') => {
+            KeyCode::Char('/') => {
+                app.diff_filter_editing = true;
+            }
+            KeyCode::Esc => {
+                if !app.diff_filter.is_empty() {
+                    app.diff_filter.clear();
+                    app.diff_scroll = 0;
+                } else {
+                    app.diff_inspector_open = false;
+                    app.focus = if app.sidebar_rect.is_some() && app.show_inspector {
+                        Focus::Sidebar
+                    } else {
+                        Focus::Conversation
+                    };
+                }
+            }
+            KeyCode::Char('q' | 'd') => {
+                app.diff_filter_editing = false;
                 app.diff_inspector_open = false;
                 app.focus = if app.sidebar_rect.is_some() && app.show_inspector {
                     Focus::Sidebar
@@ -405,17 +427,27 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             KeyCode::Char('k') | KeyCode::Up => {
                 app.diff_scroll = scroll_by(app.diff_scroll, -1, app.diff_max_scroll);
             }
-            KeyCode::Char('n') if !app.changed_files.is_empty() => {
-                app.diff_selected_file = (app.diff_selected_file + 1) % app.changed_files.len();
-                app.diff_scroll = 0;
+            KeyCode::Char('n') => {
+                let matched = app.filtered_changed_file_indices();
+                if !matched.is_empty() {
+                    let pos = matched
+                        .iter()
+                        .position(|&i| i == app.diff_selected_file)
+                        .unwrap_or(0);
+                    app.diff_selected_file = matched[(pos + 1) % matched.len()];
+                    app.diff_scroll = 0;
+                }
             }
-            KeyCode::Char('p') if !app.changed_files.is_empty() => {
-                app.diff_selected_file = if app.diff_selected_file == 0 {
-                    app.changed_files.len() - 1
-                } else {
-                    app.diff_selected_file - 1
-                };
-                app.diff_scroll = 0;
+            KeyCode::Char('p' | 'N') => {
+                let matched = app.filtered_changed_file_indices();
+                if !matched.is_empty() {
+                    let pos = matched
+                        .iter()
+                        .position(|&i| i == app.diff_selected_file)
+                        .unwrap_or(0);
+                    app.diff_selected_file = matched[(pos + matched.len() - 1) % matched.len()];
+                    app.diff_scroll = 0;
+                }
             }
             _ => {}
         }
@@ -1947,6 +1979,12 @@ pub fn handle_paste_event(app: &mut AppState, text: &str) {
             }
         }
         ActiveModal::None => {
+            if app.diff_inspector_open && app.diff_filter_editing {
+                let clean: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+                app.diff_filter.push_str(&clean);
+                snap_diff_selection(app);
+                return;
+            }
             app.focus = Focus::Composer;
             if app.config.ui.vim_mode {
                 vim::prepare_paste(&mut app.composer);
@@ -2213,8 +2251,41 @@ pub(super) fn open_diff_inspector(app: &mut AppState) {
     };
     app.diff_selected_file = file_idx;
     app.diff_scroll = 0;
+    app.diff_filter_editing = false;
+    if !app.diff_filter.is_empty() && !app.filtered_changed_file_indices().contains(&file_idx) {
+        app.diff_filter.clear();
+    }
     app.diff_inspector_open = true;
     app.focus = Focus::DiffInspector;
+}
+
+fn snap_diff_selection(app: &mut AppState) {
+    let matched = app.filtered_changed_file_indices();
+    if let Some(&first) = matched.first()
+        && !matched.contains(&app.diff_selected_file)
+    {
+        app.diff_selected_file = first;
+    }
+    app.diff_scroll = 0;
+}
+
+fn handle_diff_filter_key(app: &mut AppState, key: KeyEvent) {
+    match key.code {
+        KeyCode::Enter | KeyCode::Esc => {
+            app.diff_filter_editing = false;
+        }
+        _ if editing::handle_filter_key(&mut app.diff_filter, key) => {
+            snap_diff_selection(app);
+        }
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            app.diff_filter.push(c);
+            snap_diff_selection(app);
+        }
+        _ => {}
+    }
 }
 
 fn step_theme_picker(app: &mut AppState, down: bool) {

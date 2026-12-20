@@ -5125,3 +5125,562 @@ async fn edge_cases_delete_unused_requeue_confirm_s_thinking_rows_and_apply_effo
     apply_effort(&mut app, &backend, "high", false).await;
     assert_eq!(app.current_model_id.as_deref(), Some("my-model-v2-high"));
 }
+
+async fn setup_mock_app() -> (
+    AppState,
+    Arc<MockAcpBackend>,
+    Arc<dyn AcpBackend>,
+    mpsc::UnboundedReceiver<BackendEvent>,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mock = Arc::new(MockAcpBackend::new(tx));
+    let backend: Arc<dyn AcpBackend> = mock.clone();
+    let _ = backend.initialize().await.unwrap();
+    let sess = backend
+        .load_session("demo-session-001", "/tmp")
+        .await
+        .unwrap();
+    let mut app = AppState::new(Config::default(), "/tmp".to_string());
+    app.sidebar_open = true;
+    app.is_demo = true;
+    app.orch_settings_path = None;
+    app.agy_settings = AgySettings::load(None, None);
+    app.last_model_path = None;
+    app.favorites_path = None;
+    app.config_save_path = None;
+    app.usage_cache_path = None;
+    app.draft_images_dir = None;
+    app.session_images_dir = None;
+    app.apply_session_init(sess, false);
+    while let Ok(ev) = rx.try_recv() {
+        app.handle_backend_event(ev);
+    }
+    (app, mock, backend, rx)
+}
+
+#[tokio::test]
+async fn per_turn_fork_command_and_picker_truncate_turns_and_pass_message_id() {
+    use xagy::app::tools::Tool;
+
+    let (mut app, mock, backend, _rx) = setup_mock_app().await;
+    app.turns = vec![
+        Turn::User {
+            prompt_index: 1,
+            text: "First question".to_string(),
+            images: Vec::new(),
+            media: Vec::new(),
+        },
+        Turn::Assistant {
+            thinking: String::new(),
+            thinking_expanded: false,
+            thinking_started_at: None,
+            thinking_duration_ms: 0,
+            text: "First answer".to_string(),
+            streaming: false,
+            message_id: Some("step-1".to_string()),
+        },
+        Turn::User {
+            prompt_index: 2,
+            text: "Second question".to_string(),
+            images: Vec::new(),
+            media: Vec::new(),
+        },
+        Turn::Assistant {
+            thinking: String::new(),
+            thinking_expanded: false,
+            thinking_started_at: None,
+            thinking_duration_ms: 0,
+            text: "Second answer".to_string(),
+            streaming: false,
+            message_id: Some("step-2".to_string()),
+        },
+    ];
+    app.prompt_count = 2;
+
+    command(&mut app, &backend, "/fork pick").await;
+    assert_eq!(app.modal, ActiveModal::Panel);
+    let panel = app.panel.as_ref().unwrap();
+    assert_eq!(panel.tool, Tool::Fork);
+    assert_eq!(panel.rows.len(), 2);
+    assert_eq!(panel.selected, 1);
+
+    // Move to turn #1 and press Enter to fork there
+    press(&mut app, &backend, KeyCode::Up).await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(
+        mock.last_fork_message_id.lock().await.as_deref(),
+        Some("step-1")
+    );
+    assert_eq!(app.prompt_count, 1);
+    assert!(matches!(
+        app.turns.last(),
+        Some(Turn::Notice(n)) if n.contains("Forked after turn #1")
+    ));
+
+    // Direct /fork 2 after adding a second turn
+    app.turns.push(Turn::User {
+        prompt_index: 2,
+        text: String::new(),
+        images: Vec::new(),
+        media: vec![xagy::ui::clipboard::MediaAttachment {
+            id: 1,
+            kind: xagy::ui::clipboard::MediaKind::Pdf,
+            name: "doc.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            uri: "file:///tmp/doc.pdf".to_string(),
+            bytes: b"%PDF".to_vec(),
+        }],
+    });
+    app.turns.push(Turn::Assistant {
+        thinking: String::new(),
+        thinking_expanded: false,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+        text: "Read PDF".to_string(),
+        streaming: false,
+        message_id: Some("step-2".to_string()),
+    });
+    app.prompt_count = 2;
+    let forkable = app.forkable_turns();
+    assert_eq!(forkable.len(), 2);
+    assert!(forkable[1].2.starts_with("(attached media)"));
+
+    command(&mut app, &backend, "/fork 2").await;
+    assert_eq!(
+        mock.last_fork_message_id.lock().await.as_deref(),
+        Some("step-2")
+    );
+    assert_eq!(app.prompt_count, 2);
+    assert!(matches!(
+        app.turns.last(),
+        Some(Turn::Notice(n)) if n.contains("Forked after turn #2")
+    ));
+}
+
+#[tokio::test]
+async fn multimodal_attach_command_composer_chips_removal_and_acp_delivery() {
+    use xagy::acp::protocol::PromptAttachment;
+
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_attach_tui_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = dir.join("spec.pdf");
+    let mp3 = dir.join("voice.mp3");
+    std::fs::write(&pdf, b"%PDF-1.4\nhello world\n").unwrap();
+    std::fs::write(&mp3, b"ID3\x04\x00audio-bytes").unwrap();
+
+    let (mut app, mock, backend, _rx) = setup_mock_app().await;
+    let attach = |app: &mut AppState, p: &std::path::Path| {
+        app.focus = Focus::Composer;
+        app.composer.set_text(&format!("/attach {}", p.display()));
+    };
+    attach(&mut app, &pdf);
+    press(&mut app, &backend, KeyCode::Enter).await;
+    attach(&mut app, &mp3);
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.composer.media.len(), 2);
+
+    let screen = draw(&mut app);
+    assert!(screen.contains("[PDF spec.pdf"));
+    assert!(screen.contains("[AUDIO voice.mp3"));
+
+    // Alt+X removes the last media item (voice.mp3)
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+    )
+    .await;
+    assert_eq!(app.composer.media.len(), 1);
+    assert_eq!(app.composer.media[0].name, "spec.pdf");
+
+    // Re-attach mp3 and send both with text
+    attach(&mut app, &mp3);
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.composer.media.len(), 2);
+    app.focus = Focus::Composer;
+    app.composer.set_text("Summarize both");
+    press(&mut app, &backend, KeyCode::Enter).await;
+
+    let sent = mock.last_sent_attachments.lock().await.clone();
+    assert_eq!(sent.len(), 2);
+    assert!(matches!(
+        &sent[0],
+        PromptAttachment::Resource { mime_type, uri, .. }
+            if mime_type == "application/pdf" && uri.ends_with("spec.pdf")
+    ));
+    assert!(matches!(
+        &sent[1],
+        PromptAttachment::Audio { mime_type, .. } if mime_type == "audio/mpeg"
+    ));
+
+    let chat_screen = draw(&mut app);
+    assert!(chat_screen.contains("PDF spec.pdf"));
+
+    // Media-only prompt submits cleanly without text
+    app.streaming = false;
+    attach(&mut app, &pdf);
+    press(&mut app, &backend, KeyCode::Enter).await;
+    app.focus = Focus::Composer;
+    app.composer.lines = vec![String::new()];
+    app.composer.row = 0;
+    app.composer.col = 0;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.composer.media.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn auto_review_escalation_and_child_agent_waiting_permission_routing() {
+    use xagy::app::state::{ActivityTab, AgentKind, AgentStatus, TrackedAgent};
+
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    let child_id = "child-agent-42".to_string();
+    app.tracked_agents.push(TrackedAgent {
+        id: "agent-1".to_string(),
+        name: "Code Auditor".to_string(),
+        kind: AgentKind::Subagent,
+        model: "gemini-4-neon".to_string(),
+        task: "Check temp cleanup".to_string(),
+        status: AgentStatus::Running,
+        started_at: std::time::Instant::now(),
+        duration_ms: None,
+        conversation_id: Some(child_id.clone()),
+    });
+
+    app.handle_backend_event(BackendEvent::PermissionRequested(
+        xagy::acp::protocol::PermissionRequest {
+            rpc_id: json!("p-child-1"),
+            session_id: child_id.clone(),
+            tool_call: Some(ToolCallData {
+                tool_call_id: "tc-child-1".to_string(),
+                name: Some("run_shell".to_string()),
+                title: Some("rm -rf /tmp/out".to_string()),
+                kind: Some("execute".to_string()),
+                raw_input: Some(json!({ "command": "rm -rf /tmp/out" })),
+                meta: Some(json!({
+                    "antigravity": {
+                        "autoReview": {
+                            "decision": "ask",
+                            "reason": "Deletes files outside workspace",
+                            "escalated": true
+                        }
+                    }
+                })),
+                ..Default::default()
+            }),
+            options: vec![xagy::acp::protocol::PermissionOption {
+                option_id: "allow".to_string(),
+                name: "Allow once".to_string(),
+                kind: "allow_once".to_string(),
+            }],
+            meta: None,
+        },
+    ));
+
+    assert_eq!(app.modal, ActiveModal::PermissionPrompt);
+    assert_eq!(app.tracked_agents[0].status, AgentStatus::Waiting);
+    app.set_activity_tab(ActivityTab::Agents);
+    let screen = draw(&mut app);
+    assert!(screen.contains("For Code Auditor (subagent)"));
+    assert!(screen.contains("Auto-review escalated: Deletes files outside workspace"));
+    assert!(screen.contains("waiting for approval"));
+
+    // Answering the prompt returns the child agent to Running
+    press(&mut app, &backend, KeyCode::Char('y')).await;
+    assert_eq!(app.modal, ActiveModal::None);
+    assert_eq!(app.tracked_agents[0].status, AgentStatus::Running);
+}
+
+#[tokio::test]
+async fn usage_indicators_multiselect_live_preview_cancel_save_and_quota_edge_cases() {
+    use xagy::app::agy_data::{QuotaBucket, QuotaGroup, UsageData};
+    use xagy::app::tools::Tool;
+
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_usage_ind_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.json");
+    std::fs::write(&settings_path, "{}\n").unwrap();
+
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    app.orch_settings_path = Some(settings_path.clone());
+    app.context_used = 250_000;
+    app.context_size = 1_000_000;
+    app.usage_data = Some(UsageData {
+        description: "Test Plan".to_string(),
+        groups: vec![
+            QuotaGroup {
+                name: "Special Buckets".to_string(),
+                description: "Mixed edge cases".to_string(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "b-counted".to_string(),
+                        name: "Requests".to_string(),
+                        description: String::new(),
+                        window: "Daily".to_string(),
+                        remaining_fraction: None,
+                        remaining_amount: Some(42),
+                        reset_time: String::new(),
+                    },
+                    QuotaBucket {
+                        id: "b-missing".to_string(),
+                        name: "Unknown".to_string(),
+                        description: String::new(),
+                        window: "Weekly".to_string(),
+                        remaining_fraction: None,
+                        remaining_amount: None,
+                        reset_time: String::new(),
+                    },
+                ],
+            },
+            QuotaGroup {
+                name: "Info Only Group".to_string(),
+                description: "No quota buckets reported".to_string(),
+                buckets: Vec::new(),
+            },
+        ],
+    });
+
+    // Open /settings -> Usage indicators
+    command(&mut app, &backend, "/settings").await;
+    let idx = app
+        .panel
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .position(|r| r.id == "agy:usageIndicators")
+        .unwrap();
+    app.panel.as_mut().unwrap().selected = idx;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.panel.as_ref().unwrap().tool, Tool::MultiSetting);
+
+    // Toggle "context" on: live preview shows ctx 25% on divider, window_title stays clean
+    press(&mut app, &backend, KeyCode::Char(' ')).await;
+    assert!(app.agy_settings.list_has("usageIndicators", "context"));
+    let preview = draw(&mut app);
+    assert!(preview.contains("ctx 25%"));
+    assert!(!xagy::app::status::window_title(&app).contains("ctx "));
+
+    // Toggle "quota" on too, then Esc cancels & rolls back both
+    press(&mut app, &backend, KeyCode::Down).await;
+    press(&mut app, &backend, KeyCode::Char(' ')).await;
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(app.agy_settings.list("usageIndicators").is_empty());
+    assert_eq!(app.panel.as_ref().unwrap().tool, Tool::Settings);
+    let after_cancel = draw(&mut app);
+    assert!(!after_cancel.contains("ctx 25%"));
+
+    // Re-open, toggle "context", press Enter to persist to disk
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.panel.as_ref().unwrap().tool, Tool::MultiSetting);
+    press(&mut app, &backend, KeyCode::Char(' ')).await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved["usageIndicators"], json!(["context"]));
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // /usage renders counted, missing, and 0-bucket informational groups
+    command(&mut app, &backend, "/usage").await;
+    // Demo refresh_usage(0) replaces usage_data with mock data, so inject our edge-case payload now.
+    app.usage_data = Some(UsageData {
+        description: "Test Plan".to_string(),
+        groups: vec![
+            QuotaGroup {
+                name: "Special Buckets".to_string(),
+                description: "Mixed edge cases".to_string(),
+                buckets: vec![
+                    QuotaBucket {
+                        id: "b-counted".to_string(),
+                        name: "Requests".to_string(),
+                        description: String::new(),
+                        window: "Daily".to_string(),
+                        remaining_fraction: None,
+                        remaining_amount: Some(42),
+                        reset_time: String::new(),
+                    },
+                    QuotaBucket {
+                        id: "b-missing".to_string(),
+                        name: "Unknown".to_string(),
+                        description: String::new(),
+                        window: "Weekly".to_string(),
+                        remaining_fraction: None,
+                        remaining_amount: None,
+                        reset_time: String::new(),
+                    },
+                ],
+            },
+            QuotaGroup {
+                name: "Info Only Group".to_string(),
+                description: "No quota buckets reported".to_string(),
+                buckets: Vec::new(),
+            },
+        ],
+    });
+    let usage_screen = draw(&mut app);
+    assert!(usage_screen.contains("42 remaining"));
+    assert!(usage_screen.contains("Quota info unavailable"));
+    assert!(usage_screen.contains("Info Only Group"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn diff_inspector_path_filters_content_search_and_vim_safe_typing() {
+    use xagy::app::state::ChangedFileRecord;
+    use xagy::diff::DiffDocument;
+
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    app.config.ui.vim_mode = true;
+    app.changed_files = vec![
+        ChangedFileRecord {
+            path: "src/main.rs".to_string(),
+            additions: 1,
+            deletions: 0,
+            latest_diff: DiffDocument::from_texts("src/main.rs", "", "println!(\"hello\");\n"),
+            tool_call_id: "1".to_string(),
+        },
+        ChangedFileRecord {
+            path: "src/ui/mod.rs".to_string(),
+            additions: 1,
+            deletions: 0,
+            latest_diff: DiffDocument::from_texts("src/ui/mod.rs", "", "println!(\"ui\");\n"),
+            tool_call_id: "2".to_string(),
+        },
+        ChangedFileRecord {
+            path: "tests/foo.rs".to_string(),
+            additions: 1,
+            deletions: 0,
+            latest_diff: DiffDocument::from_texts("tests/foo.rs", "", "println!(\"t\");\n"),
+            tool_call_id: "3".to_string(),
+        },
+    ];
+
+    command(&mut app, &backend, "/diff").await;
+    assert!(app.diff_inspector_open);
+    assert_eq!(app.focus, Focus::DiffInspector);
+
+    // Enter filter editing with `/` and type filter containing vim-special letters (`g`, `q`, `n`, `p`)
+    press(&mut app, &backend, KeyCode::Char('/')).await;
+    assert!(app.diff_filter_editing);
+    for ch in "f:src/*.rs -f:*ui* println".chars() {
+        press(&mut app, &backend, KeyCode::Char(ch)).await;
+    }
+    assert!(app.diff_filter_editing);
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(!app.diff_filter_editing);
+    assert_eq!(app.filtered_changed_file_indices(), vec![0]);
+    let filtered = draw(&mut app);
+    assert!(filtered.contains("1/3 files"));
+    assert!(filtered.contains("src/main.rs"));
+
+    // Filter matching 0 files renders empty-state message
+    press(&mut app, &backend, KeyCode::Char('/')).await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+    )
+    .await;
+    for ch in "f:*.go".chars() {
+        press(&mut app, &backend, KeyCode::Char(ch)).await;
+    }
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(app.filtered_changed_file_indices().is_empty());
+    let empty_screen = draw(&mut app);
+    assert!(empty_screen.contains("No changed files match"));
+
+    // First Esc clears filter; second Esc closes diff inspector
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(app.diff_filter.is_empty());
+    assert!(app.diff_inspector_open);
+
+    // Narrow to src/ (2 files) and verify n/p cycle only within filtered subset
+    press(&mut app, &backend, KeyCode::Char('/')).await;
+    for ch in "f:src/".chars() {
+        press(&mut app, &backend, KeyCode::Char(ch)).await;
+    }
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert_eq!(app.filtered_changed_file_indices(), vec![0, 1]);
+    app.diff_selected_file = 0;
+    press(&mut app, &backend, KeyCode::Char('n')).await;
+    assert_eq!(app.diff_selected_file, 1);
+    press(&mut app, &backend, KeyCode::Char('n')).await;
+    assert_eq!(app.diff_selected_file, 0);
+    press(&mut app, &backend, KeyCode::Char('p')).await;
+    assert_eq!(app.diff_selected_file, 1);
+
+    // Esc clears filter, then Esc closes
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(app.diff_inspector_open);
+    press(&mut app, &backend, KeyCode::Esc).await;
+    assert!(!app.diff_inspector_open);
+}
+
+#[tokio::test]
+async fn agent_embed_renders_static_html_tables_and_interactive_widget_links_inline() {
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_embed_tui_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = dir.join("report.html");
+    let chart = dir.join("chart.html");
+    std::fs::write(
+        &report,
+        "<h1>Health</h1><table><tr><th>Metric</th><th>Value</th></tr><tr><td>CPU</td><td>14%</td></tr></table>",
+    )
+    .unwrap();
+    std::fs::write(&chart, "<canvas></canvas><script>render()</script>").unwrap();
+
+    let report_uri = xagy::app::tools::uri_of_path(&report.to_string_lossy());
+    let chart_uri = xagy::app::tools::uri_of_path(&chart.to_string_lossy());
+    let (mut app, _mock, _backend, _rx) = setup_mock_app().await;
+    app.turns = vec![Turn::Assistant {
+        thinking: String::new(),
+        thinking_expanded: false,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+        text: format!(
+            "Here are the artifacts:\n\n\
+             <agent-embed src=\"{report_uri}\" />\n\n\
+             <agent-embed src=\"{chart_uri}\" title=\"Live Chart\" />\n\n\
+             ```html\n<agent-embed src=\"{report_uri}\" />\n```"
+        ),
+        streaming: false,
+        message_id: Some("embed-1".to_string()),
+    }];
+
+    let mut term = Terminal::new(TestBackend::new(140, 50)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let screen = buffer_to_string(&term);
+    assert!(screen.contains("Metric"));
+    assert!(screen.contains("Value"));
+    assert!(screen.contains("CPU"));
+    assert!(screen.contains("14%"));
+    assert!(screen.contains("Interactive widget"));
+    assert!(screen.contains("Live Chart"));
+    assert!(screen.contains("file://"));
+    assert!(screen.contains("<agent-embed"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
