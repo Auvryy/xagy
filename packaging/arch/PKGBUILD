@@ -13,7 +13,7 @@ optdepends=(
   'xclip: X11 clipboard integration'
 )
 source=("$pkgname-$pkgver.tar.gz::https://github.com/Auvryy/xagy/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('14717060b6d9ee0836731494c2fd212787af446f7990140db8a02b8c0a2417dc')
+sha256sums=('062b970aa3fff9bcbb4ae7edaa46cc41947e2f5977f9fc1a42e3e9a34b0e0140')
 
 prepare() {
   cd "$pkgname-$pkgver"
