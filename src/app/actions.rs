@@ -103,10 +103,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
     if app.connecting {
         if ctrl && key.code == KeyCode::Char('c') {
             stop_or_quit(app, backend).await;
-        } else if !matches!(
-            key.code,
-            KeyCode::Modifier(_) | KeyCode::Null
-        ) {
+        } else if !matches!(key.code, KeyCode::Modifier(_) | KeyCode::Null) {
             app.set_toast("Loading agy… please wait");
         }
         return;

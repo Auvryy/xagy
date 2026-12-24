@@ -158,8 +158,7 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
                     let x = inner.x.saturating_add(prefix_w);
                     let w = badge_w.min(inner.right().saturating_sub(x));
                     if w > 0 {
-                        app.code_copy_rects
-                            .push((cb.index, Rect::new(x, y, w, 1)));
+                        app.code_copy_rects.push((cb.index, Rect::new(x, y, w, 1)));
                     }
                 }
             }

@@ -5711,7 +5711,8 @@ async fn clicking_code_block_copy_header_copies_that_block() {
         thinking_expanded: false,
         thinking_started_at: None,
         thinking_duration_ms: 0,
-        text: "First:\n\n```bash\necho first\n```\n\nSecond:\n\n```bash\necho second\n```".to_string(),
+        text: "First:\n\n```bash\necho first\n```\n\nSecond:\n\n```bash\necho second\n```"
+            .to_string(),
         streaming: false,
         message_id: Some("copy-click-1".to_string()),
     }];

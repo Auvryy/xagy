@@ -1,6 +1,6 @@
 # agy features in xagy
 
-xagy runs your installed `agy`, so both use the same models, tools, MCP servers, plugins, skills, hooks and chat history. This page lists what `agy` offers and where to find it in xagy. It was checked against **agy 1.6.1**.
+xagy runs your installed `agy`, so both use the same models, tools, MCP servers, plugins, skills, hooks and chat history. This page lists what `agy` offers and where to find it in xagy. It was checked against **agy 1.6.4**.
 
 "Same" means that the command does the same job. It can look different.
 
@@ -9,7 +9,7 @@ xagy runs your installed `agy`, so both use the same models, tools, MCP servers,
 ## What is missing or different
 
 - **Print mode** (`agy -p`) and its options. Use `agy` for scripts.
-- **`--remote-agent`, `--project`, `--new-project`, `--settings` and `--remote-control`** as start options, and **`/credentials`** (`/creds`) for Remote Agents cloud secrets. `/projects` and `/remote-control` work inside xagy.
+- **`--remote-agent`, `--project`, `--new-project`, `--settings`, `--remote-control`, `--server` and `--no-server`** as start options, plus **`/credentials`** (`/creds`) for Remote Agents cloud secrets and **`/detach`** for `agy`'s shared local CLI server. `/projects` and `/remote-control` work inside xagy.
 - **Spoken conversation.** Voice input only turns speech into text.
 - **`/context`** shows the total (aligned with the auto-compaction ceiling), not the per-category breakdown.
 - **`/theme`** changes the colors of xagy. The color schemes of agy do not apply here.
@@ -68,7 +68,7 @@ Voice input, changing the credits setting and turning on remote control were tes
 | Interrupt | `Esc` or `Ctrl+C` |
 | Sending more messages | Follows the setting "Messages while agy works": held until agy is done, or sent at once |
 | Notifications | Follows the setting "Notifications", when the terminal window is not focused, plus OSC 9;4 terminal progress (`AGY_CLI_OSC94`) |
-| HTML widgets (`<agent-embed>`) | Static local HTML widgets render inline as Markdown; interactive widgets show a notice with a clickable `file://` link |
+| HTML widgets (`<agent-embed>`) | Renders a sibling `.md` file (same name) when present (`agy` 1.6.2+); otherwise renders static local HTML inline as Markdown, or shows an interactive widget notice with a clickable `file://` link |
 
 ## Prompt
 
@@ -86,7 +86,7 @@ Voice input, changing the credits setting and turning on remote control were tes
 `/settings` shows the agy settings that matter in xagy, saved in the same file that agy uses. xagy only writes the one you change.
 
 - **Used by both:** agent mode at start, tool permission, plan review, files outside the workspace, terminal sandbox, AI credits, usage indicators (`context`, `quota`, `reset`), messages while agy works, notifications, external editor, model provider.
-- **Not shown, because they only change agy's own screen:** rendering mode, clear scrollback on resize, color scheme (including dark/light adaptive schemes), copy on select, plain slash text with `-p`, prompt keys, vim starts in INSERT, hide active tasks, prompt history size, conversation list, animation speed, feedback survey, show thinking, tips, terminal cursor, verbosity.
+- **Not shown, because they only change agy's own screen:** agent view on start, shared server, rendering mode, clear scrollback on resize, color scheme (including dark/light adaptive schemes), copy on select, plain slash text with `-p`, prompt keys, vim starts in INSERT, hide active tasks, prompt history size, conversation list, animation speed, feedback survey, show thinking, tips, terminal cursor, verbosity.
 
 Press `e` there to open `settings.json` in your editor.
 

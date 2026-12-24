@@ -320,6 +320,28 @@ fn render_embed(src: &str, title_attr: &str) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("widget.html");
+    let file_uri = uri_of_path(&path.to_string_lossy());
+
+    // Matches agy 1.6.2+: prefer a sibling `.md` file saved next to the `.html` widget.
+    let sibling_md = path.with_extension("md");
+    if let Ok(md_meta) = std::fs::metadata(&sibling_md)
+        && md_meta.is_file()
+        && md_meta.len() <= MAX_EMBED_BYTES
+        && let Ok(md_bytes) = std::fs::read(&sibling_md)
+        && md_bytes.len() as u64 <= MAX_EMBED_BYTES
+    {
+        let md_body = String::from_utf8_lossy(&md_bytes).trim().to_string();
+        let mut parts = Vec::new();
+        if !title_attr.is_empty() {
+            parts.push(format!("> **{title_attr}**"));
+        }
+        if !md_body.is_empty() {
+            parts.push(md_body);
+        }
+        parts.push(format!("> Source: [{filename}]({file_uri})"));
+        return parts.join("\n\n");
+    }
+
     let meta = match std::fs::metadata(&path) {
         Ok(m) if m.is_file() => m,
         _ => return format!("> **Embedded widget unavailable**: {filename}"),
@@ -335,7 +357,6 @@ fn render_embed(src: &str, title_attr: &str) -> String {
         return format!("> **Embedded widget too large**: {filename} exceeds 512 KB");
     }
     let html = String::from_utf8_lossy(&raw_bytes);
-    let file_uri = uri_of_path(&path.to_string_lossy());
 
     if is_interactive_html(&html) {
         let html_title = extract_html_title(&html);
@@ -1006,6 +1027,30 @@ mod tests {
         let too_big_src = format!("<agent-embed src=\"{}\" />", big_path.display());
         let too_big = expand_agent_embeds(&too_big_src);
         assert!(too_big.contains("too large"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefers_sibling_markdown_file_for_agent_embed() {
+        let dir = temp_dir("sibling-md");
+        let html_path = dir.join("report.html");
+        let md_path = dir.join("report.md");
+        std::fs::write(
+            &html_path,
+            "<html><body><canvas></canvas><script>render()</script></body></html>",
+        )
+        .unwrap();
+        std::fs::write(&md_path, "## Benchmark\n\n- Throughput: **980 req/s**").unwrap();
+
+        let uri = uri_of_path(&html_path.to_string_lossy());
+        let raw = format!("<agent-embed src=\"{uri}\" title=\"Bench\" />");
+        let expanded = expand_agent_embeds(&raw);
+        assert!(expanded.contains("> **Bench**"));
+        assert!(expanded.contains("## Benchmark"));
+        assert!(expanded.contains("- Throughput: **980 req/s**"));
+        assert!(expanded.contains(&format!("Source: [report.html]({uri})")));
+        assert!(!expanded.contains("Interactive widget"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

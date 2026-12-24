@@ -13,3 +13,4 @@ run-workflow
 swarm
 credentials
 creds
+detach

@@ -71,9 +71,15 @@ fn facts(app: &AppState) -> Value {
         .iter()
         .find(|o| o.id == "thought_level" || o.category.as_deref() == Some("thought_level"))
         .and_then(|o| o.current_value.clone());
+    let display_name = app.current_model_label();
+    let model_id = app
+        .current_model_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&display_name);
     let mut model_obj = json!({
-        "id": app.current_model_id,
-        "display_name": app.current_model_label(),
+        "id": model_id,
+        "display_name": display_name,
     });
     if let Some(eff) = effort {
         model_obj["effort"] = json!(eff);

@@ -2,7 +2,7 @@
 
 xagy starts `agy acp --disable-telemetry` as a child process and speaks the Agent Client Protocol (ACP) with it: JSON-RPC 2.0 over stdin and stdout, one JSON object per line.
 
-The wire facts below were observed with **agy 1.6.1**. Other versions may differ. What xagy does with them comes from the code:
+The wire facts below were observed with **agy 1.6.4**. Other versions may differ. What xagy does with them comes from the code:
 
 | File | Role |
 | :--- | :--- |
@@ -259,7 +259,7 @@ Keep fields in `src/acp/protocol.rs` optional with `#[serde(default)]` where pos
 
 ## Offered by agy, not used by xagy
 
-Observed in the `initialize` result of agy 1.6.1:
+Observed in the `initialize` result of agy 1.6.4:
 
 - **Prompt capabilities:** `image`, `audio`, and `embeddedContext` (`xagy` sends `image`, `audio`, and embedded `resource` blocks for audio, video, and PDF).
 - **MCP capabilities:** `mcpCapabilities.http: true` (xagy sends `mcpServers: []` and lets agy load its configured servers).

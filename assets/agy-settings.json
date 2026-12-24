@@ -1,6 +1,6 @@
 {
   "properties": {
-    "agentMode": { "title": "Agent mode at start", "type": "string", "enum": ["", "accept-edits", "auto", "plan"], "default": "auto", "description": "Mode for new sessions. default asks before edits and commands." },
+    "agentMode": { "title": "Agent mode at start", "type": "string", "enum": ["", "accept-edits", "auto", "plan"], "default": "auto", "description": "Mode for new sessions. request review asks before edits and commands." },
     "toolPermission": { "title": "Tool permission", "type": "string", "enum": ["request-review", "proceed-in-sandbox", "always-proceed", "strict"], "default": "request-review", "description": "When agy asks before it uses a tool. strict asks every time." },
     "artifactReviewPolicy": { "title": "Plan review", "type": "string", "enum": ["asks-for-review", "agent-decides", "always-proceed"], "default": "asks-for-review", "description": "Whether agy waits for you to review plans and other artifacts." },
     "allowNonWorkspaceAccess": { "title": "Files outside the workspace", "type": "boolean", "default": false, "description": "Let agy read and edit files outside the project folder." },
@@ -13,6 +13,8 @@
     "modelProvider": { "title": "Model provider", "type": "string", "enum": ["", "gemini"], "default": "", "description": "gemini uses the API key in GEMINI_API_KEY instead of your account." },
     "historySize": { "title": "Prompt history size", "type": "integer", "default": 2000, "description": "Prompts agy keeps on disk. -1 keeps all of them." },
     "altScreenMode": { "title": "Rendering mode", "type": "string", "enum": ["default", "always", "never"], "default": "default", "description": "How agy's own screen uses the terminal." },
+    "agentViewOnStart": { "title": "Agent view on start", "type": "boolean", "default": false, "description": "Open agy's own screen in Agent View by default." },
+    "sharedServer": { "title": "Shared server", "type": "string", "enum": ["off", "attach", "auto-start"], "default": "off", "description": "Whether agy attaches to or starts a shared local CLI server." },
     "clearScrollbackOnResize": { "title": "Clear scrollback on resize", "type": "boolean", "default": true, "description": "When agy redraws its own screen." },
     "colorScheme": { "title": "Color scheme", "type": "string", "enum": ["terminal", "adaptive", "light", "solarized light", "colorblind-friendly light", "dark", "solarized dark", "colorblind-friendly dark", "tokyo night"], "default": "terminal", "description": "Colors of agy's own screen. For xagy use Alt+T." },
     "darkColorScheme": { "title": "Dark color scheme", "type": "string", "enum": ["terminal", "dark", "solarized dark", "colorblind-friendly dark", "tokyo night"], "default": "dark", "description": "Colors of agy's own screen on a dark terminal when colorScheme is adaptive. For xagy use Alt+T." },

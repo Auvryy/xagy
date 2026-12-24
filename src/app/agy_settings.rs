@@ -14,6 +14,7 @@ const BUNDLED: &str = include_str!("../../assets/agy-settings.json");
 
 /// Settings that only change agy's own screen. xagy does not show them.
 const AGY_SCREEN_ONLY: &[&str] = &[
+    "agentViewOnStart",
     "altScreenMode",
     "clearScrollbackOnResize",
     "colorScheme",
@@ -26,6 +27,7 @@ const AGY_SCREEN_ONLY: &[&str] = &[
     "lightColorScheme",
     "pickerGrouping",
     "runningLightSpeed",
+    "sharedServer",
     "showFeedbackSurvey",
     "showThinking",
     "showTips",
@@ -241,6 +243,9 @@ impl AgySettings {
     pub fn display(&self, spec: &SettingSpec) -> String {
         match self.get(&spec.key) {
             Value::Bool(b) => if b { "on" } else { "off" }.to_string(),
+            Value::String(s) if s.is_empty() && spec.key == "agentMode" => {
+                "request review".to_string()
+            }
             Value::String(s) if s.is_empty() => "default".to_string(),
             Value::String(s) => s,
             Value::Array(arr) => {
@@ -367,6 +372,10 @@ mod tests {
             |s: &AgySettings, key: &str| s.specs.iter().find(|x| x.key == key).unwrap().clone();
         let perm = spec(&s, "toolPermission");
         assert_eq!(s.display(&perm), "request-review");
+        let mode = spec(&s, "agentMode");
+        assert_eq!(s.display(&mode), "auto");
+        s.values.insert("agentMode".into(), json!(""));
+        assert_eq!(s.display(&mode), "request review");
         assert_eq!(s.stepped(&perm, true), Some(json!("proceed-in-sandbox")));
         assert_eq!(s.stepped(&perm, false), Some(json!("strict")));
         s.values
