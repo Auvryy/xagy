@@ -5945,6 +5945,7 @@ async fn ctrl_b_backgrounds_running_shell_without_breaking_cursor_left() {
 
     // Start a running `!` shell task and background it with Ctrl+B
     app.composer.set_text("");
+    app.shell_cwd = std::env::temp_dir().to_string_lossy().into_owned();
     #[cfg(windows)]
     let bg_cmd = "ping -n 15 127.0.0.1 >nul";
     #[cfg(not(windows))]
