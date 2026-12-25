@@ -40,6 +40,7 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     app.jump_rect = None;
     app.tab_chip_rect = None;
     app.code_copy_rects.clear();
+    app.link_rects.clear();
 
     // Fill base background (Color::Reset in glass mode, dark slate in solid mode)
     fill_bg(area, frame.buffer_mut(), app.palette.bg_base);
@@ -127,6 +128,9 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
         app.sidebar_rect = None;
         if !app.sidebar_open && root[2].width >= SIDEBAR_MIN_WIDTH {
             app.tab_chip_rect = render_tab_chip(root[2], frame.buffer_mut(), &app.palette);
+            if let Some(chip) = app.tab_chip_rect {
+                crate::ui::links::subtract_overlay(&mut app.link_rects, chip);
+            }
         }
         None
     };

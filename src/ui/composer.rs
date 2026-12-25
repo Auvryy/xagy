@@ -716,6 +716,7 @@ pub fn render_composer(
     };
     app.kitty_placements
         .retain(|kp| !rects_intersect(kp.rect, popup_area));
+    crate::ui::links::subtract_overlay(&mut app.link_rects, popup_area);
 
     let view = h as usize - 2;
     let popup = if app.composer.file_popup.active {

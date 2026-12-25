@@ -619,6 +619,7 @@ fn unified(doc: &DiffDocument, width: usize, p: &ThemePalette, terms: &[String])
                 line: Line::from(spans),
                 gutter: gutter_w as u16,
                 join,
+                links: Vec::new(),
             });
             gutter = " ".repeat(gutter_w.max(UNIFIED_GUTTER));
             join = Join::Nothing;
@@ -658,6 +659,7 @@ fn split(doc: &DiffDocument, width: usize, p: &ThemePalette, terms: &[String]) -
                 line,
                 gutter: 0,
                 join: if i == 0 { Join::Newline } else { Join::Nothing },
+                links: Vec::new(),
             });
         }
     }

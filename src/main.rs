@@ -924,6 +924,8 @@ async fn run_event_loop(
     let mut last_title = String::new();
     let osc94_on = xagy::app::notify::osc94_enabled();
     let mut last_osc94 = xagy::app::notify::Osc94State::Hidden;
+    let osc8_on = xagy::ui::links::osc8_enabled();
+    let mut last_osc8_links: Vec<(String, ratatui::layout::Rect)> = Vec::new();
     // In a task of its own: xagy must also end while it waits for something
     let (closing_tx, mut closing) = mpsc::unbounded_channel::<()>();
     tokio::spawn(async move {
@@ -944,6 +946,16 @@ async fn run_event_loop(
             // DEC Mode 2026 Synchronized Output prevents cursor strobe & tearing in Kitty
             let _ = io::stdout().write_all(b"\x1b[?2026h");
             let draw_res = terminal.draw(|f| ui::draw(f, app));
+            if osc8_on && let Ok(completed) = &draw_res {
+                let mut stdout = io::stdout();
+                let _ = xagy::ui::links::sync_osc8_links(
+                    &mut stdout,
+                    completed.buffer,
+                    &app.cwd,
+                    &app.link_rects,
+                    &mut last_osc8_links,
+                );
+            }
             if app.kitty_graphics {
                 let cur_keys: Vec<(u32, ratatui::layout::Rect, usize)> = app
                     .kitty_placements
@@ -1036,6 +1048,7 @@ async fn run_event_loop(
                 last_cursor = None;
                 last_title.clear();
                 last_kitty_keys.clear();
+                last_osc8_links.clear();
                 last_osc94 = xagy::app::notify::Osc94State::Hidden;
             }
             reader = EventStream::new();
@@ -1126,6 +1139,7 @@ async fn run_event_loop(
                     Some(Ok(Event::Resize(_, _))) => {
                         app.render_dirty = true;
                         kitty_resized = true;
+                        last_osc8_links.clear();
                         dirty = true;
                     }
                     Some(Err(_)) | None => break,

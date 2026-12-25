@@ -5697,8 +5697,215 @@ async fn agent_embed_renders_static_html_tables_and_interactive_widget_links_inl
     assert!(screen.contains("14%"));
     assert!(screen.contains("Interactive widget"));
     assert!(screen.contains("Live Chart"));
-    assert!(screen.contains("file://"));
+    assert!(screen.contains("chart.html"));
+    assert!(!screen.contains("(file://"));
+    assert!(app.link_rects.iter().any(|(url, _)| url == &chart_uri));
     assert!(screen.contains("<agent-embed"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clicking_markdown_links_opens_files_with_line_copies_on_right_click_and_preserves_drag() {
+    let dir = std::env::temp_dir().join(format!(
+        "xagy-link-click-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sql = dir.join("0001_initial.sql");
+    std::fs::write(&sql, "CREATE TABLE kits (id TEXT);\n").unwrap();
+    let sql_uri = format!(
+        "{}#L12-L20",
+        xagy::app::tools::uri_of_path(&sql.to_string_lossy())
+    );
+    let missing_uri = xagy::app::tools::uri_of_path(&dir.join("missing.sql").to_string_lossy());
+
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    app.cwd = dir.to_string_lossy().into_owned();
+    app.turns = vec![Turn::Assistant {
+        thinking: String::new(),
+        thinking_expanded: false,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+        text: format!(
+            "- Schema: [0001_initial.sql]({sql_uri}), [missing.sql]({missing_uri}), [prev](conversation://sess-42)"
+        ),
+        streaming: false,
+        message_id: Some("link-click-1".to_string()),
+    }];
+
+    let screen = draw(&mut app);
+    assert!(screen.contains("0001_initial.sql"), "{screen}");
+    assert!(
+        !screen.contains("(file://"),
+        "raw URI should be hidden:\n{screen}"
+    );
+
+    let (_, sql_rect) = app
+        .link_rects
+        .iter()
+        .find(|(u, _)| u == &sql_uri)
+        .cloned()
+        .expect("sql link rect");
+    let (_, missing_rect) = app
+        .link_rects
+        .iter()
+        .find(|(u, _)| u == &missing_uri)
+        .cloned()
+        .expect("missing link rect");
+    let (_, conv_rect) = app
+        .link_rects
+        .iter()
+        .find(|(u, _)| u == "conversation://sess-42")
+        .cloned()
+        .expect("conversation link rect");
+
+    // Dragging across the link copies text and does NOT open the link.
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sql_rect.x,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: sql_rect.x + 3,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sql_rect.x + 3,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    assert_eq!(app.job, None);
+    assert_eq!(app.last_copied_text.as_deref(), Some("0001"));
+
+    // Left-click (down + up at same cell) opens the file at line 12.
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sql_rect.x + 1,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sql_rect.x + 1,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    assert_eq!(app.job, Some(Job::Edit(sql.clone(), Some(12))));
+    app.job = None;
+
+    // Right-click copies decoded path with line number.
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: sql_rect.x + 1,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    let expected_path =
+        xagy::app::tools::path_of_uri(&xagy::app::tools::uri_of_path(&sql.to_string_lossy()));
+    assert_eq!(
+        app.last_copied_text.as_deref(),
+        Some(format!("{}:12", expected_path.display()).as_str())
+    );
+
+    // Missing file shows a toast instead of opening an editor.
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: missing_rect.x,
+            row: missing_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: missing_rect.x,
+            row: missing_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    assert_eq!(app.job, None);
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("File not found"))
+    );
+
+    // Clicking conversation:// queues opening that session.
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: conv_rect.x,
+            row: conv_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: conv_rect.x,
+            row: conv_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    assert_eq!(
+        app.job,
+        Some(Job::Open(xagy::app::send::Open::Session {
+            id: "sess-42".to_string(),
+            cwd: dir.to_string_lossy().into_owned(),
+            title: "sess-42".to_string(),
+        }))
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

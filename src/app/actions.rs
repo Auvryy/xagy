@@ -11,7 +11,7 @@ use crate::app::models::{
     save_session_model_to,
 };
 use crate::app::run_command;
-use crate::app::send::{Open, Prompt, open_or_ask, send_or_hold};
+use crate::app::send::{Open, Prompt, job_or_ask, open_or_ask, send_or_hold};
 use crate::app::session_list::{load_favorites, unix_seconds};
 use crate::app::state::{
     ActiveModal, ActivityTab, AppState, DiffComment, DiffMode, Focus, Job, PopupState, SidebarTab,
@@ -2073,15 +2073,262 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                         app.set_toast(format!("Copied {chars} chars"));
                         app.selection = Some(sel);
                     }
-                } else if app.modal == ActiveModal::None
-                    && app.composer_rect.contains((mouse.column, mouse.row).into())
-                {
-                    app.focus = Focus::Composer;
+                } else if app.modal == ActiveModal::None {
+                    if let Some(url) = link_at(app, mouse.column, mouse.row).map(str::to_string) {
+                        activate_link(app, &url);
+                    } else if app.composer_rect.contains((mouse.column, mouse.row).into()) {
+                        app.focus = Focus::Composer;
+                    }
                 }
+            }
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            if app.modal == ActiveModal::None
+                && !app.diff_inspector_open
+                && let Some(url) = link_at(app, mouse.column, mouse.row).map(str::to_string)
+            {
+                copy_link_target(app, &url);
             }
         }
         _ => {}
     }
+}
+
+fn link_at(app: &AppState, x: u16, y: u16) -> Option<&str> {
+    app.link_rects
+        .iter()
+        .find(|(_, r)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+        .map(|(url, _)| url.as_str())
+}
+
+/// Parse a `file://` URI or local path with optional `#L123`, `#L123-L145`, or `:123` line anchor.
+pub fn parse_file_link(raw: &str, cwd: &str) -> Option<(std::path::PathBuf, Option<usize>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (before_frag, frag) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    let mut line = frag.and_then(parse_line_fragment);
+    let base = before_frag.split('?').next().unwrap_or(before_frag);
+    if base.is_empty() {
+        return None;
+    }
+
+    let lower = base.to_ascii_lowercase();
+    let mut path = if lower.starts_with("file://") {
+        let rest = &base[7..];
+        let auth = rest.split('/').next().unwrap_or("");
+        if !auth.is_empty() && !auth.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        let normalized = if auth.eq_ignore_ascii_case("localhost") {
+            format!("file://{}", &rest[auth.len()..])
+        } else {
+            base.to_string()
+        };
+        crate::app::tools::path_of_uri(&normalized)
+    } else if base.contains("://") {
+        return None;
+    } else {
+        let p = std::path::Path::new(base);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::path::Path::new(cwd).join(p)
+        }
+    };
+
+    if line.is_none()
+        && !path.exists()
+        && let Some((stripped, parsed_line)) = strip_colon_line(&path)
+        && stripped.exists()
+    {
+        path = stripped;
+        line = Some(parsed_line);
+    }
+
+    Some((path, line))
+}
+
+fn parse_line_fragment(frag: &str) -> Option<usize> {
+    let f = frag.trim();
+    let rest = f
+        .strip_prefix('L')
+        .or_else(|| f.strip_prefix('l'))
+        .unwrap_or(f);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n: usize = digits.parse().ok()?;
+    (n >= 1).then_some(n)
+}
+
+fn strip_colon_line(path: &std::path::Path) -> Option<(std::path::PathBuf, usize)> {
+    let s = path.to_str()?;
+    // Support `file.rs:42` and `file.rs:42:10` without mis-parsing Windows `C:\...`.
+    let (head, tail) = s.rsplit_once(':')?;
+    if !tail.chars().all(|c| c.is_ascii_digit()) || tail.is_empty() {
+        return None;
+    }
+    if let Some((head2, line_str)) = head.rsplit_once(':')
+        && !line_str.is_empty()
+        && line_str.chars().all(|c| c.is_ascii_digit())
+        && let Ok(n) = line_str.parse::<usize>()
+        && n >= 1
+    {
+        let cand = std::path::PathBuf::from(head2);
+        if cand.exists() {
+            return Some((cand, n));
+        }
+    }
+    let n: usize = tail.parse().ok()?;
+    (n >= 1).then(|| (std::path::PathBuf::from(head), n))
+}
+
+fn is_external_media(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "svg"
+            | "pdf"
+            | "mp4"
+            | "webm"
+            | "mov"
+            | "mkv"
+            | "avi"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "flac"
+            | "m4a"
+            | "aac"
+    )
+}
+
+fn is_html_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
+fn path_in_workspace(path: &std::path::Path, cwd: &str) -> bool {
+    let ws = std::path::Path::new(cwd);
+    if path.starts_with(ws) {
+        return true;
+    }
+    match (std::fs::canonicalize(path), std::fs::canonicalize(ws)) {
+        (Ok(cp), Ok(cw)) => cp.starts_with(cw),
+        _ => false,
+    }
+}
+
+fn activate_link(app: &mut AppState, raw_url: &str) {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    {
+        crate::app::tools::open_link(app, url);
+        return;
+    }
+    if let Some(rest) = lower.strip_prefix("conversation://") {
+        let id = url[url.len() - rest.len()..].trim().trim_end_matches('/');
+        if id.is_empty() {
+            return;
+        }
+        let (cwd, title) = app
+            .session_list
+            .iter()
+            .find(|s| s.session_id == id)
+            .map(|s| {
+                let t = s
+                    .title
+                    .clone()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| id.to_string());
+                (s.cwd.clone(), t)
+            })
+            .unwrap_or_else(|| (app.cwd.clone(), id.to_string()));
+        job_or_ask(
+            app,
+            Job::Open(Open::Session {
+                id: id.to_string(),
+                cwd,
+                title,
+            }),
+        );
+        return;
+    }
+    if let Some((path, line)) = parse_file_link(url, &app.cwd) {
+        if !path.exists() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.display().to_string());
+            app.set_toast(format!("File not found: {name}"));
+            return;
+        }
+        if path.is_dir() {
+            let target = path.to_string_lossy().into_owned();
+            if crate::app::shell::open_link(&target) {
+                app.set_toast("Opened folder");
+            } else {
+                app.last_copied_text = Some(target.clone());
+                copy_to_clipboard(&target);
+                app.set_toast("Copied folder path");
+            }
+            return;
+        }
+        if is_external_media(&path)
+            || (is_html_file(&path) && line.is_none() && !path_in_workspace(&path, &app.cwd))
+        {
+            let uri = crate::app::tools::uri_of_path(&path.to_string_lossy());
+            if crate::app::shell::open_link(&uri) {
+                app.set_toast(if is_html_file(&path) {
+                    "Opened in your browser"
+                } else {
+                    "Opened in default app"
+                });
+            } else {
+                let target = path.to_string_lossy().into_owned();
+                app.last_copied_text = Some(target.clone());
+                copy_to_clipboard(&target);
+                app.set_toast("Copied file path");
+            }
+            return;
+        }
+        app.job = Some(Job::Edit(path, line));
+        return;
+    }
+    copy_link_target(app, url);
+}
+
+fn copy_link_target(app: &mut AppState, raw_url: &str) {
+    let target = if let Some((path, line)) = parse_file_link(raw_url, &app.cwd) {
+        match line {
+            Some(l) => format!("{}:{l}", path.display()),
+            None => path.display().to_string(),
+        }
+    } else {
+        raw_url.trim().to_string()
+    };
+    app.last_copied_text = Some(target.clone());
+    copy_to_clipboard(&target);
+    let label = crate::app::state::display_path(&target, 48);
+    app.set_toast(format!("Copied {label}"));
 }
 
 async fn cycle_agent_mode(app: &mut AppState, backend: &Arc<dyn AcpBackend>) {

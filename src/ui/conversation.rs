@@ -145,6 +145,22 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
         app.copy_rows.insert(y, (inner.x + row.gutter, row.join));
     }
     if app.modal == ActiveModal::None && !app.diff_inspector_open {
+        for (row_idx, row) in rows.iter().enumerate() {
+            let y = inner.y + row_idx as u16;
+            for link in &row.links {
+                let x = inner.x.saturating_add(link.col_start);
+                if x < inner.right() {
+                    let w = link
+                        .col_end
+                        .saturating_sub(link.col_start)
+                        .min(inner.right().saturating_sub(x));
+                    if w > 0 {
+                        app.link_rects
+                            .push((link.url.clone(), Rect::new(x, y, w, 1)));
+                    }
+                }
+            }
+        }
         for (line_start, cb) in app.transcript.code_blocks() {
             if line_start >= app.conv_scroll && line_start < app.conv_scroll + view_h {
                 let row_idx = line_start - app.conv_scroll;
@@ -284,6 +300,7 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(label).style(style), rect);
             app.jump_rect = Some(rect);
+            crate::ui::links::subtract_overlay(&mut app.link_rects, rect);
         }
     }
 

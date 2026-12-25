@@ -751,6 +751,7 @@ fn row(spans: Vec<Span<'static>>, gutter: u16, join: Join) -> Row {
         line: Line::from(spans),
         gutter,
         join,
+        links: Vec::new(),
     }
 }
 
