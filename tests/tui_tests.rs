@@ -5848,7 +5848,7 @@ async fn clicking_markdown_links_opens_files_with_line_copies_on_right_click_and
     assert_eq!(app.job, None);
     assert_eq!(app.last_copied_text.as_deref(), Some("0001"));
 
-    // Left-click (down + up at same cell) opens the file at line 12.
+    // Left-click (down + up at same cell) opens via OS default app (with headless line-12 fallback).
     handle_mouse_input(
         &mut app,
         &backend,
@@ -5871,7 +5871,15 @@ async fn clicking_markdown_links_opens_files_with_line_copies_on_right_click_and
         },
     )
     .await;
-    assert_eq!(app.job, Some(Job::Edit(sql.clone(), Some(12))));
+    let expected_path =
+        xagy::app::tools::path_of_uri(&xagy::app::tools::uri_of_path(&sql.to_string_lossy()));
+    assert_eq!(
+        app.job,
+        Some(Job::OpenExternal {
+            target: expected_path.to_string_lossy().into_owned(),
+            fallback_edit: Some((sql.clone(), Some(12))),
+        })
+    );
     app.job = None;
 
     // Right-click copies decoded path with line number.

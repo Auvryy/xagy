@@ -1086,6 +1086,37 @@ async fn run_job(
             hooks::reread(app);
             app.reload_agy_settings();
         }
+        Job::OpenExternal {
+            target,
+            fallback_edit,
+        } => {
+            if xagy::app::shell::open_link(&target) {
+                let lower = target.to_ascii_lowercase();
+                let toast = if lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("mailto:")
+                {
+                    "Opened in your browser".to_string()
+                } else {
+                    let p = std::path::Path::new(&target);
+                    if p.is_dir() {
+                        "Opened folder".to_string()
+                    } else {
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or(&target);
+                        format!("Opened {name}")
+                    }
+                };
+                app.set_toast(toast);
+            } else if let Some((path, line)) = fallback_edit {
+                open_editor(app, &path, line, false).await?;
+                artifacts::reread(app);
+                hooks::reread(app);
+                app.reload_agy_settings();
+            } else {
+                xagy::ui::clipboard::copy_to_clipboard(&target);
+                app.set_toast("No desktop opener here · copied link");
+            }
+        }
         Job::EditPrompt => {
             let file = std::env::temp_dir().join(format!("xagy-prompt-{}.md", std::process::id()));
             write_private(&file, &app.composer.text())?;
@@ -1247,21 +1278,25 @@ async fn run_event_loop(
                 startup_rx = None;
                 app.connecting = false;
             }
-            let is_quick_gui_edit = matches!(
+            let is_quick_non_terminal = matches!(
                 &job,
                 Job::Edit(path, line)
                     if !matches!(
                         resolve_editor(app, path, *line, false),
                         Ok(EditorLaunch::Terminal { .. })
                     )
+            ) || matches!(
+                &job,
+                Job::OpenExternal { fallback_edit, .. }
+                    if has_gui_display() || fallback_edit.is_none()
             );
-            let needs_terminal =
-                !matches!(job, Job::Reconnect | Job::Logout | Job::Open(_)) && !is_quick_gui_edit;
+            let needs_terminal = !matches!(job, Job::Reconnect | Job::Logout | Job::Open(_))
+                && !is_quick_non_terminal;
             // Stop reading keys first, or the other program would miss some
             drop(reader);
             if needs_terminal {
                 restore_terminal(terminal)?;
-            } else if !is_quick_gui_edit {
+            } else if !is_quick_non_terminal {
                 app.set_toast("One moment…");
                 terminal.draw(|f| ui::draw(f, app))?;
             }

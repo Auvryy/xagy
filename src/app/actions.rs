@@ -2228,23 +2228,6 @@ fn is_external_media(path: &std::path::Path) -> bool {
     )
 }
 
-fn is_html_file(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
-}
-
-fn path_in_workspace(path: &std::path::Path, cwd: &str) -> bool {
-    let ws = std::path::Path::new(cwd);
-    if path.starts_with(ws) {
-        return true;
-    }
-    match (std::fs::canonicalize(path), std::fs::canonicalize(ws)) {
-        (Ok(cp), Ok(cw)) => cp.starts_with(cw),
-        _ => false,
-    }
-}
-
 fn activate_link(app: &mut AppState, raw_url: &str) {
     let url = raw_url.trim();
     if url.is_empty() {
@@ -2253,7 +2236,10 @@ fn activate_link(app: &mut AppState, raw_url: &str) {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
     {
-        crate::app::tools::open_link(app, url);
+        app.job = Some(Job::OpenExternal {
+            target: url.to_string(),
+            fallback_edit: None,
+        });
         return;
     }
     if let Some(rest) = lower.strip_prefix("conversation://") {
@@ -2294,36 +2280,12 @@ fn activate_link(app: &mut AppState, raw_url: &str) {
             app.set_toast(format!("File not found: {name}"));
             return;
         }
-        if path.is_dir() {
-            let target = path.to_string_lossy().into_owned();
-            if crate::app::shell::open_link(&target) {
-                app.set_toast("Opened folder");
-            } else {
-                app.last_copied_text = Some(target.clone());
-                copy_to_clipboard(&target);
-                app.set_toast("Copied folder path");
-            }
-            return;
-        }
-        if is_external_media(&path)
-            || (is_html_file(&path) && line.is_none() && !path_in_workspace(&path, &app.cwd))
-        {
-            let uri = crate::app::tools::uri_of_path(&path.to_string_lossy());
-            if crate::app::shell::open_link(&uri) {
-                app.set_toast(if is_html_file(&path) {
-                    "Opened in your browser"
-                } else {
-                    "Opened in default app"
-                });
-            } else {
-                let target = path.to_string_lossy().into_owned();
-                app.last_copied_text = Some(target.clone());
-                copy_to_clipboard(&target);
-                app.set_toast("Copied file path");
-            }
-            return;
-        }
-        app.job = Some(Job::Edit(path, line));
+        let target = path.to_string_lossy().into_owned();
+        let fallback_edit = (!path.is_dir() && !is_external_media(&path)).then_some((path, line));
+        app.job = Some(Job::OpenExternal {
+            target,
+            fallback_edit,
+        });
         return;
     }
     copy_link_target(app, url);

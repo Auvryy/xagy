@@ -220,6 +220,11 @@ pub enum Job {
     Reconnect,
     /// Open a file, at a line if one is given.
     Edit(std::path::PathBuf, Option<usize>),
+    /// Open a file, folder, or URL with the OS default app (falls back to editor if headless).
+    OpenExternal {
+        target: String,
+        fallback_edit: Option<(std::path::PathBuf, Option<usize>)>,
+    },
     EditPrompt,
 }
 
