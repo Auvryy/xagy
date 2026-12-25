@@ -1,15 +1,14 @@
-xagy v0.1.11 brings major parity with `agy` 1.6.4: multi-mode `/diff` with inline comments, `Tab` amend-on-reject for approvals, `@conversation:` mentions, `Ctrl+B` shell backgrounding, per-category `/context` breakdown, interactive `/mcp` and `/plugins` panels (with hook review), Mermaid diagrams in `/artifact`, and new startup CLI flags.
+xagy v0.1.12 adds clean clickable Markdown hyperlinks with OSC 8 terminal links, hover highlighting & URL preview, configurable file/folder link openers, and smart default editor auto-detection.
 
 ## Added & Changed
 
-- **Multi-mode `/diff` & inline comments:** switch between **All Changes (`1`)**, **Per Turn (`2`)**, and **Commit Tree (`3`)** (cycle with `m`, step turns/commits with `[` / `]`), load uncommitted git diffs directly in the inspector, add inline comments with `c`, and send formatted diff reviews with `S`.
-- **Permission approval `Tab` amend-on-reject:** press `Tab` on any permission/file-edit approval dialog to open a multi-line feedback box (`Shift+Enter` for newline, `Enter` to reject and send feedback to `agy`).
-- **`@conversation:` mentions & headless filter:** type `@conversation:` (or select `conversation:` from `@`) to autocomplete past conversations into the prompt; honors `showHeadlessSessions` in `/resume` while keeping exact session ID lookups and excluding unresumed headless runs from `@conversation:`.
-- **`Ctrl+B` background shell:** press `Ctrl+B` while a `!command` is running to move it to the background (`/tasks` shows a `bg` badge and live output) without breaking `Ctrl+B` cursor movement when idle.
-- **Per-category `/context` breakdown:** displays estimated token usage and percentages across System/tools/skills, User prompts & media, Assistant replies, Tool calls & shell output, and Free space, plus auto-compact ceiling and touched files.
-- **Interactive `/mcp` & `/plugins` panels:** toggle, refresh, remove, and edit MCP servers in `/mcp`; toggle, install, validate, and uninstall plugins in `/plugins`, with an explicit `y`-only hook-review confirmation screen before enabling plugins with hooks (matching `agy 1.6.4`).
-- **Mermaid diagrams in `/artifact`:** renders fenced `mermaid` flowcharts and sequence diagrams natively as Unicode box diagrams (toggle raw source with `m`).
-- **Startup CLI flags:** added `--project <ID|NAME>`, `--new-project <NAME>`, `--settings <JSON_OR_PATH>` (session-only, never saved), and `--remote-control`.
+- **Clean clickable Markdown links:** renders `[label](file:///...)`, `[label](https://...)`, inline-code links, bare URLs, and table links cleanly without dumping raw `(file://...)` or `(https://...)` addresses inline.
+- **Native OSC 8 terminal hyperlinks:** emits OSC 8 hyperlinks inside synchronized output (clearing stale cells on scroll/modals) so terminals like Kitty, Ghostty, WezTerm, Alacritty, and iTerm2 also provide native link handling.
+- **Link hover highlight & target preview:** hovering a link highlights it with a contrast-safe tinted pill + bold underline and shows a browser-style `↗ <target> · click open · right-click copy` preview bar without extra redraws on blank-space mouse moves.
+- **Left-click open, right-click copy, drag select:** left-click opens files, folders, web URLs, and `conversation://` links (preserving click-drag text selection); right-click copies the decoded file path (with `:line` anchor) or URL to the clipboard.
+- **Configurable `link_opener` & `folder_opener`:** defaults to `"system"` (OS default app via `xdg-open` / `open` / Windows default handler, with headless SSH fallback to an editor), and can be changed in `~/.config/xagy/config.toml` or `/settings` (`Alt+S`) to `"editor"` or any custom command (`nvim`, `code`, `zed`, `yazi`, `ranger`, `kitty nvim`, etc.).
+- **Smart default editor detection:** auto-detects installed editors (`antigravity`, `code`, `cursor`, `zed`, `hx`, `nvim`, `vim`, `nano`, etc.) and respects `$VISUAL`, `$EDITOR`, `$GIT_EDITOR`, and `git core.editor` instead of failing when `vi` is absent, launching GUI editors detached without flickering the terminal.
+- **CI & cross-platform polish:** fixed Rust 1.101 clippy lints and Windows shell test path handling.
 
 ## Install or update
 
@@ -33,7 +32,7 @@ Then type `xagy` in your project folder. If something does not work, run `xagy d
 
 ## Good to know
 
-- Tested with agy 1.6.4 on Linux (`--smoke-test`, `doctor`, live ACP handshake, and 213 automated unit + TUI tests).
+- Tested with agy 1.6.4 on Linux (`--smoke-test`, `doctor`, live ACP handshake, and 220 automated unit + TUI tests).
 - Some commands, such as `/rewind` and `/rename`, use a local server of agy that Google does not document. A new agy can change it.
 - Voice input, changing the credits setting and turning on remote control were tested less than the rest.
 - It is used on Linux. On macOS and Windows, the automated tests pass, but a real conversation with agy has not been tested yet. Reports are welcome.
