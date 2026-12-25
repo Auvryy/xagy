@@ -12,13 +12,12 @@ use crate::app::actions::{
 use crate::app::commands::{CommandKind, LocalCommand, closest, split_args};
 use crate::app::files::full_path;
 use crate::app::send::{Open, Prompt, job_or_ask, open_or_ask, send_or_hold, split_model};
-use crate::app::shell::run_shell;
 use crate::app::state::{
     ActiveModal, AppState, Btw, Confirm, Job, Turn, UiAsyncEvent, display_path,
 };
 use crate::app::tools::{
-    Tool, artifacts, code_search, credits, feedback, hooks, keybindings, permissions, projects,
-    remote, rename, rewind, settings, status_items, tasks, voice,
+    Tool, artifacts, code_search, credits, feedback, hooks, keybindings, mcp, permissions, plugins,
+    projects, remote, rename, rewind, settings, status_items, tasks, voice,
 };
 use crate::app::{
     agy_data::{delete_in_background, run_agy},
@@ -97,8 +96,20 @@ pub async fn execute(
         "context" => show_context(app),
         "thinking" => app.toggle_all_thinking(),
         "open" => app.job = Some(Job::Edit(expand_path(&app.shell_cwd, arg), None)),
-        "mcp" => run_agy_command(app, "MCP servers", "mcp", "list", arg),
-        "plugins" => run_agy_command(app, "Plugins", "plugin", "list", arg),
+        "mcp" => {
+            if arg.trim().is_empty() {
+                mcp::open(app);
+            } else {
+                run_agy_command(app, "MCP servers", "mcp", "list", arg);
+            }
+        }
+        "plugins" => {
+            if arg.trim().is_empty() {
+                plugins::open(app);
+            } else {
+                run_agy_command(app, "Plugins", "plugin", "list", arg);
+            }
+        }
         "agents" => run_agy_command(app, "Agents", "agents", "", arg),
         "changelog" => run_agy_command(app, "What is new in agy", "changelog", "", arg),
         "skills" => {
@@ -635,26 +646,39 @@ fn show_diff(app: &mut AppState) {
         open_diff_inspector(app);
         return;
     }
-    app.open_info("Uncommitted changes", vec!["Loading…".to_string()]);
-    let cwd = app.shell_cwd.clone();
-    spawn_info(app, "Uncommitted changes", async move {
-        let res = run_shell("git --no-pager diff HEAD --stat --patch", &cwd, None).await;
-        if res.ok && res.output.is_empty() {
-            "No changes".to_string()
-        } else {
-            res.output
-        }
-    });
+    app.diff_mode = crate::app::state::DiffMode::AllChanges;
+    app.diff_selected_file = 0;
+    app.diff_scroll = 0;
+    app.diff_filter_editing = false;
+    app.diff_comment_editing = false;
+    app.diff_inspector_open = true;
+    app.focus = crate::app::state::Focus::DiffInspector;
+    app.load_git_diff();
+}
+
+fn est_tokens(chars: usize) -> u64 {
+    (chars as u64).div_ceil(4)
+}
+
+fn fmt_tok(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
 }
 
 fn show_context(app: &mut AppState) {
     let size = app.context_size;
+    let ceiling = crate::app::status::context_effective_ceiling(size);
     let percent = crate::app::status::context_used_percent(app.context_used, size);
     let filled = ((percent / 100.0 * 40.0).round() as usize).min(40);
     let mut lines = if size == 0 {
         vec!["agy tells the size after the first answer.".to_string()]
     } else {
-        vec![
+        let mut header = vec![
             format!(
                 "{}{}  {percent:.0}%",
                 "█".repeat(filled),
@@ -662,11 +686,15 @@ fn show_context(app: &mut AppState) {
             ),
             String::new(),
             format!("{} of {size} tokens used", app.context_used),
-            format!(
-                "{} input · {} output tokens in this run",
-                app.total_input_tokens, app.total_output_tokens
-            ),
-        ]
+        ];
+        if ceiling > 0 && ceiling < size {
+            header.push(format!("Auto-compact ceiling: {ceiling} tokens"));
+        }
+        header.push(format!(
+            "{} input · {} output tokens in this run",
+            app.total_input_tokens, app.total_output_tokens
+        ));
+        header
     };
     if size > 0 && (app.total_cached_read_tokens > 0 || app.total_thought_tokens > 0) {
         let prompt_total = app
@@ -689,6 +717,95 @@ fn show_context(app: &mut AppState) {
         }
         lines.push(detail.join(" · "));
     }
+
+    // Per-category estimated breakdown (aligned with observed session content)
+    if size > 0 && app.context_used > 0 {
+        let mut user_chars = 0usize;
+        let mut media_tokens = 0u64;
+        let mut assistant_chars = 0usize;
+        for turn in &app.turns {
+            match turn {
+                Turn::User {
+                    text,
+                    images,
+                    media,
+                    ..
+                } => {
+                    user_chars += text.len();
+                    media_tokens += (images.len() as u64) * 258 + (media.len() as u64) * 512;
+                }
+                Turn::Assistant { text, thinking, .. } => {
+                    assistant_chars += text.len() + thinking.len();
+                }
+                _ => {}
+            }
+        }
+        let mut tool_chars = 0usize;
+        for tc in &app.tool_calls {
+            tool_chars += tc.title.len()
+                + tc.output_preview.len()
+                + tc.command_line.as_deref().map_or(0, str::len);
+            for d in &tc.diffs {
+                for l in &d.unified {
+                    tool_chars += l.text.len();
+                }
+            }
+        }
+        let raw_user = est_tokens(user_chars) + media_tokens;
+        let raw_assistant = est_tokens(assistant_chars);
+        let raw_tools = est_tokens(tool_chars) + est_tokens(app.shell_context.len());
+        let raw_visible = raw_user + raw_assistant + raw_tools;
+        let (cat_user, cat_asst, cat_tools, cat_system) = if raw_visible <= app.context_used {
+            (
+                raw_user,
+                raw_assistant,
+                raw_tools,
+                app.context_used - raw_visible,
+            )
+        } else {
+            // Scale visible estimates proportionally when compacted or truncated
+            let scale = app.context_used as f64 / raw_visible.max(1) as f64;
+            let u = (raw_user as f64 * scale).round() as u64;
+            let a = (raw_assistant as f64 * scale).round() as u64;
+            let t = app.context_used.saturating_sub(u + a);
+            (u, a, t, 0)
+        };
+        let denom = ceiling.max(size).max(1) as f64;
+        let free = ceiling.max(size).saturating_sub(app.context_used);
+        let row = |label: &str, tok: u64| {
+            let pct = tok as f64 * 100.0 / denom;
+            format!("  {label:<28} {:>8}  ({pct:>4.1}%)", fmt_tok(tok))
+        };
+        lines.push(String::new());
+        lines.push("Estimated breakdown by category:".to_string());
+        lines.push(row("System, tools & skills", cat_system));
+        lines.push(row("User prompts & media", cat_user));
+        lines.push(row("Assistant replies", cat_asst));
+        lines.push(row("Tool calls & shell output", cat_tools));
+        lines.push(row("Free space", free));
+    }
+
+    if !app.available_commands.is_empty() || !app.changed_files.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "Loaded: {} skills/commands · {} tool calls · {} changed files",
+            app.available_commands.len(),
+            app.tool_calls.len(),
+            app.changed_files.len(),
+        ));
+        for f in app.changed_files.iter().take(6) {
+            lines.push(format!(
+                "  {} (+{} -{})",
+                display_path(&f.path, 52),
+                f.additions,
+                f.deletions
+            ));
+        }
+        if app.changed_files.len() > 6 {
+            lines.push(format!("  … and {} more", app.changed_files.len() - 6));
+        }
+    }
+
     if percent >= 60.0 {
         lines.extend([String::new(), "Use /compact to free up space.".to_string()]);
     }

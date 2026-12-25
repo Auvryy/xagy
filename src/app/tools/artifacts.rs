@@ -41,6 +41,8 @@ pub struct Artifacts {
     /// Version of each document the user has answered or was told about.
     reviewed: HashMap<String, String>,
     announced: HashMap<String, String>,
+    /// Show raw ```mermaid source instead of Unicode diagrams.
+    raw_mermaid: bool,
 }
 
 fn parse(answer: &Value) -> Vec<Artifact> {
@@ -178,16 +180,56 @@ fn show(app: &mut AppState, uri: &str) {
             .button(&send, letter('s'))
             .button("a approve", letter('a'));
     }
+    let has_mermaid = a
+        .content
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("```mermaid"));
     panel = panel
         .button("c comment on line", letter('c'))
-        .button("C on all", letter('C'))
+        .button("C on all", letter('C'));
+    if has_mermaid {
+        let lbl = if state.raw_mermaid {
+            "m diagrams"
+        } else {
+            "m raw mermaid"
+        };
+        panel = panel.button(lbl, letter('m'));
+    }
+    panel = panel
         .button("e edit", letter('e'))
         .button("Esc back", super::ESC);
     for c in comments.iter().filter(|c| c.line.is_none()) {
         panel.rows.push(Row::note(format!("  » {}", c.text)));
     }
-    for (i, line) in a.content.lines().enumerate() {
-        let row = Row::new(i.to_string(), line);
+    let mut in_mermaid = false;
+    let mut mermaid_buf: Vec<&str> = Vec::new();
+    let mut row_id = 0usize;
+    for line in a.content.lines() {
+        let trimmed = line.trim();
+        if !state.raw_mermaid && !in_mermaid && trimmed.eq_ignore_ascii_case("```mermaid") {
+            in_mermaid = true;
+            mermaid_buf.clear();
+            continue;
+        }
+        if in_mermaid {
+            if trimmed.starts_with("```") {
+                in_mermaid = false;
+                let diagram =
+                    crate::markdown::mermaid::render_mermaid_ascii(&mermaid_buf.join("\n"));
+                for dline in diagram {
+                    panel
+                        .rows
+                        .push(Row::new(row_id.to_string(), dline).tone(Tone::Accent));
+                    row_id += 1;
+                }
+                mermaid_buf.clear();
+            } else {
+                mermaid_buf.push(line);
+            }
+            continue;
+        }
+        let row = Row::new(row_id.to_string(), line);
+        row_id += 1;
         panel.rows.push(if line.starts_with('#') {
             row.tone(Tone::Accent)
         } else {
@@ -199,6 +241,14 @@ fn show(app: &mut AppState, uri: &str) {
                 note.tone = Tone::Warning;
                 panel.rows.push(note);
             }
+        }
+    }
+    if in_mermaid && !mermaid_buf.is_empty() {
+        for dline in crate::markdown::mermaid::render_mermaid_ascii(&mermaid_buf.join("\n")) {
+            panel
+                .rows
+                .push(Row::new(row_id.to_string(), dline).tone(Tone::Accent));
+            row_id += 1;
         }
     }
     panel.empty = "This document is empty".to_string();
@@ -288,6 +338,10 @@ pub async fn handle_key(
             } else {
                 app.set_toast("Write a comment first, with c or C");
             }
+        }
+        KeyCode::Char('m') => {
+            app.tools.artifacts.raw_mermaid = !app.tools.artifacts.raw_mermaid;
+            show(app, &uri);
         }
         KeyCode::Char('e') => app.job = Some(Job::Edit(path_of_uri(&uri), None)),
         KeyCode::Esc | KeyCode::Char('q') => list(app),

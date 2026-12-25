@@ -253,6 +253,44 @@ pub async fn typed(app: &mut AppState, backend: &Arc<dyn AcpBackend>, purpose: &
     }
 }
 
+/// Open an existing project by ID or name (used by `--project`).
+pub async fn start_named(app: &mut AppState, backend: &Arc<dyn AcpBackend>, wanted: &str) {
+    let Ok(projects) = load(backend).await else {
+        app.set_toast(format!("Could not look up project `{wanted}`"));
+        return;
+    };
+    let found = projects.into_iter().find(|p| {
+        p["id"].as_str() == Some(wanted)
+            || p["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+    });
+    match found {
+        Some(project) => start_in(app, backend, &project).await,
+        None => app.set_toast(format!("Project not found: {wanted}")),
+    }
+}
+
+/// Create a new project for the current folder and start in it (used by `--new-project`).
+pub async fn create_and_start(app: &mut AppState, backend: &Arc<dyn AcpBackend>, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let project = json!({
+        "id": new_id(),
+        "name": name,
+        "projectResources": { "resources": [{ "folderUri": uri_of_path(&app.cwd) }] },
+    });
+    match backend
+        .api("CreateProject", json!({ "project": project }))
+        .await
+    {
+        Ok(_) => start_in(app, backend, &project).await,
+        Err(e) => report_error(app, "Could not create project", &e),
+    }
+}
+
 pub async fn delete(app: &mut AppState, backend: &Arc<dyn AcpBackend>, id: &str) {
     let Some(project) = find(app, id) else { return };
     // A conversation must not be open while it is deleted

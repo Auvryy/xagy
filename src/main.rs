@@ -95,6 +95,22 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     add_dir: Vec<PathBuf>,
 
+    /// Open a project by ID or name for this session
+    #[arg(long, value_name = "PROJECT")]
+    project: Option<String>,
+
+    /// Create a new project for the current folder and start in it
+    #[arg(long, value_name = "NAME")]
+    new_project: Option<String>,
+
+    /// Session-only settings override (JSON object or path to JSON file, never saved)
+    #[arg(long, value_name = "JSON_OR_PATH")]
+    settings: Option<String>,
+
+    /// Start agy Remote Control on startup
+    #[arg(long)]
+    remote_control: bool,
+
     /// Try xagy with made-up answers, without agy
     #[arg(long)]
     demo: bool,
@@ -283,6 +299,32 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     let find_dir = |dir: &std::path::Path| {
         full_path(dir).with_context(|| format!("No such folder: {}", dir.display()))
     };
+    let session_settings_override = if let Some(spec) = &cli.settings {
+        let raw = if spec.trim_start().starts_with('{') {
+            spec.clone()
+        } else {
+            fs::read_to_string(spec)
+                .with_context(|| format!("Could not read --settings file {spec}"))?
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| "Invalid JSON passed to --settings (expected a JSON object)")?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("--settings must be a JSON object"))?;
+        Some(obj.clone())
+    } else {
+        None
+    };
+
+    if cli.remote_control && !cli.demo && !cli.snapshot {
+        let _ = std::process::Command::new(&config.backend.command)
+            .args(["remote-control", "start"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
     let cwd = match cli.cwd {
         Some(dir) => find_dir(&dir)?,
         None => std::env::current_dir()?,
@@ -328,6 +370,11 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         app.draft_images_dir = None;
         app.session_images_dir = None;
         app.agy_settings = AgySettings::load(None, None);
+    }
+    if let Some(overrides) = session_settings_override {
+        for (k, v) in overrides {
+            app.agy_settings.values.insert(k, v);
+        }
     }
     app.kitty_graphics = !cli.snapshot && supports_kitty_graphics();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiAsyncEvent>();
@@ -396,6 +443,8 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
             StartOptions {
                 model: cli.model,
                 effort: cli.effort,
+                project: cli.project,
+                new_project: cli.new_project,
             },
         )
     };
@@ -478,6 +527,8 @@ enum StartupOutcome {
 struct StartOptions {
     model: Option<String>,
     effort: Option<String>,
+    project: Option<String>,
+    new_project: Option<String>,
 }
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
@@ -1130,6 +1181,12 @@ async fn run_event_loop(
                             delete_unused_sessions(backend.as_ref(), None).await;
                         }
                         options?;
+                        if let Some(new_name) = start_opts.new_project.take() {
+                            xagy::app::tools::projects::create_and_start(app, backend, &new_name)
+                                .await;
+                        } else if let Some(proj) = start_opts.project.take() {
+                            xagy::app::tools::projects::start_named(app, backend, &proj).await;
+                        }
                         while let Ok(ev) = backend_rx.try_recv() {
                             app.handle_backend_event(ev);
                         }

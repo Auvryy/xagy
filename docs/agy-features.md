@@ -9,9 +9,8 @@ xagy runs your installed `agy`, so both use the same models, tools, MCP servers,
 ## What is missing or different
 
 - **Print mode** (`agy -p`) and its options. Use `agy` for scripts.
-- **`--remote-agent`, `--project`, `--new-project`, `--settings`, `--remote-control`, `--server` and `--no-server`** as start options, plus **`/credentials`** (`/creds`) for Remote Agents cloud secrets and **`/detach`** for `agy`'s shared local CLI server. `/projects` and `/remote-control` work inside xagy.
+- **`--remote-agent`, `--server` and `--no-server`** as start options, plus **`/credentials`** (`/creds`) for Remote Agents cloud secrets and **`/detach`** for `agy`'s shared local CLI server. `--project`, `--new-project`, `--settings`, `--remote-control`, `/projects`, and `/remote-control` work in xagy.
 - **Spoken conversation.** Voice input only turns speech into text.
-- **`/context`** shows the total (aligned with the auto-compaction ceiling), not the per-category breakdown.
 - **`/theme`** changes the colors of xagy. The color schemes of agy do not apply here.
 - **Shortcuts.** xagy has its own. It does not read the ones you changed in agy.
 - **New commands on agy's own screen** are missing until someone adds them to xagy.
@@ -31,19 +30,19 @@ Voice input, changing the credits setting and turning on remote control were tes
 | `/add-dir <folder>` | Same |
 | `/attach <file>` | Attach an image, audio, video, or PDF file to the next prompt. |
 | `/copy [n]` | Same. `/copy btw` copies the side answer. |
-| `/diff` | Same. Opens the diff view (press `/` for `f:` / `-f:` file-path filters and content search), or `git diff` if agy changed nothing. |
-| `/context` | Shows the total, not the parts |
+| `/diff` | Same. Interactive diff view with All Changes (`1`), Per Turn (`2`), Commit Tree (`3`), `/` path/content filters, `c` inline comments (`S` send review), and unified/split toggle (`s`). |
+| `/context` | Shows total usage (aligned with the auto-compaction ceiling), cached/thought stats, estimated per-category breakdown, and loaded files. |
 | `/usage`, `/quota` | Same. Also `Alt+U`. |
 | `/config`, `/settings` | Same. Also `Alt+S`. |
 | `/thinking` | Same. Also the Thinking panel. |
 | `/open <file>` | Same |
-| `/mcp`, `/plugin` | Shows the list. `/mcp enable <name>` or `/plugin install <name>` run that `agy` command. |
+| `/mcp`, `/plugin` | Interactive panels to inspect, toggle, validate, remove/uninstall, and review plugin hooks (`y` to approve); passing args delegates directly to `agy`. |
 | `/agents`, `/changelog`, `/skills` | Shows the list |
 | `/logout` | Same. `/login` signs in again. |
 | `/help`, `/exit`, `/quit` | Same |
 | `/goal`, `/compact`, `/plan`, `/schedule`, `/browser`, `/grill-me`, `/teamwork`, `/learn`, `/boost`, `/swarm` and your skills | Run by agy itself. They are in the `/` menu. |
 | `/model <model> <prompt>` | Same. Sends one prompt to another model, then switches back. |
-| `/artifact` | Read the plans agy wrote, comment on lines, approve |
+| `/artifact` | Read the plans agy wrote (with rendered Mermaid diagrams, `m` toggles raw source), comment on lines, approve |
 | `/codesearch [text]` | Removed in `agy` 1.5.28, kept built-in in `xagy`. `Enter` adds the place to the prompt. |
 | `/credits` | Show AI credits, and turn their use on or off |
 | `/feedback` | Different: opens a GitHub issue page for xagy or agy |
@@ -63,7 +62,7 @@ Voice input, changing the credits setting and turning on remote control were tes
 
 | agy | In xagy |
 | :--- | :--- |
-| Permission requests | Dialog with the same options, `autoReview` escalation details when provided, and "Always allow" for that command or file |
+| Permission requests | Dialog with the same options, `autoReview` escalation details, `Tab` to amend/reject with feedback, and "Always allow" for that command or file |
 | Questions from agy | Dialog with the choices, and "Other" to type an answer |
 | Interrupt | `Esc` or `Ctrl+C` |
 | Sending more messages | Follows the setting "Messages while agy works": held until agy is done, or sent at once |
@@ -74,8 +73,8 @@ Voice input, changing the credits setting and turning on remote control were tes
 
 | agy | In xagy |
 | :--- | :--- |
-| `@file` | Same |
-| `!command` | Same. `!cd` is remembered, and the output is added to your next message. |
+| `@file`, `@conversation:` | Same (`@` autocompletes workspace files and `@conversation:` past conversations) |
+| `!command` | Same. `!cd` is remembered, `Ctrl+B` backgrounds a running command into `/tasks`, and finished output is added to your next message. |
 | Paste images / media | `Ctrl+V` (clipboard images, or image/audio/video/PDF file paths), or `/attach <file>` |
 | Write the prompt in an editor | `Alt+E` |
 | Vim keys | `/vim` |
@@ -97,6 +96,7 @@ Press `e` there to open `settings.json` in your editor.
 | `-c`, `--continue` | Same |
 | `-r`, `--resume`, `--conversation <id>` | Same |
 | `--model`, `--effort`, `--mode`, `--agent`, `--add-dir` | Same |
+| `--project`, `--new-project`, `--settings`, `--remote-control` | Same (`--settings` accepts inline JSON or a file path, session-only) |
 | `--sandbox`, `--dangerously-skip-permissions` | Same |
 | `-i <prompt>` | Same |
 | `-p <prompt>` (print and exit) | Use `agy -p`. It has no screen. |

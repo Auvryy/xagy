@@ -17,7 +17,9 @@ pub mod credits;
 pub mod feedback;
 pub mod hooks;
 pub mod keybindings;
+pub mod mcp;
 pub mod permissions;
+pub mod plugins;
 pub mod projects;
 pub mod remote;
 pub mod rename;
@@ -40,8 +42,11 @@ pub enum Tool {
     Fork,
     Hooks,
     Keybindings,
+    Mcp,
     MultiSetting,
     Permissions,
+    PluginHooksReview,
+    Plugins,
     Projects,
     Question,
     Remote,
@@ -60,7 +65,9 @@ pub enum Tool {
 #[derive(Debug, Clone)]
 pub enum Question {
     DeleteProject(String),
+    RemoveMcp(String),
     StartRemote,
+    UninstallPlugin(String),
 }
 
 /// What the tools remember between keys.
@@ -83,6 +90,9 @@ pub struct ToolState {
     pub task_shown: String,
     pub multi_setting: Option<settings::MultiSetting>,
     pub fork_turns: Vec<(usize, String, String)>,
+    pub mcp_servers: Vec<mcp::McpServer>,
+    pub plugins: Vec<plugins::PluginEntry>,
+    pub pending_hook_review: Option<plugins::PendingHookReview>,
 }
 
 /// Returns false if the key means nothing here.
@@ -115,6 +125,8 @@ pub async fn handle_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: 
             }
         }
         (Tool::Hooks, _) => hooks::handle_key(app, key, id),
+        (Tool::Mcp, _) => mcp::handle_key(app, key, id),
+        (Tool::Plugins | Tool::PluginHooksReview, _) => plugins::handle_key(app, tool, key, id),
         (Tool::Permissions, _) => permissions::handle_key(app, backend, key, id).await,
         (Tool::Projects, Some(id)) => projects::handle_key(app, backend, key, id).await,
         (Tool::Question, Some(id)) => answer(app, backend, key, id).await,
@@ -140,6 +152,7 @@ pub async fn submitted(app: &mut AppState, backend: &Arc<dyn AcpBackend>, input:
             permissions::typed(app, backend, &input.purpose, &input.text).await;
         }
         Some(Tool::Projects) => projects::typed(app, backend, &input.purpose, &input.text).await,
+        Some(Tool::Plugins) => plugins::typed(app, &input.purpose, &input.text),
         Some(Tool::Settings) => settings::typed(app, &input.purpose, &input.text),
         Some(tool @ (Tool::StatusLine | Tool::WindowTitle)) => {
             status_items::typed(app, tool, &input.text);
@@ -188,7 +201,9 @@ async fn answer(
     if !cancel && id == "yes" {
         match question {
             Question::DeleteProject(id) => projects::delete(app, backend, &id).await,
+            Question::RemoveMcp(name) => mcp::remove(app, &name),
             Question::StartRemote => remote::start(app),
+            Question::UninstallPlugin(id) => plugins::uninstall(app, &id),
         }
     }
     true

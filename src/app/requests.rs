@@ -12,6 +12,7 @@ use crate::acp::protocol::{
 use crate::app::actions::interrupt;
 use crate::app::panel::Tone;
 use crate::app::run_command::report_error;
+use crate::app::send::send_or_hold;
 use crate::app::state::{ActiveModal, AgentRequest, AppState, extract_command_line};
 use crate::app::tools::permissions::{always_allow, rule_for};
 use crate::app::vim::VimMode;
@@ -222,6 +223,34 @@ async fn permission_key(
         app.modal = app.modal_behind;
         return;
     };
+    if app.permission_amending {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc | KeyCode::Tab => {
+                app.permission_amending = false;
+            }
+            KeyCode::Enter if shift || alt => {
+                app.permission_amend_text.push('\n');
+            }
+            KeyCode::Enter if !with_modifier => {
+                let feedback = app.permission_amend_text.trim().to_string();
+                answer(app, backend, &request, deny(&request)).await;
+                if !feedback.is_empty() {
+                    let msg = format!("Rejected tool call with feedback:\n{feedback}");
+                    send_or_hold(app, backend, msg.into()).await;
+                }
+            }
+            KeyCode::Backspace if !with_modifier => {
+                app.permission_amend_text.pop();
+            }
+            KeyCode::Char(c) if !with_modifier => {
+                app.permission_amend_text.push(c);
+            }
+            _ => {}
+        }
+        return;
+    }
     let rows = choices(&request);
     let last = rows.len().saturating_sub(1);
     let plain = !with_modifier && !key.modifiers.contains(KeyModifiers::SHIFT);
@@ -237,11 +266,15 @@ async fn permission_key(
         }
         // Other shortcuts, such as Ctrl+Y, are not an answer
         _ if with_modifier => None,
+        KeyCode::Tab => {
+            app.permission_amending = true;
+            None
+        }
         KeyCode::Up | KeyCode::Char('k') => {
             app.picker_selected = app.picker_selected.saturating_sub(1);
             None
         }
-        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+        KeyCode::Down | KeyCode::Char('j') => {
             app.picker_selected = (app.picker_selected + 1).min(last);
             None
         }

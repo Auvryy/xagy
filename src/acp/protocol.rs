@@ -92,6 +92,8 @@ pub struct SessionSummary {
     pub title: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
 impl SessionSummary {
@@ -100,6 +102,22 @@ impl SessionSummary {
             .as_deref()
             .filter(|t| !t.is_empty())
             .unwrap_or(&self.session_id)
+    }
+
+    /// True if agy marked this session as an unresumed headless (`-p` / `stream-json`) run.
+    pub fn is_headless(&self) -> bool {
+        let Some(meta) = self.meta.as_ref() else {
+            return false;
+        };
+        let check = |obj: &Value| {
+            obj.get("headless").and_then(Value::as_bool) == Some(true)
+                || obj.get("isHeadless").and_then(Value::as_bool) == Some(true)
+                || obj
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("headless"))
+        };
+        check(meta) || meta.get("antigravity").is_some_and(check)
     }
 }
 

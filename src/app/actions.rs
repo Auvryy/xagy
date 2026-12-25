@@ -14,8 +14,8 @@ use crate::app::run_command;
 use crate::app::send::{Open, Prompt, open_or_ask, send_or_hold};
 use crate::app::session_list::{load_favorites, unix_seconds};
 use crate::app::state::{
-    ActiveModal, ActivityTab, AppState, Focus, Job, PopupState, SidebarTab, TextSelection,
-    ThemeCategory, ThemePickerPane,
+    ActiveModal, ActivityTab, AppState, DiffComment, DiffMode, Focus, Job, PopupState, SidebarTab,
+    TextSelection, ThemeCategory, ThemePickerPane,
 };
 use crate::app::tools::{keybindings, rename, settings, voice};
 use crate::app::vim::{self, VimAction, VimMode};
@@ -140,6 +140,12 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
             KeyCode::Char('g') => {
                 app.toggle_glass();
                 return;
+            }
+            KeyCode::Char('b') if app.modal == ActiveModal::None => {
+                if let Some(cmd) = crate::app::tools::tasks::background_latest(app) {
+                    app.set_toast(format!("Backgrounded `{cmd}` · /tasks to view or stop"));
+                    return;
+                }
             }
             _ => {}
         }
@@ -339,6 +345,11 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         | ActiveModal::None => {}
     }
 
+    if app.diff_inspector_open && app.diff_comment_editing {
+        handle_diff_comment_key(app, key);
+        return;
+    }
+
     if app.diff_inspector_open && app.diff_filter_editing {
         handle_diff_filter_key(app, key);
         return;
@@ -397,6 +408,113 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         match key.code {
             KeyCode::Char('/') => {
                 app.diff_filter_editing = true;
+            }
+            KeyCode::Char('1') => {
+                app.diff_mode = DiffMode::AllChanges;
+                app.diff_selected_file = 0;
+                app.diff_scroll = 0;
+            }
+            KeyCode::Char('2') => {
+                app.diff_mode = DiffMode::PerTurn;
+                if !app.turn_diffs.is_empty() && app.diff_selected_turn >= app.turn_diffs.len() {
+                    app.diff_selected_turn = app.turn_diffs.len() - 1;
+                }
+                app.diff_selected_file = 0;
+                app.diff_scroll = 0;
+            }
+            KeyCode::Char('3') => {
+                app.diff_mode = DiffMode::CommitTree;
+                app.diff_selected_file = 0;
+                app.diff_scroll = 0;
+                if app.diff_commits.is_empty() {
+                    app.load_commit_tree();
+                }
+            }
+            KeyCode::Char('m') => {
+                app.diff_mode = app.diff_mode.next();
+                app.diff_selected_file = 0;
+                app.diff_scroll = 0;
+                if app.diff_mode == DiffMode::CommitTree && app.diff_commits.is_empty() {
+                    app.load_commit_tree();
+                }
+                app.set_toast(format!("Diff mode: {}", app.diff_mode.label()));
+            }
+            KeyCode::Char('[') => match app.diff_mode {
+                DiffMode::PerTurn if !app.turn_diffs.is_empty() => {
+                    app.diff_selected_turn =
+                        (app.diff_selected_turn + app.turn_diffs.len() - 1) % app.turn_diffs.len();
+                    app.diff_selected_file = 0;
+                    app.diff_scroll = 0;
+                }
+                DiffMode::CommitTree if !app.diff_commits.is_empty() => {
+                    app.diff_selected_commit = (app.diff_selected_commit + app.diff_commits.len()
+                        - 1)
+                        % app.diff_commits.len();
+                    app.diff_selected_file = 0;
+                    app.diff_scroll = 0;
+                }
+                _ => {}
+            },
+            KeyCode::Char(']') => match app.diff_mode {
+                DiffMode::PerTurn if !app.turn_diffs.is_empty() => {
+                    app.diff_selected_turn = (app.diff_selected_turn + 1) % app.turn_diffs.len();
+                    app.diff_selected_file = 0;
+                    app.diff_scroll = 0;
+                }
+                DiffMode::CommitTree if !app.diff_commits.is_empty() => {
+                    app.diff_selected_commit =
+                        (app.diff_selected_commit + 1) % app.diff_commits.len();
+                    app.diff_selected_file = 0;
+                    app.diff_scroll = 0;
+                }
+                _ => {}
+            },
+            KeyCode::Char('c') => {
+                let matched = app.filtered_changed_file_indices();
+                if let Some(file) = (!matched.is_empty())
+                    .then(|| app.active_diff_files().get(app.diff_selected_file))
+                    .flatten()
+                {
+                    let doc = &file.latest_diff;
+                    let line = doc
+                        .unified
+                        .get(app.diff_scroll)
+                        .or_else(|| doc.unified.first());
+                    let (line_ref, line_text) = match line {
+                        Some(l) => {
+                            let lr = l
+                                .new_line
+                                .map(|n| format!("L{n}"))
+                                .or_else(|| l.old_line.map(|n| format!("old L{n}")))
+                                .unwrap_or_else(|| "file".to_string());
+                            (lr, l.text.clone())
+                        }
+                        None => ("file".to_string(), String::new()),
+                    };
+                    app.diff_comment_target = Some((doc.path.clone(), line_ref, line_text));
+                    app.diff_comment_draft.clear();
+                    app.diff_comment_editing = true;
+                }
+            }
+            KeyCode::Char('S') => {
+                if app.diff_comments.is_empty() {
+                    app.set_toast("Write a comment first with c");
+                } else {
+                    let comments = std::mem::take(&mut app.diff_comments);
+                    let mut out = String::from("Comments on diff:\n");
+                    for c in &comments {
+                        out.push_str(&format!("\nFile: {} ({})\n", c.path, c.line_ref));
+                        if !c.line_text.is_empty() {
+                            out.push_str(&format!(">{}\n", c.line_text));
+                        }
+                        out.push_str(&format!("Comment: {:?}\n", c.text));
+                    }
+                    app.diff_inspector_open = false;
+                    app.diff_filter_editing = false;
+                    app.diff_comment_editing = false;
+                    app.focus = Focus::Composer;
+                    send_or_hold(app, backend, out.trim_end().to_string().into()).await;
+                }
             }
             KeyCode::Esc => {
                 if !app.diff_filter.is_empty() {
@@ -737,7 +855,7 @@ async fn handle_composer_key(
 ) {
     // Handle @file or /command popup navigation first
     if app.composer.file_popup.active {
-        let matches = app.filtered_popup_files();
+        let matches = app.filtered_popup_mentions();
         match key.code {
             KeyCode::Esc => {
                 app.composer.file_popup.active = false;
@@ -758,15 +876,21 @@ async fn handle_composer_key(
             // Nothing fits, so this is just text
             KeyCode::Enter if matches.is_empty() => app.composer.file_popup.active = false,
             KeyCode::Tab | KeyCode::Enter => {
-                if let Some(&picked) = matches.get(app.composer.file_popup.selected) {
-                    let replacement = format!("@{picked} ");
+                let mut keep_open = false;
+                if let Some(picked) = matches.get(app.composer.file_popup.selected) {
                     let row = app.composer.file_popup.trigger_row;
                     let col = app.composer.file_popup.trigger_col;
                     app.composer.vim.drop_recording();
                     checkpoint_unless_vim(app, None);
-                    app.composer.replace_trigger_span(row, col, &replacement);
+                    app.composer.replace_trigger_span(row, col, &picked.insert);
+                    keep_open = picked.keep_open;
                 }
-                app.composer.file_popup.active = false;
+                if keep_open {
+                    refresh_composer_popups(app);
+                    maybe_load_sessions_for_mention(app, backend);
+                } else {
+                    app.composer.file_popup.active = false;
+                }
                 return;
             }
             _ => {}
@@ -932,10 +1056,12 @@ async fn handle_composer_key(
                 };
                 app.composer.cmd_popup.active = false;
                 app.refresh_files();
+                maybe_load_sessions_for_mention(app, backend);
             } else if ch == '/' && app.composer.row == 0 && app.composer.col == 1 {
                 open_command_popup(app);
             } else {
                 refresh_composer_popups(app);
+                maybe_load_sessions_for_mention(app, backend);
             }
         }
         _ => {}
@@ -973,6 +1099,22 @@ fn recall_history(app: &mut AppState, newer: bool) {
     if newer {
         editing::move_to_end(c);
     }
+}
+
+fn maybe_load_sessions_for_mention(app: &AppState, backend: &Arc<dyn AcpBackend>) {
+    if !app.composer.file_popup.active || !app.session_list.is_empty() {
+        return;
+    }
+    let backend = Arc::clone(backend);
+    let cwd = app.cwd.clone();
+    app.spawn(async move {
+        let sessions = backend.list_sessions(&cwd).await.ok()?;
+        Some(move |app: &mut AppState| {
+            if app.session_list.is_empty() {
+                app.session_list = sessions;
+            }
+        })
+    });
 }
 
 fn refresh_composer_popups(app: &mut AppState) {
@@ -2296,6 +2438,41 @@ fn snap_diff_selection(app: &mut AppState) {
         app.diff_selected_file = first;
     }
     app.diff_scroll = 0;
+}
+
+fn handle_diff_comment_key(app: &mut AppState, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => {
+            app.diff_comment_editing = false;
+            app.diff_comment_draft.clear();
+            app.diff_comment_target = None;
+        }
+        KeyCode::Enter => {
+            let text = app.diff_comment_draft.trim().to_string();
+            if !text.is_empty()
+                && let Some((path, line_ref, line_text)) = app.diff_comment_target.take()
+            {
+                app.diff_comments.push(DiffComment {
+                    path,
+                    line_ref,
+                    line_text,
+                    text,
+                });
+                let n = app.diff_comments.len();
+                app.set_toast(format!("Added diff comment ({n} pending · S to send)"));
+            }
+            app.diff_comment_editing = false;
+            app.diff_comment_draft.clear();
+        }
+        _ if editing::handle_filter_key(&mut app.diff_comment_draft, key) => {}
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            app.diff_comment_draft.push(c);
+        }
+        _ => {}
+    }
 }
 
 fn handle_diff_filter_key(app: &mut AppState, key: KeyEvent) {

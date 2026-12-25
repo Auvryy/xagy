@@ -5739,3 +5739,323 @@ async fn clicking_code_block_copy_header_copies_that_block() {
         Some("Copied bash code block #1 (1 lines)")
     );
 }
+
+#[tokio::test]
+async fn diff_modes_per_turn_commit_tree_and_inline_comments() {
+    let (mut app, mock, backend, _rx) = setup_mock_app().await;
+    app.is_demo = true;
+    app.changed_files.clear();
+    app.turn_diffs.clear();
+    let sid = app.session_id.clone().unwrap();
+    app.prompt_count = 1;
+    app.turns.push(Turn::User {
+        prompt_index: 1,
+        text: "First edit".to_string(),
+        images: Vec::new(),
+        media: Vec::new(),
+    });
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid.clone(),
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "t1".into(),
+            name: Some("edit_file".into()),
+            title: Some("Edit a.rs".into()),
+            kind: Some("edit".into()),
+            status: Some("completed".into()),
+            locations: vec![],
+            content: vec![ToolContentBlock::Diff {
+                path: "src/a.rs".into(),
+                old_text: Some("fn a() { 1 }\n".into()),
+                new_text: "fn a() { 2 }\n".into(),
+            }],
+            args: None,
+            raw_input: None,
+            raw_output: None,
+            meta: None,
+        }),
+    });
+    app.prompt_count = 2;
+    app.turns.push(Turn::User {
+        prompt_index: 2,
+        text: "Second edit".to_string(),
+        images: Vec::new(),
+        media: Vec::new(),
+    });
+    app.handle_backend_event(BackendEvent::SessionUpdate {
+        session_id: sid,
+        update: SessionUpdate::ToolCall(ToolCallData {
+            tool_call_id: "t2".into(),
+            name: Some("edit_file".into()),
+            title: Some("Edit b.rs".into()),
+            kind: Some("edit".into()),
+            status: Some("completed".into()),
+            locations: vec![],
+            content: vec![ToolContentBlock::Diff {
+                path: "src/b.rs".into(),
+                old_text: Some("fn b() { 1 }\n".into()),
+                new_text: "fn b() { 3 }\n".into(),
+            }],
+            args: None,
+            raw_input: None,
+            raw_output: None,
+            meta: None,
+        }),
+    });
+
+    command(&mut app, &backend, "/diff").await;
+    assert!(app.diff_inspector_open);
+    let screen = draw(&mut app);
+    assert!(screen.contains("[1] All (2)"), "{screen}");
+    assert!(screen.contains("[2] Per Turn (2)"), "{screen}");
+
+    // Switch to Per Turn and step back to Turn 1
+    press(&mut app, &backend, KeyCode::Char('2')).await;
+    let turn2 = draw(&mut app);
+    assert!(turn2.contains("src/b.rs"), "{turn2}");
+    press(&mut app, &backend, KeyCode::Char('[')).await;
+    let turn1 = draw(&mut app);
+    assert!(turn1.contains("src/a.rs"), "{turn1}");
+
+    // Switch to Commit Tree (demo populates sample commit)
+    press(&mut app, &backend, KeyCode::Char('3')).await;
+    let commits = draw(&mut app);
+    assert!(commits.contains("demo001"), "{commits}");
+    assert!(commits.contains("src/demo.rs"), "{commits}");
+
+    // Back to All Changes, add inline comment, render, and send with S
+    press(&mut app, &backend, KeyCode::Char('1')).await;
+    press(&mut app, &backend, KeyCode::Char('c')).await;
+    assert!(app.diff_comment_editing);
+    type_keys(&mut app, &backend, "rename this helper").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(!app.diff_comment_editing);
+    assert_eq!(app.diff_comments.len(), 1);
+    let with_comment = draw(&mut app);
+    assert!(
+        with_comment.contains("rename this helper"),
+        "{with_comment}"
+    );
+
+    press(&mut app, &backend, KeyCode::Char('S')).await;
+    assert!(!app.diff_inspector_open);
+    assert!(app.diff_comments.is_empty());
+    let sent = mock.last_prompt.lock().await.clone();
+    assert!(
+        sent.contains("Comments on diff:") && sent.contains("rename this helper"),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
+async fn permission_prompt_tab_amends_and_rejects_with_feedback() {
+    let (mut app, mock, backend, _rx) = setup_mock_app().await;
+    app.handle_backend_event(run_request("rm -rf dist"));
+    app.request_guard.clear();
+    assert_eq!(app.modal, ActiveModal::PermissionPrompt);
+
+    press(&mut app, &backend, KeyCode::Tab).await;
+    assert!(app.permission_amending);
+    let amend_screen = draw(&mut app);
+    assert!(
+        amend_screen.contains("Amend / reject with feedback:"),
+        "{amend_screen}"
+    );
+
+    type_keys(&mut app, &backend, "use cargo clean instead").await;
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+    )
+    .await;
+    type_keys(&mut app, &backend, "and keep target/doc").await;
+    press(&mut app, &backend, KeyCode::Enter).await;
+
+    assert_eq!(app.modal, ActiveModal::None);
+    assert!(!app.permission_amending);
+    assert!(app.permission_amend_text.is_empty());
+    let sent = mock.last_prompt.lock().await.clone();
+    assert!(
+        sent.contains("Rejected tool call with feedback:")
+            && sent.contains("use cargo clean instead\nand keep target/doc"),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
+async fn conversation_mentions_and_headless_session_filter() {
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    app.session_list = vec![
+        xagy::acp::protocol::SessionSummary {
+            session_id: "sess-normal-123".into(),
+            cwd: app.cwd.clone(),
+            title: Some("Fix login race".into()),
+            updated_at: Some("2026-12-24T10:00:00Z".into()),
+            meta: None,
+        },
+        xagy::acp::protocol::SessionSummary {
+            session_id: "sess-headless-999".into(),
+            cwd: app.cwd.clone(),
+            title: Some("Nightly CI print run".into()),
+            updated_at: Some("2026-12-24T11:00:00Z".into()),
+            meta: Some(json!({ "headless": true })),
+        },
+    ];
+
+    // showHeadlessSessions defaults to true; setting false hides headless unless exact ID typed
+    assert_eq!(app.filtered_sessions().len(), 2);
+    app.agy_settings
+        .values
+        .insert("showHeadlessSessions".into(), json!(false));
+    assert_eq!(app.filtered_sessions().len(), 1);
+    assert_eq!(app.filtered_sessions()[0].session_id, "sess-normal-123");
+    app.session_query = "sess-headless-999".into();
+    assert_eq!(app.filtered_sessions().len(), 1);
+    app.session_query.clear();
+
+    // @conversation: autocomplete excludes headless runs and inserts @conversation:<id>
+    type_keys(&mut app, &backend, "@conversation:login").await;
+    assert!(app.composer.file_popup.active);
+    let popup_screen = draw(&mut app);
+    assert!(popup_screen.contains("@conversation"), "{popup_screen}");
+    assert!(popup_screen.contains("Fix login race"), "{popup_screen}");
+    assert!(
+        !popup_screen.contains("Nightly CI print run"),
+        "{popup_screen}"
+    );
+
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(!app.composer.file_popup.active);
+    assert_eq!(app.composer.text(), "@conversation:sess-normal-123 ");
+}
+
+#[tokio::test]
+async fn ctrl_b_backgrounds_running_shell_without_breaking_cursor_left() {
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    // With no running shell, Ctrl+B moves cursor left in composer
+    type_keys(&mut app, &backend, "ab").await;
+    assert_eq!(app.composer.col, 2);
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+    )
+    .await;
+    assert_eq!(app.composer.col, 1);
+
+    // Start a running `!` shell task and background it with Ctrl+B
+    app.composer.set_text("");
+    xagy::app::tools::tasks::start(&mut app, "sleep 15");
+    assert_eq!(app.shells.len(), 1);
+    assert!(!app.shells[0].backgrounded);
+    let before = draw(&mut app);
+    assert!(before.contains("Ctrl+B background"), "{before}");
+
+    handle_key_event(
+        &mut app,
+        &backend,
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+    )
+    .await;
+    assert!(app.shells[0].backgrounded);
+    let after = draw(&mut app);
+    assert!(after.contains("backgrounded"), "{after}");
+
+    xagy::app::tools::tasks::stop_all(&mut app);
+}
+
+#[tokio::test]
+async fn context_modal_shows_per_category_breakdown() {
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    app.context_size = 100_000;
+    app.context_used = 12_500;
+    app.total_input_tokens = 10_000;
+    app.total_output_tokens = 2_500;
+    app.turns.push(Turn::User {
+        prompt_index: 1,
+        text: "Explain the architecture in detail".repeat(20),
+        images: Vec::new(),
+        media: Vec::new(),
+    });
+    command(&mut app, &backend, "/context").await;
+    assert_eq!(app.modal, ActiveModal::InfoModal);
+    let screen = draw(&mut app);
+    assert!(
+        screen.contains("Estimated breakdown by category:"),
+        "{screen}"
+    );
+    assert!(screen.contains("System, tools & skills"), "{screen}");
+    assert!(screen.contains("User prompts & media"), "{screen}");
+    assert!(screen.contains("Free space"), "{screen}");
+}
+
+#[tokio::test]
+async fn interactive_mcp_and_plugin_hooks_review_panels() {
+    let (mut app, backend, _rx) = setup_demo_app().await;
+    // /mcp interactive toggle
+    command(&mut app, &backend, "/mcp").await;
+    assert_eq!(app.modal, ActiveModal::Panel);
+    let mcp_screen = draw(&mut app);
+    assert!(mcp_screen.contains("MCP servers"), "{mcp_screen}");
+    assert!(mcp_screen.contains("filesystem"), "{mcp_screen}");
+    assert!(app.tools.mcp_servers[0].is_enabled());
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(!app.tools.mcp_servers[0].is_enabled());
+    press(&mut app, &backend, KeyCode::Esc).await;
+
+    // /plugins hooks review requires explicit 'y' (not Enter)
+    command(&mut app, &backend, "/plugins").await;
+    assert_eq!(app.modal, ActiveModal::Panel);
+    let pl_screen = draw(&mut app);
+    assert!(pl_screen.contains("code-guard@official"), "{pl_screen}");
+    assert!(pl_screen.contains("needs review"), "{pl_screen}");
+    press(&mut app, &backend, KeyCode::Enter).await;
+    let review_screen = draw(&mut app);
+    assert!(
+        review_screen.contains("Review hooks before enable"),
+        "{review_screen}"
+    );
+    assert!(
+        review_screen.contains("PreToolUse: code-guard check"),
+        "{review_screen}"
+    );
+    // Pressing Enter does NOT approve hooks
+    press(&mut app, &backend, KeyCode::Enter).await;
+    assert!(!app.tools.plugins[0].enabled);
+    // Pressing 'y' approves and enables
+    press(&mut app, &backend, KeyCode::Char('y')).await;
+    assert!(app.tools.plugins[0].enabled);
+    assert!(!app.tools.plugins[0].needs_review);
+}
+
+#[tokio::test]
+async fn artifact_renders_mermaid_diagrams_and_toggles_raw() {
+    let (mut app, mock, backend, _rx) = setup_mock_app().await;
+    mock.api_answers.lock().await.insert(
+        "GetArtifactSnapshots".into(),
+        json!({
+            "artifactSnapshots": [{
+                "artifactAbsoluteUri": "file:///plan.md",
+                "artifactName": "plan.md",
+                "artifactMetadata": {
+                    "summary": "Release flow",
+                    "requestFeedback": true,
+                    "userFacing": true,
+                    "updatedAt": "2026-12-25T09:00:00Z"
+                },
+                "content": "# Plan\n\n```mermaid\nflowchart LR\n  A[Edit] --> B[Test]\n```\n"
+            }]
+        }),
+    );
+
+    command(&mut app, &backend, "/artifact").await;
+    let rendered = draw(&mut app);
+    assert!(rendered.contains("mermaid flowchart (LR)"), "{rendered}");
+    assert!(rendered.contains("[ Edit ] ───▶ [ Test ]"), "{rendered}");
+
+    // Toggle raw mermaid with 'm'
+    press(&mut app, &backend, KeyCode::Char('m')).await;
+    let raw = draw(&mut app);
+    assert!(raw.contains("```mermaid"), "{raw}");
+    assert!(raw.contains("A[Edit] --> B[Test]"), "{raw}");
+}

@@ -666,12 +666,19 @@ pub fn render_composer(
         return;
     }
     let (title, max_w, rows): (String, u16, Vec<String>) = if app.composer.file_popup.active {
+        let title = if let Some(sub) =
+            AppState::is_conversation_mention_query(&app.composer.file_popup.query)
+        {
+            format!(" @conversation · {sub} ")
+        } else {
+            format!(" @file · {} ", app.composer.file_popup.query)
+        };
         (
-            format!(" @file · {} ", app.composer.file_popup.query),
-            68,
-            app.filtered_popup_files()
-                .iter()
-                .map(|path| format!(" {path}"))
+            title,
+            72,
+            app.filtered_popup_mentions()
+                .into_iter()
+                .map(|m| format!(" {}", m.label))
                 .collect(),
         )
     } else if app.composer.cmd_popup.active {

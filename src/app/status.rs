@@ -46,6 +46,21 @@ pub fn context_used_percent_with_override(
     (used as f64 * 100.0 / ceiling.max(1) as f64).clamp(0.0, 100.0)
 }
 
+/// Effective auto-compaction ceiling for `size`, honoring `AGY_CLI_AUTO_COMPACT_OVERRIDE`.
+pub fn context_effective_ceiling(size: u64) -> u64 {
+    if size == 0 {
+        return 0;
+    }
+    let override_limit = std::env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    match override_limit {
+        Some(limit) => limit.min(size),
+        None => size,
+    }
+}
+
 /// Percentage of context used, honoring `AGY_CLI_AUTO_COMPACT_OVERRIDE` when set.
 pub fn context_used_percent(used: u64, size: u64) -> f64 {
     let override_limit = std::env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE")

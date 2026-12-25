@@ -133,6 +133,7 @@ pub fn start(app: &mut AppState, command: &str) {
         took: None,
         ok: true,
         stopped: false,
+        backgrounded: false,
     });
     match running {
         Ok(running) => {
@@ -186,6 +187,28 @@ pub fn finished(app: &mut AppState, id: u64, ok: bool) {
     refresh(app);
 }
 
+/// Move the newest active foreground `!` shell command into the background (`/tasks`).
+/// Returns the command label if one was backgrounded.
+pub fn background_latest(app: &mut AppState) -> Option<String> {
+    let task = app
+        .shells
+        .iter_mut()
+        .rev()
+        .find(|t| t.took.is_none() && !t.backgrounded)?;
+    task.backgrounded = true;
+    let label: String = task
+        .command
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(40)
+        .collect();
+    app.render_dirty = true;
+    refresh(app);
+    Some(label)
+}
+
 /// Stop everything, for when xagy ends.
 pub fn stop_all(app: &mut AppState) {
     for task in app.shells.iter().filter(|t| t.took.is_none()) {
@@ -220,6 +243,11 @@ fn list(app: &AppState) -> Panel {
             .filter(|t| t.took.is_none() == running)
             .map(|t| {
                 let (mark, tone, time) = match t.took {
+                    None if t.backgrounded => (
+                        "●",
+                        Tone::Accent,
+                        format!("bg · {}", duration(t.started.elapsed())),
+                    ),
                     None => ("●", Tone::Normal, duration(t.started.elapsed())),
                     Some(d) if t.stopped => ("■", Tone::Dim, format!("stopped, {}", duration(d))),
                     Some(d) if t.ok => ("✓", Tone::Dim, duration(d)),

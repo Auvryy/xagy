@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::AppState;
-use crate::app::state::{ChangedFileRecord, display_path, wrap_code};
+use crate::app::state::{ChangedFileRecord, DiffMode, display_path, wrap_code};
 use crate::config::DiffStyle;
 use crate::diff::{DiffDocument, DiffLineKind, SplitDiffCell};
 use crate::markdown::{Join, Row};
@@ -132,9 +132,7 @@ const SPLIT_GUTTER: usize = 7;
 const UNIFIED_GUTTER: usize = 12;
 
 pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) {
-    if app.changed_files.is_empty() {
-        return;
-    }
+    let active_files_len = app.active_diff_files().len();
     let matched = app.filtered_changed_file_indices();
     if !matched.is_empty() && !matched.contains(&app.diff_selected_file) {
         app.diff_selected_file = matched[0];
@@ -142,31 +140,44 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
     }
     let parsed = parse_diff_filter(&app.diff_filter);
     let show_filter_bar = app.diff_filter_editing || !app.diff_filter.is_empty();
+    let show_comment_bar = app.diff_comment_editing;
     let p = &app.palette;
     let bg = p.bg_base;
 
-    let (header_area, filter_area, hline_area, body_area) = if show_filter_bar {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .split(area);
-        (chunks[0], Some(chunks[1]), chunks[2], chunks[3])
+    let mut constraints = vec![Constraint::Length(1), Constraint::Length(1)];
+    if show_filter_bar {
+        constraints.push(Constraint::Length(1));
+    }
+    if show_comment_bar {
+        constraints.push(Constraint::Length(1));
+    }
+    constraints.push(Constraint::Length(1));
+    constraints.push(Constraint::Min(1));
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+    let mut ci = 0usize;
+    let header_area = chunks[ci];
+    ci += 1;
+    let mode_area = chunks[ci];
+    ci += 1;
+    let filter_area = if show_filter_bar {
+        let a = chunks[ci];
+        ci += 1;
+        Some(a)
     } else {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .split(area);
-        (chunks[0], None, chunks[1], chunks[2])
+        None
     };
+    let comment_area = if show_comment_bar {
+        let a = chunks[ci];
+        ci += 1;
+        Some(a)
+    } else {
+        None
+    };
+    let hline_area = chunks[ci];
+    let body_area = chunks[ci + 1];
 
     let other = match app.diff_style {
         DiffStyle::Unified => "split",
@@ -179,11 +190,15 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
     };
     let mut hints = vec![
         esc_hint.to_string(),
+        "[c] comment".to_string(),
         "[/] filter".to_string(),
         format!("[s] {other}"),
     ];
+    if !app.diff_comments.is_empty() {
+        hints.insert(1, format!("[S] send {}", app.diff_comments.len()));
+    }
     if matched.is_empty() {
-        hints.insert(1, format!("[n/p] 0/{}", app.changed_files.len()));
+        hints.insert(1, format!("[n/p] 0/{active_files_len}"));
     } else if matched.len() > 1 || !app.diff_filter.is_empty() {
         let pos = matched
             .iter()
@@ -195,9 +210,10 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
 
     let bold = Style::default().bg(bg).add_modifier(Modifier::BOLD);
     let active_file = (!matched.is_empty())
-        .then(|| app.changed_files.get(app.diff_selected_file))
-        .flatten();
-    let counts = active_file.map(|f| {
+        .then(|| app.active_diff_files().get(app.diff_selected_file))
+        .flatten()
+        .cloned();
+    let counts = active_file.as_ref().map(|f| {
         [
             (format!("  +{}", f.latest_diff.additions), p.diff_add_fg),
             (format!(" -{}", f.latest_diff.deletions), p.diff_del_fg),
@@ -212,7 +228,9 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
         hints.pop();
     }
     let hints = hints.join("  ");
-    let display_name = active_file.map_or("(no matches)", |f| f.latest_diff.path.as_str());
+    let display_name = active_file
+        .as_ref()
+        .map_or("(no changes)", |f| f.latest_diff.path.as_str());
     let path = display_path(
         display_name,
         room.saturating_sub(text_width(&hints)).max(8) as usize,
@@ -237,8 +255,66 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
         hints_w,
     );
 
+    // Mode bar: [1] All Changes · [2] Per Turn · [3] Commit Tree + active turn/commit info
+    {
+        let mut mode_spans = vec![Span::styled("  ", Style::default().bg(bg))];
+        let all_count = if !app.changed_files.is_empty() {
+            app.changed_files.len()
+        } else {
+            app.diff_git_files.len()
+        };
+        let modes = [
+            (DiffMode::AllChanges, format!("[1] All ({all_count})")),
+            (
+                DiffMode::PerTurn,
+                format!("[2] Per Turn ({})", app.turn_diffs.len()),
+            ),
+            (
+                DiffMode::CommitTree,
+                format!("[3] Commits ({})", app.diff_commits.len()),
+            ),
+        ];
+        for (idx, (m, lbl)) in modes.into_iter().enumerate() {
+            if idx > 0 {
+                mode_spans.push(Span::styled(" · ", Style::default().fg(p.fg_dim).bg(bg)));
+            }
+            let st = if app.diff_mode == m {
+                bold.fg(p.accent_primary)
+            } else {
+                Style::default().fg(p.fg_muted).bg(bg)
+            };
+            mode_spans.push(Span::styled(lbl, st));
+        }
+        match app.diff_mode {
+            DiffMode::PerTurn => {
+                if let Some(g) = app.turn_diffs.get(app.diff_selected_turn) {
+                    let info = format!(
+                        "   [ / ] Turn {}/{}: {}",
+                        app.diff_selected_turn + 1,
+                        app.turn_diffs.len(),
+                        g.label
+                    );
+                    mode_spans.push(Span::styled(info, Style::default().fg(p.fg_dim).bg(bg)));
+                }
+            }
+            DiffMode::CommitTree => {
+                if app.diff_commits_loading {
+                    mode_spans.push(Span::styled(
+                        "   Loading git commits…",
+                        Style::default().fg(p.fg_dim).bg(bg),
+                    ));
+                } else if let Some(c) = app.diff_commits.get(app.diff_selected_commit) {
+                    let info = format!("   [ / ] {} ({}) {}", c.hash, c.date, c.subject);
+                    mode_spans.push(Span::styled(info, Style::default().fg(p.fg_dim).bg(bg)));
+                }
+            }
+            DiffMode::AllChanges => {}
+        }
+        frame.render_widget(Paragraph::new(Line::from(mode_spans)), mode_area);
+    }
+
     if let Some(fa) = filter_area {
-        let count_lbl = format!("{}/{} files", matched.len(), app.changed_files.len());
+        let count_lbl = format!("{}/{} files", matched.len(), active_files_len);
         let count_w = text_width(&count_lbl);
         let label = "  Filter: ";
         let label_w = text_width(label);
@@ -294,6 +370,42 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
         );
     }
 
+    if let Some(ca) = comment_area {
+        let target_lbl = app
+            .diff_comment_target
+            .as_ref()
+            .map_or("line", |(_, lr, _)| lr.as_str());
+        let label = format!("  Comment ({target_lbl}): ");
+        let label_w = text_width(&label);
+        let hint = "Enter save · Esc cancel";
+        let hint_w = text_width(hint);
+        let buf = frame.buffer_mut();
+        put_str(buf, ca.x, ca.y, &label, bold.fg(p.warning), label_w);
+        let room_w = ca.width.saturating_sub(label_w + hint_w + 4);
+        let mut shown = app.diff_comment_draft.as_str();
+        while text_width(shown) > room_w.saturating_sub(1) {
+            let mut chars = shown.chars();
+            chars.next();
+            shown = chars.as_str();
+        }
+        put_str(
+            buf,
+            ca.x + label_w,
+            ca.y,
+            &format!("{shown}▏"),
+            Style::default().fg(p.fg_primary).bg(bg),
+            room_w,
+        );
+        put_str(
+            buf,
+            ca.right().saturating_sub(hint_w + 2),
+            ca.y,
+            hint,
+            Style::default().fg(p.fg_dim).bg(bg),
+            hint_w,
+        );
+    }
+
     draw_hline(hline_area, frame.buffer_mut(), p.divider, bg, None);
 
     let inner = Rect {
@@ -303,13 +415,25 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
         height: body_area.height,
     };
 
-    let Some(file) = active_file else {
+    let Some(file) = active_file.as_ref() else {
         app.diff_max_scroll = 0;
         app.diff_scroll = 0;
-        let msg = format!(
-            "No changed files match \"{}\" (press / to edit or Esc to clear)",
-            app.diff_filter
-        );
+        let msg = if !app.diff_filter.is_empty() {
+            format!(
+                "No changed files match \"{}\" (press / to edit or Esc to clear)",
+                app.diff_filter
+            )
+        } else if app.diff_mode == DiffMode::CommitTree && app.diff_commits_loading {
+            "Loading recent commits from git…".to_string()
+        } else if app.diff_mode == DiffMode::CommitTree {
+            "No git commits found in this folder (press 1 for All Changes)".to_string()
+        } else if app.diff_mode == DiffMode::PerTurn {
+            "No per-turn diffs yet (press 1 for All Changes or 3 for Commit Tree)".to_string()
+        } else if app.diff_mode == DiffMode::AllChanges && app.diff_git_loading {
+            "Loading uncommitted git changes…".to_string()
+        } else {
+            "No file diffs in this view (press 3 for Commit Tree)".to_string()
+        };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 msg,
@@ -320,22 +444,39 @@ pub fn render_diff_inspector(frame: &mut Frame, area: Rect, app: &mut AppState) 
         return;
     };
     let doc = &file.latest_diff;
+    let file_comments: Vec<_> = app
+        .diff_comments
+        .iter()
+        .filter(|c| c.path == doc.path)
+        .collect();
 
     let key = {
         let mut hasher = DefaultHasher::new();
-        (&doc.path, &app.diff_filter).hash(&mut hasher);
+        (&doc.path, &app.diff_filter, app.diff_mode as u8).hash(&mut hasher);
         for line in &doc.unified {
             (&line.text, line.old_line, line.new_line).hash(&mut hasher);
+        }
+        for c in &file_comments {
+            (&c.line_ref, &c.text).hash(&mut hasher);
         }
         let look = format!("{:?}{p:?}", app.diff_style);
         (inner.width, look).hash(&mut hasher);
         hasher.finish()
     };
     if app.diff_rows.key != key {
-        let rows = match app.diff_style {
+        let mut rows = Vec::new();
+        for c in &file_comments {
+            let note = Line::from(vec![
+                Span::styled(format!("  » [{}] ", c.line_ref), bold.fg(p.warning)),
+                Span::styled(c.text.clone(), Style::default().fg(p.warning).bg(bg)),
+            ]);
+            rows.push(Row::from(note));
+        }
+        let diff_body = match app.diff_style {
             DiffStyle::Unified => unified(doc, inner.width as usize, p, &parsed.content_terms),
             DiffStyle::Split => split(doc, inner.width as usize, p, &parsed.content_terms),
         };
+        rows.extend(diff_body);
         app.diff_rows = DiffRows { key, rows };
     }
 

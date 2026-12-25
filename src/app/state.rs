@@ -196,6 +196,14 @@ pub enum UiAsyncEvent {
         cwd: String,
         files: Vec<String>,
     },
+    CommitTreeLoaded {
+        cwd: String,
+        commits: Vec<GitCommitEntry>,
+    },
+    GitDiffLoaded {
+        cwd: String,
+        files: Vec<ChangedFileRecord>,
+    },
     SettingsListRefreshed(Result<(), String>),
 }
 
@@ -350,6 +358,55 @@ pub struct ToolCallRecord {
     pub duration_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffMode {
+    #[default]
+    AllChanges,
+    PerTurn,
+    CommitTree,
+}
+
+impl DiffMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllChanges => "All Changes",
+            Self::PerTurn => "Per Turn",
+            Self::CommitTree => "Commit Tree",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::AllChanges => Self::PerTurn,
+            Self::PerTurn => Self::CommitTree,
+            Self::CommitTree => Self::AllChanges,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnDiffGroup {
+    pub turn: usize,
+    pub label: String,
+    pub files: Vec<ChangedFileRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GitCommitEntry {
+    pub hash: String,
+    pub subject: String,
+    pub date: String,
+    pub files: Vec<ChangedFileRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffComment {
+    pub path: String,
+    pub line_ref: String,
+    pub line_text: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChangedFileRecord {
     pub path: String,
@@ -420,6 +477,13 @@ pub enum Turn {
     },
     /// A message from xagy itself.
     Notice(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupMention {
+    pub label: String,
+    pub insert: String,
+    pub keep_open: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -847,12 +911,26 @@ pub struct AppState {
     pub sidebar_selected: usize,
     pub sidebar_scroll: usize,
     pub diff_inspector_open: bool,
+    pub diff_mode: DiffMode,
     pub diff_selected_file: usize,
     pub diff_scroll: usize,
     pub diff_max_scroll: usize,
     pub diff_style: DiffStyle,
     pub diff_filter: String,
     pub diff_filter_editing: bool,
+    pub turn_diffs: Vec<TurnDiffGroup>,
+    pub diff_selected_turn: usize,
+    pub diff_commits: Vec<GitCommitEntry>,
+    pub diff_selected_commit: usize,
+    pub diff_commits_loading: bool,
+    pub diff_git_files: Vec<ChangedFileRecord>,
+    pub diff_git_loading: bool,
+    pub diff_comments: Vec<DiffComment>,
+    pub diff_comment_editing: bool,
+    pub diff_comment_draft: String,
+    pub diff_comment_target: Option<(String, String, String)>,
+    pub permission_amending: bool,
+    pub permission_amend_text: String,
 
     // Composer & modals
     pub composer: ComposerState,
@@ -1122,12 +1200,26 @@ impl AppState {
             sidebar_selected: 0,
             sidebar_scroll: 0,
             diff_inspector_open: false,
+            diff_mode: DiffMode::AllChanges,
             diff_selected_file: 0,
             diff_scroll: 0,
             diff_max_scroll: 0,
             diff_style,
             diff_filter: String::new(),
             diff_filter_editing: false,
+            turn_diffs: Vec::new(),
+            diff_selected_turn: 0,
+            diff_commits: Vec::new(),
+            diff_selected_commit: 0,
+            diff_commits_loading: false,
+            diff_git_files: Vec::new(),
+            diff_git_loading: false,
+            diff_comments: Vec::new(),
+            diff_comment_editing: false,
+            diff_comment_draft: String::new(),
+            diff_comment_target: None,
+            permission_amending: false,
+            permission_amend_text: String::new(),
             composer: ComposerState::default(),
             modal: ActiveModal::None,
             session_list: Vec::new(),
@@ -1768,6 +1860,8 @@ impl AppState {
     pub fn request_answered(&mut self) {
         self.pending_permission = None;
         self.question = None;
+        self.permission_amending = false;
+        self.permission_amend_text.clear();
         self.modal = self.modal_behind;
         if let Some(next) = self.waiting_requests.pop_front() {
             self.show_request(next);
@@ -2330,6 +2424,9 @@ impl AppState {
         self.stop_working();
         self.diff_inspector_open = false;
         self.diff_filter_editing = false;
+        self.diff_comment_editing = false;
+        self.diff_comment_draft.clear();
+        self.diff_comment_target = None;
         self.conv_follow_tail = true;
         self.preview_chat_image = None;
         self.usage_scroll = 0;
@@ -2359,6 +2456,13 @@ impl AppState {
             self.total_thought_tokens = 0;
             self.total_tokens = 0;
             self.diff_selected_file = 0;
+            self.diff_mode = DiffMode::AllChanges;
+            self.turn_diffs.clear();
+            self.diff_selected_turn = 0;
+            self.diff_comments.clear();
+            self.diff_comment_editing = false;
+            self.diff_comment_draft.clear();
+            self.diff_comment_target = None;
             self.diff_filter.clear();
             self.diff_filter_editing = false;
             self.speed.reset();
@@ -2516,6 +2620,25 @@ impl AppState {
             UiAsyncEvent::FilesIndexed { cwd, files } => {
                 if cwd == self.cwd {
                     self.workspace_files = files;
+                }
+            }
+            UiAsyncEvent::CommitTreeLoaded { cwd, commits } => {
+                if cwd == self.shell_cwd || cwd == self.cwd {
+                    self.diff_commits = commits;
+                    self.diff_commits_loading = false;
+                    if self.diff_selected_commit >= self.diff_commits.len() {
+                        self.diff_selected_commit = 0;
+                    }
+                    self.diff_selected_file = 0;
+                    self.diff_scroll = 0;
+                }
+            }
+            UiAsyncEvent::GitDiffLoaded { cwd, files } => {
+                if cwd == self.shell_cwd || cwd == self.cwd {
+                    self.diff_git_files = files;
+                    self.diff_git_loading = false;
+                    self.diff_selected_file = 0;
+                    self.diff_scroll = 0;
                 }
             }
             UiAsyncEvent::SettingsListRefreshed(res) => match res {
@@ -2713,9 +2836,105 @@ impl AppState {
     }
 
     /// Indices into `changed_files` matching the current `/diff` filter.
+    pub fn active_diff_files(&self) -> &[ChangedFileRecord] {
+        match self.diff_mode {
+            DiffMode::AllChanges => {
+                if !self.changed_files.is_empty() {
+                    &self.changed_files
+                } else {
+                    &self.diff_git_files
+                }
+            }
+            DiffMode::PerTurn => self
+                .turn_diffs
+                .get(self.diff_selected_turn)
+                .map_or(&[][..], |g| g.files.as_slice()),
+            DiffMode::CommitTree => self
+                .diff_commits
+                .get(self.diff_selected_commit)
+                .map_or(&[][..], |c| c.files.as_slice()),
+        }
+    }
+
+    pub fn load_git_diff(&mut self) {
+        if self.diff_git_loading || self.is_demo {
+            return;
+        }
+        let Some(tx) = self.ui_tx.clone() else {
+            return;
+        };
+        let cwd = self.shell_cwd.clone();
+        self.diff_git_loading = true;
+        tokio::spawn(async move {
+            let res = crate::app::shell::run_shell("git --no-pager diff HEAD", &cwd, None).await;
+            let files = if res.ok {
+                DiffDocument::parse_unified_patch(&res.output)
+                    .into_iter()
+                    .map(|doc| ChangedFileRecord {
+                        path: doc.path.clone(),
+                        additions: doc.additions,
+                        deletions: doc.deletions,
+                        latest_diff: doc,
+                        tool_call_id: "git:HEAD".to_string(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send(UiAsyncEvent::GitDiffLoaded { cwd, files });
+        });
+    }
+
+    pub fn load_commit_tree(&mut self) {
+        if self.diff_commits_loading {
+            return;
+        }
+        if self.is_demo {
+            if self.diff_commits.is_empty() {
+                let doc = DiffDocument::from_texts(
+                    "src/demo.rs",
+                    "pub fn demo() -> &'static str {\n    \"before\"\n}\n",
+                    "pub fn demo() -> &'static str {\n    \"after\"\n}\n",
+                );
+                self.diff_commits = vec![GitCommitEntry {
+                    hash: "demo001".to_string(),
+                    subject: "Demo commit".to_string(),
+                    date: "just now".to_string(),
+                    files: vec![ChangedFileRecord {
+                        path: doc.path.clone(),
+                        additions: doc.additions,
+                        deletions: doc.deletions,
+                        latest_diff: doc,
+                        tool_call_id: "commit:demo001".to_string(),
+                    }],
+                }];
+            }
+            return;
+        }
+        let Some(tx) = self.ui_tx.clone() else {
+            return;
+        };
+        let cwd = self.shell_cwd.clone();
+        self.diff_commits_loading = true;
+        tokio::spawn(async move {
+            let res = crate::app::shell::run_shell(
+                "git --no-pager log -n 10 --patch --pretty=format:__XAGY_COMMIT__%x09%h%x09%s%x09%cr",
+                &cwd,
+                None,
+            )
+            .await;
+            let commits = if res.ok {
+                parse_git_commit_tree(&res.output)
+            } else {
+                Vec::new()
+            };
+            let _ = tx.send(UiAsyncEvent::CommitTreeLoaded { cwd, commits });
+        });
+    }
+
     pub fn filtered_changed_file_indices(&self) -> Vec<usize> {
         let filter = crate::ui::diff_inspector::parse_diff_filter(&self.diff_filter);
-        self.changed_files
+        self.active_diff_files()
             .iter()
             .enumerate()
             .filter(|(_, f)| crate::ui::diff_inspector::file_matches_filter(f, &filter))
@@ -3216,6 +3435,50 @@ impl AppState {
     }
 
     fn upsert_changed_file(&mut self, doc: DiffDocument, tool_call_id: &str) {
+        let turn_num = self.prompt_count.max(1);
+        let turn_label = self
+            .turns
+            .iter()
+            .rev()
+            .find_map(|t| match t {
+                Turn::User { text, .. } => {
+                    let first = text.lines().next().unwrap_or("").trim();
+                    let short: String = first.chars().take(48).collect();
+                    Some(if short.is_empty() {
+                        format!("Turn {turn_num}")
+                    } else {
+                        short
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| format!("Turn {turn_num}"));
+        let group = if let Some(g) = self.turn_diffs.iter_mut().find(|g| g.turn == turn_num) {
+            g
+        } else {
+            self.turn_diffs.push(TurnDiffGroup {
+                turn: turn_num,
+                label: turn_label,
+                files: Vec::new(),
+            });
+            self.diff_selected_turn = self.turn_diffs.len().saturating_sub(1);
+            self.turn_diffs.last_mut().unwrap()
+        };
+        if let Some(existing) = group.files.iter_mut().find(|f| f.path == doc.path) {
+            existing.additions = doc.additions;
+            existing.deletions = doc.deletions;
+            existing.latest_diff = doc.clone();
+            existing.tool_call_id = tool_call_id.to_string();
+        } else {
+            group.files.push(ChangedFileRecord {
+                path: doc.path.clone(),
+                additions: doc.additions,
+                deletions: doc.deletions,
+                latest_diff: doc.clone(),
+                tool_call_id: tool_call_id.to_string(),
+            });
+        }
+
         if let Some(existing) = self.changed_files.iter_mut().find(|f| f.path == doc.path) {
             existing.additions = doc.additions;
             existing.deletions = doc.deletions;
@@ -3590,10 +3853,98 @@ impl AppState {
         )
     }
 
+    pub fn is_conversation_mention_query(query: &str) -> Option<&str> {
+        let lower = query.to_ascii_lowercase();
+        if lower.starts_with("conversation:") {
+            Some(&query["conversation:".len()..])
+        } else if lower.starts_with("conv:") {
+            Some(&query["conv:".len()..])
+        } else {
+            None
+        }
+    }
+
+    pub fn filtered_popup_mentions(&self) -> Vec<PopupMention> {
+        let query = &self.composer.file_popup.query;
+        if let Some(sub) = Self::is_conversation_mention_query(query) {
+            let mut scored: Vec<(i32, &SessionSummary)> = self
+                .session_list
+                .iter()
+                .filter(|s| {
+                    !self.deleted_sessions.contains(&s.session_id)
+                        && self.session_id.as_deref() != Some(s.session_id.as_str())
+                        && !s.is_headless()
+                })
+                .filter_map(|s| {
+                    let score = fuzzy_score(sub, s.display_title())
+                        .into_iter()
+                        .chain(fuzzy_score(sub, &s.session_id))
+                        .max();
+                    score.map(|sc| (sc, s))
+                })
+                .collect();
+            if !sub.is_empty() {
+                scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+            }
+            return scored
+                .into_iter()
+                .take(MAX_POPUP_FILES)
+                .map(|(_, s)| {
+                    let short: String = s.session_id.chars().take(8).collect();
+                    let ago = s
+                        .updated_at
+                        .as_deref()
+                        .map(crate::app::session_list::time_ago)
+                        .unwrap_or_default();
+                    let label = if ago.is_empty() {
+                        format!("{short:<8}  {}", s.display_title())
+                    } else {
+                        format!("{short:<8}  {}  ({ago})", s.display_title())
+                    };
+                    PopupMention {
+                        label,
+                        insert: format!("@conversation:{} ", s.session_id),
+                        keep_open: false,
+                    }
+                })
+                .collect();
+        }
+
+        let mut items: Vec<PopupMention> = self
+            .filtered_popup_files()
+            .into_iter()
+            .map(|path| PopupMention {
+                label: path.to_string(),
+                insert: format!("@{path} "),
+                keep_open: false,
+            })
+            .collect();
+        let q_lower = query.to_ascii_lowercase();
+        let conv_hint = PopupMention {
+            label: "conversation:  (mention a past conversation)".to_string(),
+            insert: "@conversation:".to_string(),
+            keep_open: true,
+        };
+        if !q_lower.is_empty() && "conversation:".starts_with(&q_lower) && q_lower.len() >= 2 {
+            items.insert(0, conv_hint);
+        } else if q_lower.is_empty() && !self.session_list.is_empty() {
+            items.push(conv_hint);
+        }
+        items
+    }
+
+    pub fn show_headless_sessions(&self) -> bool {
+        self.agy_settings
+            .values
+            .get("showHeadlessSessions")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
+    }
+
     /// The open autocomplete popup and its number of entries.
     pub fn active_popup(&mut self) -> Option<(&mut PopupState, usize)> {
         if self.composer.file_popup.active {
-            let total = self.filtered_popup_files().len();
+            let total = self.filtered_popup_mentions().len();
             Some((&mut self.composer.file_popup, total))
         } else if self.composer.cmd_popup.active {
             let total = self.filtered_slash_commands().len();
@@ -3616,11 +3967,21 @@ impl AppState {
 
     pub fn filtered_sessions(&self) -> Vec<&SessionSummary> {
         let q = self.session_query.as_str();
+        let show_headless = self.show_headless_sessions();
         let mut scored: Vec<(i32, &SessionSummary)> = self
             .session_list
             .iter()
-            .filter(|s| !self.deleted_sessions.contains(&s.session_id))
-            .filter_map(|s| fuzzy_score(q, s.display_title()).map(|sc| (sc, s)))
+            .filter(|s| {
+                !self.deleted_sessions.contains(&s.session_id)
+                    && (show_headless || !s.is_headless() || s.session_id == q)
+            })
+            .filter_map(|s| {
+                fuzzy_score(q, s.display_title())
+                    .into_iter()
+                    .chain(fuzzy_score(q, &s.session_id))
+                    .max()
+                    .map(|sc| (sc, s))
+            })
             .collect();
         // Both sorts keep the order of equal rows, which is newest first
         if !q.is_empty() {
@@ -3763,4 +4124,49 @@ fn extract_conversation_id(tc: &ToolCallData) -> Option<String> {
         }
     }
     None
+}
+
+pub fn parse_git_commit_tree(raw: &str) -> Vec<GitCommitEntry> {
+    let mut commits = Vec::new();
+    let mut current: Option<(String, String, String, String)> = None;
+
+    let flush = |commits: &mut Vec<GitCommitEntry>,
+                 cur: &mut Option<(String, String, String, String)>| {
+        if let Some((hash, subject, date, patch)) = cur.take() {
+            let files = DiffDocument::parse_unified_patch(&patch)
+                .into_iter()
+                .map(|doc| ChangedFileRecord {
+                    path: doc.path.clone(),
+                    additions: doc.additions,
+                    deletions: doc.deletions,
+                    latest_diff: doc,
+                    tool_call_id: format!("commit:{hash}"),
+                })
+                .collect();
+            commits.push(GitCommitEntry {
+                hash,
+                subject,
+                date,
+                files,
+            });
+        }
+    };
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("__XAGY_COMMIT__\t") {
+            flush(&mut commits, &mut current);
+            let mut parts = rest.splitn(3, '\t');
+            let hash = parts.next().unwrap_or("").trim().to_string();
+            let subject = parts.next().unwrap_or("").trim().to_string();
+            let date = parts.next().unwrap_or("").trim().to_string();
+            if !hash.is_empty() {
+                current = Some((hash, subject, date, String::new()));
+            }
+        } else if let Some((_, _, _, patch)) = current.as_mut() {
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    flush(&mut commits, &mut current);
+    commits
 }

@@ -213,12 +213,14 @@ impl AcpBackend for MockAcpBackend {
                 cwd: cwd.to_string(),
                 title: Some("Demo session".to_string()),
                 updated_at: Some("2026-12-03T12:00:00Z".to_string()),
+                meta: None,
             },
             SessionSummary {
                 session_id: "demo-session-002".to_string(),
                 cwd: cwd.to_string(),
                 title: Some("Refactor Theme Contrast Clamping".to_string()),
                 updated_at: Some("2026-12-02T18:30:00Z".to_string()),
+                meta: None,
             },
         ])
     }

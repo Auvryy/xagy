@@ -111,6 +111,7 @@ pub struct ShellTask {
     pub took: Option<Duration>,
     pub ok: bool,
     pub stopped: bool,
+    pub backgrounded: bool,
 }
 
 async fn copy(from: Option<impl AsyncRead + Unpin>, to: Output) {

@@ -28,11 +28,11 @@ xagy is only an interface. agy and its models do the work, and xagy uses the sam
 - **Status.** A line under the chat shows `Thinking`, `Running tool` or `Writing` while agy works. `Esc` interrupts it.
 - **Side panels.** Thinking, tools, changed files and live activity.
 - **Activity graph.** The start screen shows on which days you wrote to agy, and how much, from the chats saved on your computer.
-- **Diff view.** File changes, unified or side by side, with `/` filtering (`f:` / `-f:` path globs and content search).
-- **Shell commands.** `!command` runs in the folder shown above the prompt. `!cd` changes it.
+- **Diff view.** Unified or side by side, with All Changes, Per Turn, and Commit Tree modes, `/` filtering (`f:` / `-f:` path globs and content search), and inline comments (`c` to comment, `S` to send review).
+- **Shell commands.** `!command` runs in the folder shown above the prompt. `!cd` changes it, and `Ctrl+B` backgrounds a running command into `/tasks`.
 - **Past conversations.** `/resume` searches them and keeps your favorites on top. `/fork` copies the conversation or branches from an earlier turn (`/fork pick`). You can delete the ones you do not need.
-- **Prompt editor.** Multiple lines, undo, history, an `@file` picker, a `/` command menu, image/audio/video/PDF attachments (`/attach` or `Ctrl+V`) and voice input.
-- **agy's tools.** `/rewind`, `/permissions`, `/hooks`, `/tasks`, `/projects`, `/codesearch` and some others have their own panels.
+- **Prompt editor.** Multiple lines, undo, history, an `@file` and `@conversation:` picker, a `/` command menu, image/audio/video/PDF attachments (`/attach` or `Ctrl+V`) and voice input.
+- **agy's tools.** `/rewind`, `/permissions`, `/hooks`, `/mcp`, `/plugins` (with hook review), `/artifact` (with Mermaid diagrams), `/context` (per-category breakdown), `/tasks`, `/projects`, `/codesearch` and more have their own panels.
 - **Your own keys.** `/keybindings` changes the shortcuts.
 - **Vim mode.** Optional and off by default. Type `/vim` to turn it on.
 - **Mouse support.** Scroll and click menus, or drag to copy text.

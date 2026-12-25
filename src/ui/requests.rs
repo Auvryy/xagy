@@ -45,17 +45,41 @@ pub fn render_permission(frame: &mut Frame, area: Rect, app: &mut AppState) {
     }
 
     let rows = choices(request);
-    let popup = dialog_rect(area, width, lines.len() + rows.len() + 1);
+    let amend_lines: Vec<String> = if app.permission_amending {
+        let mut out = Vec::new();
+        let text = format!("{}▏", app.permission_amend_text);
+        for raw_line in text.split('\n') {
+            out.extend(wrap_line(raw_line, inner.max(10)));
+        }
+        if out.is_empty() {
+            out.push("▏".to_string());
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    let amend_h = if app.permission_amending {
+        // Header row + up to 5 visible input rows
+        1 + amend_lines.len().clamp(1, 5)
+    } else {
+        0
+    };
+    let bottom_block = if app.permission_amending {
+        amend_h
+    } else {
+        rows.len()
+    };
+    let popup = dialog_rect(area, width, lines.len() + bottom_block + 1);
     frame.render_widget(Clear, popup);
     let buf = frame.buffer_mut();
     draw_cinema_modal_box(popup, buf, &format!(" {title} "), &p);
     let inner = popup.width.saturating_sub(4);
 
-    // From the bottom: border, hint, choices, gap. The text gets the rest.
+    // From the bottom: border, hint, choices (or amend box), gap. The text gets the rest.
     let bottom = popup.bottom().saturating_sub(1);
     let hint_y = bottom.saturating_sub(1);
     let room = hint_y.saturating_sub(popup.y + 1);
-    let shown = (rows.len() as u16).min(room);
+    let shown = (bottom_block as u16).min(room);
     let first = hint_y - shown;
     let view = room.saturating_sub(shown + 1) as usize;
     let max_scroll = lines.len().saturating_sub(view);
@@ -65,29 +89,56 @@ pub fn render_permission(frame: &mut Frame, area: Rect, app: &mut AppState) {
         let y = popup.y + 1 + i as u16;
         put_str(buf, popup.x + 2, y, line, *style, inner);
     }
-    let skip = (app.picker_selected + 1).saturating_sub(shown as usize);
-    for (i, (label, _)) in rows.iter().enumerate().skip(skip).take(shown as usize) {
-        let here = i == app.picker_selected;
-        let style = if here {
-            base.fg(p.accent_primary).add_modifier(Modifier::BOLD)
-        } else {
-            base.fg(p.fg_primary)
-        };
-        let text = format!("{} {}. {label}", if here { "▸" } else { " " }, i + 1);
-        let y = first + (i - skip) as u16;
-        put_str(buf, popup.x + 2, y, &text, style, inner);
-        let row = Rect::new(popup.x + 1, y, popup.width.saturating_sub(2), 1);
-        if let Some(digit) = char::from_digit(i as u32 + 1, 10) {
-            app.key_buttons.push((row, letter(digit)));
+    if app.permission_amending {
+        if shown > 0 {
+            put_str(
+                buf,
+                popup.x + 2,
+                first,
+                "Amend / reject with feedback:",
+                base.fg(p.warning).add_modifier(Modifier::BOLD),
+                inner,
+            );
+            let input_rows = (shown.saturating_sub(1)) as usize;
+            let start = amend_lines.len().saturating_sub(input_rows);
+            for (idx, line) in amend_lines.iter().skip(start).take(input_rows).enumerate() {
+                put_str(
+                    buf,
+                    popup.x + 2,
+                    first + 1 + idx as u16,
+                    line,
+                    base.fg(p.fg_primary),
+                    inner,
+                );
+            }
+            let hint = "Enter reject & send · Shift+Enter newline · Esc back";
+            put_str(buf, popup.x + 2, hint_y, hint, base.fg(p.fg_muted), inner);
         }
-    }
-    if shown > 0 {
-        let hint = if max_scroll > 0 {
-            "PgDn read more · Enter answer · y allow · n deny"
-        } else {
-            "↑↓ choose · Enter answer · y allow · n deny"
-        };
-        put_str(buf, popup.x + 2, hint_y, hint, base.fg(p.fg_muted), inner);
+    } else {
+        let skip = (app.picker_selected + 1).saturating_sub(shown as usize);
+        for (i, (label, _)) in rows.iter().enumerate().skip(skip).take(shown as usize) {
+            let here = i == app.picker_selected;
+            let style = if here {
+                base.fg(p.accent_primary).add_modifier(Modifier::BOLD)
+            } else {
+                base.fg(p.fg_primary)
+            };
+            let text = format!("{} {}. {label}", if here { "▸" } else { " " }, i + 1);
+            let y = first + (i - skip) as u16;
+            put_str(buf, popup.x + 2, y, &text, style, inner);
+            let row = Rect::new(popup.x + 1, y, popup.width.saturating_sub(2), 1);
+            if let Some(digit) = char::from_digit(i as u32 + 1, 10) {
+                app.key_buttons.push((row, letter(digit)));
+            }
+        }
+        if shown > 0 {
+            let hint = if max_scroll > 0 {
+                "PgDn more · Enter answer · y allow · n deny · Tab amend"
+            } else {
+                "↑↓ choose · Enter answer · y allow · n deny · Tab amend"
+            };
+            put_str(buf, popup.x + 2, hint_y, hint, base.fg(p.fg_muted), inner);
+        }
     }
     let bar = Rect {
         x: popup.right().saturating_sub(2),

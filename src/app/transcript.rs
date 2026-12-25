@@ -282,9 +282,13 @@ impl Writer<'_> {
                 ok,
             } => {
                 let live = self.app.shells.iter().find(|t| t.id == *id);
-                let live = live
-                    .filter(|_| output.is_none())
-                    .map(|t| (t.output.len(), t.started.elapsed().as_secs()));
+                let live = live.filter(|_| output.is_none()).map(|t| {
+                    (
+                        t.output.len(),
+                        t.started.elapsed().as_secs(),
+                        t.backgrounded,
+                    )
+                });
                 hash(&(3, id, command, cwd, moved_to, output, ok, live))
             }
             Turn::Assistant {
@@ -646,12 +650,16 @@ impl Writer<'_> {
 
         let running = self.app.shells.iter().find(|t| t.id == *id);
         let text = match (output, running) {
+            (None, Some(task)) if task.backgrounded => {
+                let time = duration(task.started.elapsed());
+                format!("backgrounded ({time}) · /tasks shows live output")
+            }
             (None, Some(task)) => {
                 let text = task.output.text();
                 let skip = text.lines().count().saturating_sub(8);
                 let time = duration(task.started.elapsed());
                 let mut live: Vec<&str> = text.lines().skip(skip).collect();
-                let state = format!("running for {time} · /tasks can stop it");
+                let state = format!("running for {time} · Ctrl+B background · /tasks stop");
                 live.push(&state);
                 live.join("\n")
             }
