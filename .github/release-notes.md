@@ -1,13 +1,15 @@
-xagy v0.1.10 adds a full-screen startup loading view, word-wrapped composer input, clickable code block copy headers, and syncs with `agy` 1.6.2–1.6.4.
+xagy v0.1.11 brings major parity with `agy` 1.6.4: multi-mode `/diff` with inline comments, `Tab` amend-on-reject for approvals, `@conversation:` mentions, `Ctrl+B` shell backgrounding, per-category `/context` breakdown, interactive `/mcp` and `/plugins` panels (with hook review), Mermaid diagrams in `/artifact`, and new startup CLI flags.
 
-## Changed
+## Added & Changed
 
-- **Full-screen loading view & composer wrapping:** show a dedicated loading screen while connecting to `agy` (ignoring stray keypresses until ready), and wrap long composer lines cleanly on word boundaries with cursor scrolling.
-- **Clickable code block copy headers:** click any code block's copy badge directly with the mouse to copy that block to the clipboard.
-- **`agy` 1.6.2–1.6.4 sync:**
-  - Prefer sibling `.md` files saved next to `<agent-embed>` HTML widgets (`agy 1.6.2+`) before falling back to static HTML or interactive widget links.
-  - Display `"request review"` for empty `agentMode` in `/settings` (`agy 1.6.2+`), and fall back to `model.display_name` when `model.id` is empty in custom statusline/title script JSON (`agy 1.6.4`).
-  - Sync `assets/agy-settings.json` (`agentViewOnStart`, `sharedServer`) and `/detach` command tracking, and update `xagy doctor` tested version to `agy 1.6.4`.
+- **Multi-mode `/diff` & inline comments:** switch between **All Changes (`1`)**, **Per Turn (`2`)**, and **Commit Tree (`3`)** (cycle with `m`, step turns/commits with `[` / `]`), load uncommitted git diffs directly in the inspector, add inline comments with `c`, and send formatted diff reviews with `S`.
+- **Permission approval `Tab` amend-on-reject:** press `Tab` on any permission/file-edit approval dialog to open a multi-line feedback box (`Shift+Enter` for newline, `Enter` to reject and send feedback to `agy`).
+- **`@conversation:` mentions & headless filter:** type `@conversation:` (or select `conversation:` from `@`) to autocomplete past conversations into the prompt; honors `showHeadlessSessions` in `/resume` while keeping exact session ID lookups and excluding unresumed headless runs from `@conversation:`.
+- **`Ctrl+B` background shell:** press `Ctrl+B` while a `!command` is running to move it to the background (`/tasks` shows a `bg` badge and live output) without breaking `Ctrl+B` cursor movement when idle.
+- **Per-category `/context` breakdown:** displays estimated token usage and percentages across System/tools/skills, User prompts & media, Assistant replies, Tool calls & shell output, and Free space, plus auto-compact ceiling and touched files.
+- **Interactive `/mcp` & `/plugins` panels:** toggle, refresh, remove, and edit MCP servers in `/mcp`; toggle, install, validate, and uninstall plugins in `/plugins`, with an explicit `y`-only hook-review confirmation screen before enabling plugins with hooks (matching `agy 1.6.4`).
+- **Mermaid diagrams in `/artifact`:** renders fenced `mermaid` flowcharts and sequence diagrams natively as Unicode box diagrams (toggle raw source with `m`).
+- **Startup CLI flags:** added `--project <ID|NAME>`, `--new-project <NAME>`, `--settings <JSON_OR_PATH>` (session-only, never saved), and `--remote-control`.
 
 ## Install or update
 
@@ -31,7 +33,7 @@ Then type `xagy` in your project folder. If something does not work, run `xagy d
 
 ## Good to know
 
-- Tested with agy 1.6.4 on Linux (connection, `/usage`, `login --status`, and startup).
+- Tested with agy 1.6.4 on Linux (`--smoke-test`, `doctor`, live ACP handshake, and 213 automated unit + TUI tests).
 - Some commands, such as `/rewind` and `/rename`, use a local server of agy that Google does not document. A new agy can change it.
 - Voice input, changing the credits setting and turning on remote control were tested less than the rest.
 - It is used on Linux. On macOS and Windows, the automated tests pass, but a real conversation with agy has not been tested yet. Reports are welcome.
