@@ -41,7 +41,7 @@ impl Speed {
             .map(|(_, n)| n)
             .sum();
         let time = now.duration_since(self.started?).clamp(SPAN / 3, SPAN);
-        (chars > 0).then(|| chars as f32 / 4.0 / time.as_secs_f32())
+        (chars > 0).then_some(chars as f32 / 4.0 / time.as_secs_f32())
     }
 }
 

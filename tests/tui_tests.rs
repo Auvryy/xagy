@@ -5945,7 +5945,11 @@ async fn ctrl_b_backgrounds_running_shell_without_breaking_cursor_left() {
 
     // Start a running `!` shell task and background it with Ctrl+B
     app.composer.set_text("");
-    xagy::app::tools::tasks::start(&mut app, "sleep 15");
+    #[cfg(windows)]
+    let bg_cmd = "ping -n 15 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let bg_cmd = "sleep 15";
+    xagy::app::tools::tasks::start(&mut app, bg_cmd);
     assert_eq!(app.shells.len(), 1);
     assert!(!app.shells[0].backgrounded);
     let before = draw(&mut app);

@@ -97,7 +97,7 @@ impl AgyApi {
             .map(|a| PathBuf::from(a.trim_start_matches("--log-file=")));
         Self {
             token,
-            log: given.map_or_else(|| LogFile::Of(folder, pid), LogFile::At),
+            log: given.map_or(LogFile::Of(folder, pid), LogFile::At),
             port: OnceCell::new(),
         }
     }
