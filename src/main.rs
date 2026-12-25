@@ -747,7 +747,7 @@ fn has_gui_display() -> bool {
     has("WAYLAND_DISPLAY") || has("DISPLAY")
 }
 
-fn is_gui_editor(program: &std::path::Path) -> bool {
+fn is_gui_opener(program: &std::path::Path) -> bool {
     let name = program
         .file_stem()
         .unwrap_or_default()
@@ -769,6 +769,35 @@ fn is_gui_editor(program: &std::path::Path) -> bool {
             | "gnome-text-editor"
             | "notepad"
             | "notepad++"
+            | "thunar"
+            | "dolphin"
+            | "nautilus"
+            | "nemo"
+            | "pcmanfm"
+            | "pcmanfm-qt"
+            | "caja"
+            | "explorer"
+            | "kitty"
+            | "alacritty"
+            | "wezterm"
+            | "ghostty"
+            | "foot"
+            | "konsole"
+            | "gnome-terminal"
+            | "xfce4-terminal"
+            | "wt"
+    )
+}
+
+fn is_terminal_wrapper(program: &std::path::Path) -> bool {
+    let name = program
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    matches!(
+        name.as_str(),
+        "kitty" | "alacritty" | "wezterm" | "ghostty" | "foot" | "konsole"
     )
 }
 
@@ -846,6 +875,52 @@ fn detect_default_editor() -> Option<String> {
         .map(|cmd| (*cmd).to_string())
 }
 
+fn resolve_command_launch(
+    command: &str,
+    file: &std::path::Path,
+    line: Option<usize>,
+    for_prompt_edit: bool,
+) -> Result<EditorLaunch> {
+    // A path with spaces, or a command with arguments
+    let mut parts = if std::path::Path::new(command).is_file() {
+        vec![command.to_string()]
+    } else {
+        split_args(command)
+    };
+    if parts.is_empty() {
+        anyhow::bail!("No editor is set");
+    }
+    let program = resolve_command(&parts.remove(0));
+    let gui = is_gui_opener(&program);
+    let waited = has_wait_flag(&parts);
+    if for_prompt_edit && gui && supports_wait_flag(&program) && !waited {
+        parts.push("--wait".to_string());
+    }
+    let target_prog = if is_terminal_wrapper(&program) {
+        parts
+            .iter()
+            .rev()
+            .find(|a| !a.starts_with('-'))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| program.clone())
+    } else {
+        program.clone()
+    };
+    parts.extend(editor_args(&target_prog, file, line));
+
+    if !for_prompt_edit && gui && !waited && has_gui_display() {
+        Ok(EditorLaunch::Gui {
+            program,
+            args: parts,
+        })
+    } else {
+        Ok(EditorLaunch::Terminal {
+            program,
+            args: parts,
+        })
+    }
+}
+
 fn resolve_editor(
     app: &AppState,
     file: &std::path::Path,
@@ -868,34 +943,7 @@ fn resolve_editor(
         anyhow::bail!("No editor found. Set $EDITOR or configure editor in /settings.");
     };
 
-    // A path with spaces, or a command with arguments
-    let mut parts = if std::path::Path::new(&command).is_file() {
-        vec![command]
-    } else {
-        split_args(&command)
-    };
-    if parts.is_empty() {
-        anyhow::bail!("No editor is set");
-    }
-    let program = resolve_command(&parts.remove(0));
-    let gui = is_gui_editor(&program);
-    let waited = has_wait_flag(&parts);
-    if for_prompt_edit && gui && supports_wait_flag(&program) && !waited {
-        parts.push("--wait".to_string());
-    }
-    parts.extend(editor_args(&program, file, line));
-
-    if !for_prompt_edit && gui && !waited && has_gui_display() {
-        Ok(EditorLaunch::Gui {
-            program,
-            args: parts,
-        })
-    } else {
-        Ok(EditorLaunch::Terminal {
-            program,
-            args: parts,
-        })
-    }
+    resolve_command_launch(&command, file, line, for_prompt_edit)
 }
 
 fn spawn_gui_editor(program: &std::path::Path, args: &[String], cwd: &str) -> Result<()> {
@@ -918,13 +966,12 @@ fn spawn_gui_editor(program: &std::path::Path, args: &[String], cwd: &str) -> Re
     Ok(())
 }
 
-async fn open_editor(
+async fn run_editor_launch(
     app: &mut AppState,
+    launch: EditorLaunch,
     file: &std::path::Path,
-    line: Option<usize>,
     for_prompt_edit: bool,
 ) -> Result<()> {
-    let launch = resolve_editor(app, file, line, for_prompt_edit)?;
     let filename = file
         .file_name()
         .and_then(|n| n.to_str())
@@ -965,6 +1012,16 @@ async fn open_editor(
         }
     }
     Ok(())
+}
+
+async fn open_editor(
+    app: &mut AppState,
+    file: &std::path::Path,
+    line: Option<usize>,
+    for_prompt_edit: bool,
+) -> Result<()> {
+    let launch = resolve_editor(app, file, line, for_prompt_edit)?;
+    run_editor_launch(app, launch, file, for_prompt_edit).await
 }
 
 /// The file for this editor, at the line if the editor is known to support it.
@@ -1082,6 +1139,17 @@ async fn run_job(
         }
         Job::Edit(path, line) => {
             open_editor(app, &path, line, false).await?;
+            artifacts::reread(app);
+            hooks::reread(app);
+            app.reload_agy_settings();
+        }
+        Job::OpenWith {
+            command,
+            path,
+            line,
+        } => {
+            let launch = resolve_command_launch(&command, &path, line, false)?;
+            run_editor_launch(app, launch, &path, false).await?;
             artifacts::reread(app);
             hooks::reread(app);
             app.reload_agy_settings();
@@ -1285,6 +1353,16 @@ async fn run_event_loop(
                         resolve_editor(app, path, *line, false),
                         Ok(EditorLaunch::Terminal { .. })
                     )
+            ) || matches!(
+                &job,
+                Job::OpenWith {
+                    command,
+                    path,
+                    line,
+                } if !matches!(
+                    resolve_command_launch(command, path, *line, false),
+                    Ok(EditorLaunch::Terminal { .. })
+                )
             ) || matches!(
                 &job,
                 Job::OpenExternal { fallback_edit, .. }

@@ -75,6 +75,8 @@ status_line = ["model", "mode", "context", "speed"]
 window_title = ["conversation", "app"]
 status_command = ""
 title_command = ""
+link_opener = "system"           # "system", "editor", or a command (e.g. "nvim", "code", "zed")
+folder_opener = "system"         # "system" or a command (e.g. "yazi", "ranger", "thunar")
 
 [keys]                        # only the shortcuts you change
 # model = "f3"
@@ -125,6 +127,8 @@ The last two only pass a flag to the agent. xagy does not approve tools or creat
 | `window_title` | list of strings | `["conversation", "app"]` | `state`, `conversation`, `folder`, `branch`, `model`, `app`, `script` | Parts of the window title. `/title` changes it. An empty list leaves the title alone. |
 | `status_command` | string | `""` | A shell command | Prints the `script` part of the top line. See [below](#your-own-command). |
 | `title_command` | string | `""` | A shell command | Prints the `script` part of the window title. |
+| `link_opener` | string | `"system"` | `"system"`, `"editor"`, or a command (e.g. `"nvim"`, `"code"`, `"kitty nvim"`) | How clicked file links open (`Alt+S` / `/settings` also changes it). `"system"` uses the OS default app; `"editor"` uses your `agy` / `$EDITOR` setting. |
+| `folder_opener` | string | `"system"` | `"system"` or a command (e.g. `"yazi"`, `"ranger"`, `"thunar"`) | How clicked folder links open (`Alt+S` / `/settings` also changes it). `"system"` uses the OS default file manager. |
 
 Values for `syntax_theme`:
 

@@ -95,6 +95,26 @@ fn panel(app: &AppState) -> Panel {
             on_off(ui.vim_mode).to_string(),
             "Vim keys in the prompt and the chat",
         ),
+        (
+            "link_opener",
+            "File link opener",
+            if ui.link_opener.trim().is_empty() {
+                "system".to_string()
+            } else {
+                ui.link_opener.clone()
+            },
+            "system (OS default), editor ($EDITOR), or command (nvim, code, zed) · ←→ cycle · Enter type",
+        ),
+        (
+            "folder_opener",
+            "Folder link opener",
+            if ui.folder_opener.trim().is_empty() {
+                "system".to_string()
+            } else {
+                ui.folder_opener.clone()
+            },
+            "system (OS file manager) or command (yazi, ranger, lf, thunar) · ←→ cycle · Enter type",
+        ),
     ] {
         rows.push(Row::new(id, text).detail(value).help(help));
     }
@@ -210,6 +230,37 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: Option<&str>) -> bool {
         }
         Some("thinking") => app.toggle_all_thinking(),
         Some("vim") => app.toggle_vim_mode(),
+        Some("link_opener") => {
+            if key.code == KeyCode::Enter {
+                if let Some(panel) = app.panel.as_mut() {
+                    panel.ask(
+                        "xagy:link_opener",
+                        "File link opener (system, editor, or command like nvim / code)",
+                        &app.config.ui.link_opener,
+                    );
+                }
+                return true;
+            }
+            const PRESETS: &[&str] = &["system", "editor", "nvim", "code", "zed", "hx"];
+            app.config.ui.link_opener = step_preset(&app.config.ui.link_opener, PRESETS, forward);
+            app.save_config();
+        }
+        Some("folder_opener") => {
+            if key.code == KeyCode::Enter {
+                if let Some(panel) = app.panel.as_mut() {
+                    panel.ask(
+                        "xagy:folder_opener",
+                        "Folder link opener (system or command like yazi / ranger / thunar)",
+                        &app.config.ui.folder_opener,
+                    );
+                }
+                return true;
+            }
+            const PRESETS: &[&str] = &["system", "yazi", "ranger", "lf", "nnn"];
+            app.config.ui.folder_opener =
+                step_preset(&app.config.ui.folder_opener, PRESETS, forward);
+            app.save_config();
+        }
         Some("notif_mode") => {
             app.config.notifications.mode = app.config.notifications.mode.step(forward);
             app.save_config();
@@ -261,6 +312,18 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent, id: Option<&str>) -> bool {
     }
     refresh(app);
     true
+}
+
+fn step_preset(current: &str, presets: &[&str], forward: bool) -> String {
+    let norm = current.trim().to_ascii_lowercase();
+    let idx = presets.iter().position(|p| *p == norm);
+    let next = match (idx, forward) {
+        (Some(i), true) => (i + 1) % presets.len(),
+        (Some(i), false) => (i + presets.len() - 1) % presets.len(),
+        (None, true) => 0,
+        (None, false) => presets.len() - 1,
+    };
+    presets[next].to_string()
 }
 
 fn find(app: &AppState, id: &str) -> Option<SettingSpec> {
@@ -390,6 +453,32 @@ fn restore_multi_original(app: &mut AppState, key: &str, original: Option<Value>
 }
 
 pub fn typed(app: &mut AppState, key: &str, text: &str) {
+    if key == "xagy:link_opener" {
+        let trimmed = text.trim();
+        let val = if trimmed.is_empty() {
+            "system".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        app.config.ui.link_opener = val.clone();
+        app.save_config();
+        app.set_toast(format!("File link opener: {val}"));
+        refresh(app);
+        return;
+    }
+    if key == "xagy:folder_opener" {
+        let trimmed = text.trim();
+        let val = if trimmed.is_empty() {
+            "system".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        app.config.ui.folder_opener = val.clone();
+        app.save_config();
+        app.set_toast(format!("Folder link opener: {val}"));
+        refresh(app);
+        return;
+    }
     if key == "xagy:background" {
         let trimmed = text.trim();
         let next = if trimmed.is_empty() {

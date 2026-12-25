@@ -5882,6 +5882,41 @@ async fn clicking_markdown_links_opens_files_with_line_copies_on_right_click_and
     );
     app.job = None;
 
+    // Custom link_opener ("nvim") routes file clicks to Job::OpenWith with line number.
+    app.config.ui.link_opener = "nvim".to_string();
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sql_rect.x + 1,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: sql_rect.x + 1,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    assert_eq!(
+        app.job,
+        Some(Job::OpenWith {
+            command: "nvim".to_string(),
+            path: sql.clone(),
+            line: Some(12),
+        })
+    );
+    app.job = None;
+    app.config.ui.link_opener = "system".to_string();
+
     // Right-click copies decoded path with line number.
     handle_mouse_input(
         &mut app,

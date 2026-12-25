@@ -2281,11 +2281,44 @@ fn activate_link(app: &mut AppState, raw_url: &str) {
             return;
         }
         let target = path.to_string_lossy().into_owned();
-        let fallback_edit = (!path.is_dir() && !is_external_media(&path)).then_some((path, line));
-        app.job = Some(Job::OpenExternal {
-            target,
-            fallback_edit,
-        });
+        if path.is_dir() {
+            let opener = app.config.ui.folder_opener.trim();
+            if opener.is_empty() || opener.eq_ignore_ascii_case("system") {
+                app.job = Some(Job::OpenExternal {
+                    target,
+                    fallback_edit: None,
+                });
+            } else {
+                app.job = Some(Job::OpenWith {
+                    command: opener.to_string(),
+                    path,
+                    line: None,
+                });
+            }
+            return;
+        }
+        if is_external_media(&path) {
+            app.job = Some(Job::OpenExternal {
+                target,
+                fallback_edit: None,
+            });
+            return;
+        }
+        let opener = app.config.ui.link_opener.trim();
+        if opener.is_empty() || opener.eq_ignore_ascii_case("system") {
+            app.job = Some(Job::OpenExternal {
+                target,
+                fallback_edit: Some((path, line)),
+            });
+        } else if opener.eq_ignore_ascii_case("editor") {
+            app.job = Some(Job::Edit(path, line));
+        } else {
+            app.job = Some(Job::OpenWith {
+                command: opener.to_string(),
+                path,
+                line,
+            });
+        }
         return;
     }
     copy_link_target(app, url);

@@ -419,6 +419,10 @@ fn default_background() -> String {
     "auto".to_string()
 }
 
+fn default_system() -> String {
+    "system".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
@@ -511,6 +515,12 @@ pub struct UiConfig {
     /// Commands that print the `script` part of the two.
     pub status_command: String,
     pub title_command: String,
+    /// How clicked file links open: "system" (OS default), "editor" (agy/$EDITOR), or a command (e.g. "nvim", "code").
+    #[serde(default = "default_system")]
+    pub link_opener: String,
+    /// How clicked folder links open: "system" (OS file manager) or a command (e.g. "yazi", "ranger", "thunar").
+    #[serde(default = "default_system")]
+    pub folder_opener: String,
 }
 
 impl Default for UiConfig {
@@ -531,6 +541,8 @@ impl Default for UiConfig {
             window_title: ["conversation", "app"].map(Into::into).into(),
             status_command: String::new(),
             title_command: String::new(),
+            link_opener: default_system(),
+            folder_opener: default_system(),
         }
     }
 }
@@ -769,6 +781,9 @@ window_title = ["conversation", "app"]
 # Commands that print the "script" part of the two
 # status_command = "~/bin/status.sh"
 # title_command = "~/bin/title.sh"
+# How clicked file/folder links open ("system", "editor", or any command like "nvim", "code", "yazi")
+link_opener = "system"
+folder_opener = "system"
 
 [notifications]
 # Delivery mode: "auto" (notify-send/osascript when available, else terminal OSC), "desktop", "terminal", "bell", or "off"

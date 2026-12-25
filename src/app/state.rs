@@ -220,6 +220,12 @@ pub enum Job {
     Reconnect,
     /// Open a file, at a line if one is given.
     Edit(std::path::PathBuf, Option<usize>),
+    /// Open a file or folder with a specific configured command (e.g. `nvim`, `yazi`, `code`).
+    OpenWith {
+        command: String,
+        path: std::path::PathBuf,
+        line: Option<usize>,
+    },
     /// Open a file, folder, or URL with the OS default app (falls back to editor if headless).
     OpenExternal {
         target: String,
