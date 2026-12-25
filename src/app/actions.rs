@@ -1768,61 +1768,67 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
     }
 
     match mouse.kind {
-        MouseEventKind::ScrollUp => match app.modal {
-            ActiveModal::ModelPicker => {
-                app.model_picker_family = app.model_picker_family.saturating_sub(1);
-                app.sync_model_filter_variant();
-            }
-            ActiveModal::SessionSwitcher => {
-                app.session_selected = app.session_selected.saturating_sub(1);
-            }
-            ActiveModal::ModePicker => {
-                app.picker_selected = app.picker_selected.saturating_sub(1);
-            }
-            ActiveModal::ThemePicker => {
-                step_theme_picker(app, false);
-            }
-            ActiveModal::UsageModal => {
-                app.usage_scroll = app.usage_scroll.saturating_sub(3);
-            }
-            ActiveModal::InfoModal => {
-                app.info_modal_scroll = app.info_modal_scroll.saturating_sub(3);
-            }
-            _ => wheel_pane(app, mouse, -1),
-        },
-        MouseEventKind::ScrollDown => match app.modal {
-            ActiveModal::ModelPicker => {
-                let vis = app.filtered_model_families().len();
-                if vis > 0 {
-                    app.model_picker_family = (app.model_picker_family + 1).min(vis - 1);
+        MouseEventKind::ScrollUp => {
+            app.hovered_link = None;
+            match app.modal {
+                ActiveModal::ModelPicker => {
+                    app.model_picker_family = app.model_picker_family.saturating_sub(1);
                     app.sync_model_filter_variant();
                 }
-            }
-            ActiveModal::SessionSwitcher => {
-                let total = app.filtered_sessions().len();
-                if total > 0 {
-                    app.session_selected = (app.session_selected + 1).min(total - 1);
+                ActiveModal::SessionSwitcher => {
+                    app.session_selected = app.session_selected.saturating_sub(1);
                 }
-            }
-            ActiveModal::ModePicker => {
-                if !app.modes.is_empty() {
-                    app.picker_selected = (app.picker_selected + 1).min(app.modes.len() - 1);
+                ActiveModal::ModePicker => {
+                    app.picker_selected = app.picker_selected.saturating_sub(1);
                 }
+                ActiveModal::ThemePicker => {
+                    step_theme_picker(app, false);
+                }
+                ActiveModal::UsageModal => {
+                    app.usage_scroll = app.usage_scroll.saturating_sub(3);
+                }
+                ActiveModal::InfoModal => {
+                    app.info_modal_scroll = app.info_modal_scroll.saturating_sub(3);
+                }
+                _ => wheel_pane(app, mouse, -1),
             }
-            ActiveModal::ThemePicker => {
-                step_theme_picker(app, true);
+        }
+        MouseEventKind::ScrollDown => {
+            app.hovered_link = None;
+            match app.modal {
+                ActiveModal::ModelPicker => {
+                    let vis = app.filtered_model_families().len();
+                    if vis > 0 {
+                        app.model_picker_family = (app.model_picker_family + 1).min(vis - 1);
+                        app.sync_model_filter_variant();
+                    }
+                }
+                ActiveModal::SessionSwitcher => {
+                    let total = app.filtered_sessions().len();
+                    if total > 0 {
+                        app.session_selected = (app.session_selected + 1).min(total - 1);
+                    }
+                }
+                ActiveModal::ModePicker => {
+                    if !app.modes.is_empty() {
+                        app.picker_selected = (app.picker_selected + 1).min(app.modes.len() - 1);
+                    }
+                }
+                ActiveModal::ThemePicker => {
+                    step_theme_picker(app, true);
+                }
+                ActiveModal::UsageModal => {
+                    app.usage_scroll = (app.usage_scroll + 3).min(app.usage_max_scroll);
+                }
+                ActiveModal::InfoModal => {
+                    app.info_modal_scroll = app
+                        .info_modal_scroll
+                        .saturating_add(3)
+                        .min(app.info_modal_rows.saturating_sub(1));
+                }
+                _ => wheel_pane(app, mouse, 1),
             }
-            ActiveModal::UsageModal => {
-                app.usage_scroll = (app.usage_scroll + 3).min(app.usage_max_scroll);
-            }
-            ActiveModal::InfoModal => {
-                app.info_modal_scroll = app
-                    .info_modal_scroll
-                    .saturating_add(3)
-                    .min(app.info_modal_rows.saturating_sub(1));
-            }
-            _ => wheel_pane(app, mouse, 1),
-        },
+        }
         MouseEventKind::Down(MouseButton::Left) => {
             let mx = mouse.column;
             let my = mouse.row;
@@ -2090,6 +2096,13 @@ pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
                 copy_link_target(app, &url);
             }
         }
+        MouseEventKind::Moved => {
+            app.hovered_link = if app.modal == ActiveModal::None && !app.diff_inspector_open {
+                link_at(app, mouse.column, mouse.row).map(str::to_string)
+            } else {
+                None
+            };
+        }
         _ => {}
     }
 }
@@ -2316,15 +2329,20 @@ fn activate_link(app: &mut AppState, raw_url: &str) {
     copy_link_target(app, url);
 }
 
-fn copy_link_target(app: &mut AppState, raw_url: &str) {
-    let target = if let Some((path, line)) = parse_file_link(raw_url, &app.cwd) {
+/// Human-readable target for a link (decoded file path with `:line`, or URL).
+pub fn link_display_target(raw_url: &str, cwd: &str) -> String {
+    if let Some((path, line)) = parse_file_link(raw_url, cwd) {
         match line {
             Some(l) => format!("{}:{l}", path.display()),
             None => path.display().to_string(),
         }
     } else {
         raw_url.trim().to_string()
-    };
+    }
+}
+
+fn copy_link_target(app: &mut AppState, raw_url: &str) {
+    let target = link_display_target(raw_url, &app.cwd);
     app.last_copied_text = Some(target.clone());
     copy_to_clipboard(&target);
     let label = crate::app::state::display_path(&target, 48);

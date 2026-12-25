@@ -970,6 +970,8 @@ pub struct AppState {
     pub code_copy_rects: Vec<(usize, Rect)>,
     /// Clickable markdown hyperlinks visible in the conversation `(url, rect)`.
     pub link_rects: Vec<(String, Rect)>,
+    /// URL of the link currently hovered by the mouse pointer, if any.
+    pub hovered_link: Option<String>,
     pub session_selected: usize,
     pub session_scroll: usize,
     pub model_families: Vec<ModelFamily>,
@@ -1248,6 +1250,7 @@ impl AppState {
             jump_rect: None,
             code_copy_rects: Vec::new(),
             link_rects: Vec::new(),
+            hovered_link: None,
             session_selected: 0,
             session_scroll: 0,
             model_families: Vec::new(),

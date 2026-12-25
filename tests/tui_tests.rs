@@ -5763,6 +5763,54 @@ async fn clicking_markdown_links_opens_files_with_line_copies_on_right_click_and
         .cloned()
         .expect("conversation link rect");
 
+    // Hovering a link highlights its cells and shows the ↗ target preview bar.
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: sql_rect.x + 1,
+            row: sql_rect.y,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    assert_eq!(app.hovered_link.as_deref(), Some(sql_uri.as_str()));
+    let mut hover_term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    hover_term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let hovered_cell = &hover_term.backend().buffer()[(sql_rect.x + 1, sql_rect.y)];
+    assert!(
+        hovered_cell
+            .modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    );
+    assert!(
+        hovered_cell
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    );
+    assert_ne!(hovered_cell.bg, ratatui::style::Color::Reset);
+    let hover_screen = buffer_to_string(&hover_term);
+    assert!(hover_screen.contains("↗"), "{hover_screen}");
+    assert!(
+        hover_screen.contains("0001_initial.sql:12"),
+        "{hover_screen}"
+    );
+
+    // Moving the pointer off the link clears hover highlight and preview.
+    handle_mouse_input(
+        &mut app,
+        &backend,
+        MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .await;
+    assert_eq!(app.hovered_link, None);
+
     // Dragging across the link copies text and does NOT open the link.
     handle_mouse_input(
         &mut app,

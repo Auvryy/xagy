@@ -32,7 +32,8 @@ use xagy::app::actions::{
     restore_session_model,
 };
 use xagy::app::agy_data::{
-    agy_program, clear_cached_usage, delete_in_background, remember_agy, resolve_command,
+    agy_program, clear_cached_usage, delete_in_background, find_on_path, remember_agy,
+    resolve_command,
 };
 use xagy::app::agy_settings::AgySettings;
 use xagy::app::commands::split_args;
@@ -731,13 +732,142 @@ async fn run_in_terminal(program: PathBuf, args: &[String], cwd: &str) -> Result
     Ok(())
 }
 
-async fn open_editor(app: &AppState, file: &std::path::Path, line: Option<usize>) -> Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditorLaunch {
+    Terminal { program: PathBuf, args: Vec<String> },
+    Gui { program: PathBuf, args: Vec<String> },
+    SystemOpener,
+}
+
+fn has_gui_display() -> bool {
+    if cfg!(target_os = "macos") || cfg!(windows) {
+        return true;
+    }
+    let has = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    has("WAYLAND_DISPLAY") || has("DISPLAY")
+}
+
+fn is_gui_editor(program: &std::path::Path) -> bool {
+    let name = program
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    matches!(
+        name.as_str(),
+        "code"
+            | "code-insiders"
+            | "codium"
+            | "cursor"
+            | "windsurf"
+            | "antigravity"
+            | "zed"
+            | "zeditor"
+            | "subl"
+            | "kate"
+            | "gedit"
+            | "gnome-text-editor"
+            | "notepad"
+            | "notepad++"
+    )
+}
+
+fn supports_wait_flag(program: &std::path::Path) -> bool {
+    let name = program
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    matches!(
+        name.as_str(),
+        "code"
+            | "code-insiders"
+            | "codium"
+            | "cursor"
+            | "windsurf"
+            | "antigravity"
+            | "zed"
+            | "zeditor"
+            | "subl"
+    )
+}
+
+fn has_wait_flag(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--wait" || a == "-w")
+}
+
+fn git_core_editor(cwd: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["config", "--get", "core.editor"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+fn detect_default_editor() -> Option<String> {
+    let candidates: &[&str] = if has_gui_display() {
+        &[
+            "antigravity",
+            "code",
+            "code-insiders",
+            "cursor",
+            "zed",
+            "zeditor",
+            "windsurf",
+            "codium",
+            "subl",
+            "hx",
+            "helix",
+            "nvim",
+            "vim",
+            "nano",
+            "micro",
+            "emacs",
+            "kate",
+            "gedit",
+            "gnome-text-editor",
+            "notepad++",
+            "vi",
+            "notepad",
+        ]
+    } else {
+        &["nvim", "vim", "nano", "hx", "helix", "micro", "emacs", "vi"]
+    };
+    candidates
+        .iter()
+        .find(|cmd| find_on_path(cmd).is_some())
+        .map(|cmd| (*cmd).to_string())
+}
+
+fn resolve_editor(
+    app: &AppState,
+    file: &std::path::Path,
+    line: Option<usize>,
+    for_prompt_edit: bool,
+) -> Result<EditorLaunch> {
     let configured = app.agy_settings.text("editor");
     let command = Some(configured)
         .filter(|e| !e.is_empty() && e != "auto")
         .or_else(|| std::env::var("VISUAL").ok().filter(|e| !e.is_empty()))
         .or_else(|| std::env::var("EDITOR").ok().filter(|e| !e.is_empty()))
-        .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "vi" }.to_string());
+        .or_else(|| std::env::var("GIT_EDITOR").ok().filter(|e| !e.is_empty()))
+        .or_else(|| git_core_editor(&app.cwd))
+        .or_else(detect_default_editor);
+
+    let Some(command) = command else {
+        if !for_prompt_edit && has_gui_display() {
+            return Ok(EditorLaunch::SystemOpener);
+        }
+        anyhow::bail!("No editor found. Set $EDITOR or configure editor in /settings.");
+    };
+
     // A path with spaces, or a command with arguments
     let mut parts = if std::path::Path::new(&command).is_file() {
         vec![command]
@@ -748,8 +878,93 @@ async fn open_editor(app: &AppState, file: &std::path::Path, line: Option<usize>
         anyhow::bail!("No editor is set");
     }
     let program = resolve_command(&parts.remove(0));
+    let gui = is_gui_editor(&program);
+    let waited = has_wait_flag(&parts);
+    if for_prompt_edit && gui && supports_wait_flag(&program) && !waited {
+        parts.push("--wait".to_string());
+    }
     parts.extend(editor_args(&program, file, line));
-    run_in_terminal(program, &parts, &app.cwd).await
+
+    if !for_prompt_edit && gui && !waited && has_gui_display() {
+        Ok(EditorLaunch::Gui {
+            program,
+            args: parts,
+        })
+    } else {
+        Ok(EditorLaunch::Terminal {
+            program,
+            args: parts,
+        })
+    }
+}
+
+fn spawn_gui_editor(program: &std::path::Path, args: &[String], cwd: &str) -> Result<()> {
+    let name = program.display().to_string();
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Could not start {name}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+async fn open_editor(
+    app: &mut AppState,
+    file: &std::path::Path,
+    line: Option<usize>,
+    for_prompt_edit: bool,
+) -> Result<()> {
+    let launch = resolve_editor(app, file, line, for_prompt_edit)?;
+    let filename = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| file.display().to_string());
+    match launch {
+        EditorLaunch::Terminal { program, args } => {
+            if let Err(err) = run_in_terminal(program, &args, &app.cwd).await {
+                if !for_prompt_edit && xagy::app::shell::open_link(&file.to_string_lossy()) {
+                    app.set_toast(format!("Opened {filename}"));
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
+        EditorLaunch::Gui { program, args } => {
+            let ed_name = program
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("editor")
+                .to_string();
+            if let Err(err) = spawn_gui_editor(&program, &args, &app.cwd) {
+                if xagy::app::shell::open_link(&file.to_string_lossy()) {
+                    app.set_toast(format!("Opened {filename}"));
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            app.set_toast(format!("Opened {filename} in {ed_name}"));
+        }
+        EditorLaunch::SystemOpener => {
+            let target = file.to_string_lossy();
+            if xagy::app::shell::open_link(&target) {
+                app.set_toast(format!("Opened {filename}"));
+            } else {
+                anyhow::bail!("No editor found. Set $EDITOR or configure editor in /settings.");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The file for this editor, at the line if the editor is known to support it.
@@ -765,8 +980,10 @@ fn editor_args(
     let name = program.file_stem().unwrap_or_default().to_string_lossy();
     match name.to_lowercase().as_str() {
         "vi" | "vim" | "nvim" | "view" | "nano" | "emacs" | "emacsclient" | "kak" | "micro"
-        | "ne" | "joe" => vec![format!("+{line}"), path],
+        | "ne" | "joe" | "gedit" | "gnome-text-editor" => vec![format!("+{line}"), path],
         "hx" | "helix" | "zed" | "zeditor" | "subl" => vec![format!("{path}:{line}")],
+        "kate" => vec!["-l".to_string(), line.to_string(), path],
+        "notepad++" => vec![format!("-n{line}"), path],
         "code" | "code-insiders" | "codium" | "cursor" | "windsurf" | "antigravity" => {
             vec!["-g".to_string(), format!("{path}:{line}")]
         }
@@ -864,7 +1081,7 @@ async fn run_job(
             app.set_toast("agy was updated and restarted");
         }
         Job::Edit(path, line) => {
-            open_editor(app, &path, line).await?;
+            open_editor(app, &path, line, false).await?;
             artifacts::reread(app);
             hooks::reread(app);
             app.reload_agy_settings();
@@ -872,7 +1089,7 @@ async fn run_job(
         Job::EditPrompt => {
             let file = std::env::temp_dir().join(format!("xagy-prompt-{}.md", std::process::id()));
             write_private(&file, &app.composer.text())?;
-            let edited = open_editor(app, &file, None).await;
+            let edited = open_editor(app, &file, None, true).await;
             let text = fs::read_to_string(&file);
             let _ = fs::remove_file(&file);
             edited?;
@@ -1030,12 +1247,21 @@ async fn run_event_loop(
                 startup_rx = None;
                 app.connecting = false;
             }
-            let needs_terminal = !matches!(job, Job::Reconnect | Job::Logout | Job::Open(_));
+            let is_quick_gui_edit = matches!(
+                &job,
+                Job::Edit(path, line)
+                    if !matches!(
+                        resolve_editor(app, path, *line, false),
+                        Ok(EditorLaunch::Terminal { .. })
+                    )
+            );
+            let needs_terminal =
+                !matches!(job, Job::Reconnect | Job::Logout | Job::Open(_)) && !is_quick_gui_edit;
             // Stop reading keys first, or the other program would miss some
             drop(reader);
             if needs_terminal {
                 restore_terminal(terminal)?;
-            } else {
+            } else if !is_quick_gui_edit {
                 app.set_toast("One moment…");
                 terminal.draw(|f| ui::draw(f, app))?;
             }
@@ -1120,7 +1346,12 @@ async fn run_event_loop(
                             }
                         }
                     }
-                    Some(Ok(Event::FocusLost)) => app.focused = Some(false),
+                    Some(Ok(Event::FocusLost)) => {
+                        app.focused = Some(false);
+                        if app.hovered_link.take().is_some() {
+                            dirty = true;
+                        }
+                    }
                     Some(Ok(Event::Key(key))) => {
                         handle_key_event(app, backend, key).await;
                         if let Some(n) = app.notify.take() {
@@ -1129,8 +1360,13 @@ async fn run_event_loop(
                         dirty = true;
                     }
                     Some(Ok(Event::Mouse(mouse))) => {
+                        let prev_hover = app.hovered_link.clone();
                         handle_mouse_input(app, backend, mouse).await;
-                        dirty = true;
+                        if !matches!(mouse.kind, crossterm::event::MouseEventKind::Moved)
+                            || app.hovered_link != prev_hover
+                        {
+                            dirty = true;
+                        }
                     }
                     Some(Ok(Event::Paste(text))) => {
                         handle_paste_event(app, &text);
@@ -1403,4 +1639,63 @@ fn install_panic_hook() {
         restore_screen();
         orig(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_args_formats_line_numbers_across_editors() {
+        let p = std::path::Path::new("/tmp/foo.rs");
+        assert_eq!(
+            editor_args(std::path::Path::new("nvim"), p, Some(42)),
+            vec!["+42", "/tmp/foo.rs"]
+        );
+        assert_eq!(
+            editor_args(std::path::Path::new("code"), p, Some(42)),
+            vec!["-g", "/tmp/foo.rs:42"]
+        );
+        assert_eq!(
+            editor_args(std::path::Path::new("zed"), p, Some(42)),
+            vec!["/tmp/foo.rs:42"]
+        );
+        assert_eq!(
+            editor_args(std::path::Path::new("kate"), p, Some(42)),
+            vec!["-l", "42", "/tmp/foo.rs"]
+        );
+        assert_eq!(
+            editor_args(std::path::Path::new("notepad++"), p, Some(42)),
+            vec!["-n42", "/tmp/foo.rs"]
+        );
+    }
+
+    #[test]
+    fn resolve_editor_handles_terminal_vs_gui_and_prompt_wait() {
+        let mut app = AppState::new(Config::default(), "/tmp".to_string());
+        app.agy_settings = AgySettings::load(None, None);
+        let file = std::path::Path::new("/tmp/test.rs");
+
+        // Explicit terminal editor opens in terminal with +line.
+        app.agy_settings
+            .values
+            .insert("editor".to_string(), serde_json::json!("nvim"));
+        match resolve_editor(&app, file, Some(10), false).unwrap() {
+            EditorLaunch::Terminal { args, .. } => {
+                assert_eq!(args, vec!["+10", "/tmp/test.rs"]);
+            }
+            other => panic!("expected terminal launch, got {other:?}"),
+        }
+
+        // Explicit GUI editor adds --wait for prompt edits (`Alt+E`).
+        app.agy_settings
+            .values
+            .insert("editor".to_string(), serde_json::json!("code"));
+        match resolve_editor(&app, file, None, true).unwrap() {
+            EditorLaunch::Terminal { args, .. } => {
+                assert_eq!(args, vec!["--wait", "/tmp/test.rs"]);
+            }
+            other => panic!("expected blocking launch for prompt edit, got {other:?}"),
+        }
+    }
 }

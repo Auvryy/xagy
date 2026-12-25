@@ -4,16 +4,18 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
-use crate::app::state::KittyImagePlacement;
+use crate::app::actions::link_display_target;
+use crate::app::state::{KittyImagePlacement, display_path};
 use crate::app::{ActiveModal, AppState};
 use crate::theme::ThemePalette;
-use crate::theme::contrast::lerp_rgb;
+use crate::theme::contrast::{ensure_contrast, lerp_rgb};
 use crate::ui::clipboard::{
     OVERFLOW_TILE_PX_H, OVERFLOW_TILE_PX_W, cached_overflow_thumb_png, fit_kitty_cells,
 };
 use crate::ui::composer::render_halfblock_tile;
 use crate::ui::layout::render_sleek_scrollbar;
 use crate::ui::welcome::render_welcome;
+use unicode_width::UnicodeWidthStr;
 
 /// Colour of something breathing between a faint (`level` 0) and the full accent (`level` 1).
 pub fn pulse_style(p: &ThemePalette, level: f32) -> Style {
@@ -304,6 +306,30 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
         }
     }
 
+    if app.modal == ActiveModal::None
+        && !app.diff_inspector_open
+        && let Some(hovered) = app.hovered_link.clone()
+    {
+        let mut hovered_rects = Vec::new();
+        for (url, rect) in &app.link_rects {
+            if url == &hovered {
+                hovered_rects.push(*rect);
+            }
+        }
+        if !hovered_rects.is_empty() {
+            let hover_style = link_hover_style(&app.palette);
+            let buf = frame.buffer_mut();
+            for rect in &hovered_rects {
+                for x in rect.x..rect.right() {
+                    if let Some(cell) = buf.cell_mut((x, rect.y)) {
+                        cell.set_style(hover_style);
+                    }
+                }
+            }
+            render_hover_link_preview(frame, inner, app, &hovered, &hovered_rects);
+        }
+    }
+
     if total_lines > view_h {
         let sb_area = Rect {
             x: area.x + area.width.saturating_sub(1),
@@ -320,4 +346,86 @@ pub fn render_conversation(frame: &mut Frame, mut area: Rect, app: &mut AppState
             &app.palette,
         );
     }
+}
+
+fn link_hover_style(p: &ThemePalette) -> Style {
+    if p.is_ansi {
+        Style::default()
+            .fg(p.accent_primary)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED)
+    } else {
+        let bg_rgb = lerp_rgb(p.bg_panel_rgb, p.accent_primary_rgb, 0.28);
+        let fg_rgb = ensure_contrast(p.accent_primary_rgb, bg_rgb, 5.5);
+        Style::default()
+            .fg(Color::Rgb(fg_rgb.0, fg_rgb.1, fg_rgb.2))
+            .bg(Color::Rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2))
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    }
+}
+
+fn render_hover_link_preview(
+    frame: &mut Frame,
+    inner: Rect,
+    app: &mut AppState,
+    url: &str,
+    hovered_rects: &[Rect],
+) {
+    if inner.width < 12 || inner.height < 2 {
+        return;
+    }
+    let bottom_y = inner.y + inner.height - 1;
+    let top_y = inner.y;
+    let row_free = |y: u16| {
+        !hovered_rects.iter().any(|r| r.y == y)
+            && !app
+                .jump_rect
+                .is_some_and(|j| y >= j.y && y < j.y + j.height)
+    };
+    let y = if row_free(bottom_y) {
+        bottom_y
+    } else if row_free(top_y) {
+        top_y
+    } else {
+        return;
+    };
+
+    let raw_target = link_display_target(url, &app.cwd);
+    let hint = " · click open · right-click copy";
+    let max_w = inner.width as usize;
+    let (target_text, show_hint) = if max_w >= 28 + hint.width() {
+        (display_path(&raw_target, max_w - 4 - hint.width()), true)
+    } else {
+        (
+            display_path(&raw_target, max_w.saturating_sub(4).max(4)),
+            false,
+        )
+    };
+
+    let p = &app.palette;
+    let bg = if p.is_ansi {
+        Color::Reset
+    } else {
+        Color::Rgb(p.bg_panel_rgb.0, p.bg_panel_rgb.1, p.bg_panel_rgb.2)
+    };
+    let mut spans = vec![
+        Span::styled(
+            " ↗ ",
+            Style::default()
+                .fg(p.accent_primary)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(target_text, Style::default().fg(p.fg_primary).bg(bg)),
+    ];
+    if show_hint {
+        spans.push(Span::styled(hint, Style::default().fg(p.fg_muted).bg(bg)));
+    }
+    spans.push(Span::styled(" ", Style::default().bg(bg)));
+
+    let line = Line::from(spans);
+    let w = (line.width() as u16).min(inner.width);
+    let rect = Rect::new(inner.x, y, w, 1);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), rect);
+    crate::ui::links::subtract_overlay(&mut app.link_rects, rect);
 }
