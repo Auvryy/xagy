@@ -1066,7 +1066,7 @@ fn render_media_strip(frame: &mut Frame, area: Rect, app: &AppState) {
     let buf = frame.buffer_mut();
 
     for m in &app.composer.media {
-        let label = format!("[{} {} {}]", m.kind.badge(), m.name, m.size_label());
+        let label = format!("[{} {} {}]", m.badge(), m.name, m.size_label());
         let w = text_width(&label);
         if x + 4 > chip_limit && x > area.x + 2 {
             break;

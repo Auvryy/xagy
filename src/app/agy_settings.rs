@@ -31,6 +31,7 @@ const AGY_SCREEN_ONLY: &[&str] = &[
     "showFeedbackSurvey",
     "showThinking",
     "showTips",
+    "terminalTitle",
     "useTerminalCursor",
     "verbosity",
     "vimInsertFirst",

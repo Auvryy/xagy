@@ -160,7 +160,7 @@ A shortcut is `ctrl` or `alt` with a letter, or an F key. Keys that edit text, s
 
 xagy runs it with `sh -c` (`cmd /C` on Windows) when something changes, at most every 0.3 seconds. It is stopped after 5 seconds. After 30 failures in a row it is not run again until you change it or restart xagy.
 
-The command gets JSON on stdin. The names are those of [agy's status line](https://antigravity.google/docs/cli/statusline): `cwd`, `workspace`, `conversation_id`, `session_id`, `conversation_title`, `model` (including `effort`), `context_window` (`used_percentage` and `remaining_percentage` respect `AGY_CLI_AUTO_COMPACT_OVERRIDE` while `context_window_size` keeps raw capacity), `agent_state`, `cycle_mode`, `pending_input_count`, `tool_confirmation_pending`, `task_count`, `terminal_width`, `sandbox`, `vcs`, `subagents`, `quota`, `vim`, `version` and `product`. xagy does not send the others.
+The command gets JSON on stdin. The names are those of [agy's status line](https://antigravity.google/docs/cli/statusline): `cwd`, `workspace`, `conversation_id`, `session_id`, `conversation_title`, `model` (including `effort` and `quota_bucket` when matched to an enabled bucket), `context_window` (`used_percentage` and `remaining_percentage` respect `AGY_CLI_AUTO_COMPACT_OVERRIDE` while `context_window_size` keeps raw capacity), `exceeds_200k_tokens`, `artifact_count` (omitted when 0), `agent_state` (`initializing`, `reviewing`, `tool_use`, `working`, `error`, or `idle`), `cycle_mode`, `pending_input_count`, `tool_confirmation_pending`, `task_count`, `terminal_width`, `sandbox`, `vcs`, `subagents`, `quota` (including `reset_in_seconds` and `disabled` when applicable), `vim`, `version` and `product`. xagy does not send the others.
 
 ```bash
 #!/bin/sh

@@ -4,6 +4,8 @@ use std::io::{self, Cursor, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use image::ImageFormat;
 
 use crate::app::agy_data::{find_on_path, strip_ansi};
@@ -105,6 +107,7 @@ pub enum Osc94State {
     Hidden,
     Indeterminate,
     Paused,
+    Error,
 }
 
 pub fn format_osc94(state: Osc94State) -> &'static str {
@@ -112,6 +115,7 @@ pub fn format_osc94(state: Osc94State) -> &'static str {
         Osc94State::Hidden => "\x1b]9;4;0;0\x07",
         Osc94State::Indeterminate => "\x1b]9;4;3;0\x07",
         Osc94State::Paused => "\x1b]9;4;4;0\x07",
+        Osc94State::Error => "\x1b]9;4;2;100\x07",
     }
 }
 
@@ -179,7 +183,11 @@ pub fn osc94_enabled() -> bool {
 pub fn desired_osc94_state(app: &crate::app::state::AppState) -> Osc94State {
     if app.needs_answer() {
         Osc94State::Paused
-    } else if app.streaming
+    } else if app.unseen_turn_error.is_some() {
+        Osc94State::Error
+    } else if app.connecting
+        || app.streaming
+        || app.tools.voice.is_some()
         || app.btw.as_ref().is_some_and(|b| !b.done)
         || app.shells.iter().any(|t| t.took.is_none())
     {
@@ -187,6 +195,153 @@ pub fn desired_osc94_state(app: &crate::app::state::AppState) -> Osc94State {
     } else {
         Osc94State::Hidden
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Osc7501BlockKind {
+    Permission,
+    Question,
+}
+
+impl Osc7501BlockKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Question => "question",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Osc7501Status {
+    Clear,
+    Idle,
+    Working,
+    Blocked {
+        kind: Osc7501BlockKind,
+        msg: Option<String>,
+    },
+    Done {
+        msg: String,
+    },
+    Error {
+        msg: String,
+    },
+}
+
+pub fn osc7501_enabled_with(
+    override_env: Option<&str>,
+    term: Option<&str>,
+    in_screen: bool,
+    in_tmux: bool,
+) -> bool {
+    if let Some(raw) = override_env {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" => return false,
+            "on" | "1" | "true" | "yes" => return true,
+            _ => {}
+        }
+    }
+    if term.is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb")) {
+        return false;
+    }
+    let term_screen = term.is_some_and(|t| t.trim().to_ascii_lowercase().starts_with("screen"));
+    !(in_screen || term_screen) || in_tmux
+}
+
+pub fn osc7501_enabled() -> bool {
+    if !io::stdout().is_terminal() {
+        return false;
+    }
+    let non_empty = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
+    osc7501_enabled_with(
+        std::env::var("AGY_CLI_OSC7501").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+        non_empty("STY"),
+        non_empty("TMUX"),
+    )
+}
+
+pub fn format_osc7501(status: &Osc7501Status) -> String {
+    match status {
+        Osc7501Status::Clear => "\x1b]7501;state=clear:app=xagy\x1b\\".to_string(),
+        Osc7501Status::Idle => "\x1b]7501;state=idle:app=xagy\x1b\\".to_string(),
+        Osc7501Status::Working => "\x1b]7501;state=working:app=xagy\x1b\\".to_string(),
+        Osc7501Status::Blocked { kind, msg } => {
+            let mut out = format!("\x1b]7501;state=blocked:kind={}:app=xagy", kind.as_str());
+            if let Some(m) = msg.as_deref() {
+                let clean = sanitize_line(m, 120);
+                if !clean.is_empty() {
+                    out.push_str(":msg=");
+                    out.push_str(&STANDARD.encode(clean.as_bytes()));
+                }
+            }
+            out.push_str("\x1b\\");
+            out
+        }
+        Osc7501Status::Done { msg } => {
+            let clean = sanitize_line(msg, 120);
+            let b64 = STANDARD.encode(
+                if clean.is_empty() {
+                    "Task complete"
+                } else {
+                    clean.as_str()
+                }
+                .as_bytes(),
+            );
+            format!("\x1b]7501;state=done:app=xagy:msg={b64}\x1b\\")
+        }
+        Osc7501Status::Error { msg } => {
+            let clean = sanitize_line(msg, 120);
+            let b64 = STANDARD.encode(
+                if clean.is_empty() {
+                    "Turn failed"
+                } else {
+                    clean.as_str()
+                }
+                .as_bytes(),
+            );
+            format!("\x1b]7501;state=error:app=xagy:msg={b64}\x1b\\")
+        }
+    }
+}
+
+pub fn desired_osc7501_status(app: &crate::app::state::AppState) -> Osc7501Status {
+    if let Some(perm) = &app.pending_permission {
+        let title = perm
+            .tool_call
+            .as_ref()
+            .and_then(|tc| tc.title.as_deref())
+            .unwrap_or("Approval needed");
+        return Osc7501Status::Blocked {
+            kind: Osc7501BlockKind::Permission,
+            msg: Some(sanitize_line(title, 120)),
+        };
+    }
+    if let Some(q) = &app.question {
+        let title = q.request.message.as_str();
+        return Osc7501Status::Blocked {
+            kind: Osc7501BlockKind::Question,
+            msg: (!title.trim().is_empty()).then(|| sanitize_line(title, 120)),
+        };
+    }
+    if let Some(err) = &app.unseen_turn_error {
+        return Osc7501Status::Error {
+            msg: sanitize_line(err, 120),
+        };
+    }
+    if app.connecting
+        || app.streaming
+        || app.tools.voice.is_some()
+        || app.btw.as_ref().is_some_and(|b| !b.done)
+        || app.shells.iter().any(|t| t.took.is_none())
+    {
+        return Osc7501Status::Working;
+    }
+    if let Some(done) = &app.last_done_preview {
+        return Osc7501Status::Done { msg: done.clone() };
+    }
+    Osc7501Status::Idle
 }
 
 /// Format a crisp notification header: `xagy — Done` (or `xagy (project) — Done`).
@@ -694,6 +849,7 @@ mod tests {
         assert_eq!(format_osc94(Osc94State::Hidden), "\x1b]9;4;0;0\x07");
         assert_eq!(format_osc94(Osc94State::Indeterminate), "\x1b]9;4;3;0\x07");
         assert_eq!(format_osc94(Osc94State::Paused), "\x1b]9;4;4;0\x07");
+        assert_eq!(format_osc94(Osc94State::Error), "\x1b]9;4;2;100\x07");
 
         // Overrides always win
         assert!(osc94_enabled_with(
@@ -763,5 +919,104 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn formats_osc7501_states_and_honors_overrides() {
+        assert_eq!(
+            format_osc7501(&Osc7501Status::Clear),
+            "\x1b]7501;state=clear:app=xagy\x1b\\"
+        );
+        assert_eq!(
+            format_osc7501(&Osc7501Status::Idle),
+            "\x1b]7501;state=idle:app=xagy\x1b\\"
+        );
+        assert_eq!(
+            format_osc7501(&Osc7501Status::Working),
+            "\x1b]7501;state=working:app=xagy\x1b\\"
+        );
+        let blocked = format_osc7501(&Osc7501Status::Blocked {
+            kind: Osc7501BlockKind::Permission,
+            msg: Some("Run tests".to_string()),
+        });
+        assert_eq!(
+            blocked,
+            format!(
+                "\x1b]7501;state=blocked:kind=permission:app=xagy:msg={}\x1b\\",
+                STANDARD.encode("Run tests")
+            )
+        );
+        let done = format_osc7501(&Osc7501Status::Done {
+            msg: "All checks green".to_string(),
+        });
+        assert_eq!(
+            done,
+            format!(
+                "\x1b]7501;state=done:app=xagy:msg={}\x1b\\",
+                STANDARD.encode("All checks green")
+            )
+        );
+        let err = format_osc7501(&Osc7501Status::Error {
+            msg: "\x1b[31mboom\nline2".to_string(),
+        });
+        assert_eq!(
+            err,
+            format!(
+                "\x1b]7501;state=error:app=xagy:msg={}\x1b\\",
+                STANDARD.encode("boom line2")
+            )
+        );
+
+        let blocked_blank = format_osc7501(&Osc7501Status::Blocked {
+            kind: Osc7501BlockKind::Question,
+            msg: Some("   \x1b[31m".to_string()),
+        });
+        assert_eq!(
+            blocked_blank,
+            "\x1b]7501;state=blocked:kind=question:app=xagy\x1b\\"
+        );
+
+        assert!(osc7501_enabled_with(Some("on"), Some("dumb"), true, false));
+        assert!(!osc7501_enabled_with(
+            Some("off"),
+            Some("xterm-kitty"),
+            false,
+            true
+        ));
+        assert!(!osc7501_enabled_with(None, Some("dumb"), false, false));
+        assert!(!osc7501_enabled_with(
+            None,
+            Some("screen-256color"),
+            false,
+            false
+        ));
+        assert!(!osc7501_enabled_with(None, Some("screen"), true, false));
+        assert!(osc7501_enabled_with(None, Some("tmux"), true, true));
+
+        let mut app =
+            crate::app::state::AppState::new(crate::config::Config::default(), "/tmp".to_string());
+        app.connecting = true;
+        assert_eq!(desired_osc94_state(&app), Osc94State::Indeterminate);
+        assert_eq!(desired_osc7501_status(&app), Osc7501Status::Working);
+        app.connecting = false;
+        app.unseen_turn_error = Some("failed".to_string());
+        // Error takes priority over background activity in BOTH OSC 9;4 and OSC 7501.
+        app.streaming = true;
+        assert_eq!(desired_osc94_state(&app), Osc94State::Error);
+        assert_eq!(
+            desired_osc7501_status(&app),
+            Osc7501Status::Error {
+                msg: "failed".to_string()
+            }
+        );
+        app.streaming = false;
+        app.unseen_turn_error = None;
+        app.last_done_preview = Some("Done!".to_string());
+        assert_eq!(
+            desired_osc7501_status(&app),
+            Osc7501Status::Done {
+                msg: "Done!".to_string()
+            }
+        );
     }
 }

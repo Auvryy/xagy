@@ -145,6 +145,10 @@ pub async fn send(app: &mut AppState, backend: &Arc<dyn AcpBackend>, prompt: Pro
     for m in &prompt.media {
         let encoded = STANDARD.encode(&m.bytes);
         match m.kind {
+            MediaKind::Image => attachments.push(PromptAttachment::Image {
+                mime_type: m.mime_type.clone(),
+                data_base64: encoded,
+            }),
             MediaKind::Audio => attachments.push(PromptAttachment::Audio {
                 mime_type: m.mime_type.clone(),
                 data_base64: encoded,

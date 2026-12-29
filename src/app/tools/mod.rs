@@ -66,7 +66,11 @@ pub enum Tool {
 pub enum Question {
     DeleteProject(String),
     RemoveMcp(String),
-    StartRemote,
+    StartRemote {
+        persistent: bool,
+        name: Option<String>,
+    },
+    UnpairRemote(usize),
     UninstallPlugin(String),
 }
 
@@ -130,7 +134,7 @@ pub async fn handle_key(app: &mut AppState, backend: &Arc<dyn AcpBackend>, key: 
         (Tool::Permissions, _) => permissions::handle_key(app, backend, key, id).await,
         (Tool::Projects, Some(id)) => projects::handle_key(app, backend, key, id).await,
         (Tool::Question, Some(id)) => answer(app, backend, key, id).await,
-        (Tool::Remote, Some(id)) => remote::handle_key(app, key, id),
+        (Tool::Remote, _) => remote::handle_key(app, key, id),
         (Tool::Settings, _) => settings::handle_key(app, key, id),
         (Tool::MultiSetting, _) => settings::handle_multi_key(app, key, id),
         (Tool::Voice, _) => voice::handle_key(app, key),
@@ -153,6 +157,7 @@ pub async fn submitted(app: &mut AppState, backend: &Arc<dyn AcpBackend>, input:
         }
         Some(Tool::Projects) => projects::typed(app, backend, &input.purpose, &input.text).await,
         Some(Tool::Plugins) => plugins::typed(app, &input.purpose, &input.text),
+        Some(Tool::Remote) => remote::typed(app, &input.purpose, &input.text),
         Some(Tool::Settings) => settings::typed(app, &input.purpose, &input.text),
         Some(tool @ (Tool::StatusLine | Tool::WindowTitle)) => {
             status_items::typed(app, tool, &input.text);
@@ -165,6 +170,14 @@ pub async fn submitted(app: &mut AppState, backend: &Arc<dyn AcpBackend>, input:
 pub fn input_cancelled(app: &mut AppState) {
     if app.panel.as_ref().is_some_and(|p| p.tool == Tool::Rename) {
         rename::close(app);
+    }
+}
+
+pub(crate) fn update_remote_back_panel(app: &mut AppState, panel: Panel) {
+    if let Some((_, back)) = app.tools.question.as_mut()
+        && back.tool == Tool::Remote
+    {
+        *back = panel;
     }
 }
 
@@ -202,7 +215,10 @@ async fn answer(
         match question {
             Question::DeleteProject(id) => projects::delete(app, backend, &id).await,
             Question::RemoveMcp(name) => mcp::remove(app, &name),
-            Question::StartRemote => remote::start(app),
+            Question::StartRemote { persistent, name } => {
+                remote::start(app, persistent, name.as_deref())
+            }
+            Question::UnpairRemote(number) => remote::unpair(app, number),
             Question::UninstallPlugin(id) => plugins::uninstall(app, &id),
         }
     }

@@ -1462,6 +1462,7 @@ async fn usage_modal_shows_countdown_never_overflows_and_keeps_cached_bars_while
                 remaining_fraction: Some(0.09),
                 remaining_amount: None,
                 reset_time: "2030-12-08T06:51:30Z".to_string(),
+                disabled: false,
             }],
         }],
     });
@@ -3123,6 +3124,7 @@ async fn usage_shows_decimal_percentages_reversed_bars_and_refreshes_immediately
                     remaining_fraction: Some(0.9964),
                     remaining_amount: None,
                     reset_time: String::new(),
+                    disabled: false,
                 },
                 xagy::app::agy_data::QuotaBucket {
                     id: "gemini-5h".to_string(),
@@ -3132,6 +3134,7 @@ async fn usage_shows_decimal_percentages_reversed_bars_and_refreshes_immediately
                     remaining_fraction: Some(0.25),
                     remaining_amount: None,
                     reset_time: String::new(),
+                    disabled: false,
                 },
             ],
         }],
@@ -5453,6 +5456,7 @@ async fn usage_indicators_multiselect_live_preview_cancel_save_and_quota_edge_ca
                         remaining_fraction: None,
                         remaining_amount: Some(42),
                         reset_time: String::new(),
+                        disabled: false,
                     },
                     QuotaBucket {
                         id: "b-missing".to_string(),
@@ -5462,6 +5466,7 @@ async fn usage_indicators_multiselect_live_preview_cancel_save_and_quota_edge_ca
                         remaining_fraction: None,
                         remaining_amount: None,
                         reset_time: String::new(),
+                        disabled: false,
                     },
                 ],
             },
@@ -5531,6 +5536,7 @@ async fn usage_indicators_multiselect_live_preview_cancel_save_and_quota_edge_ca
                         remaining_fraction: None,
                         remaining_amount: Some(42),
                         reset_time: String::new(),
+                        disabled: false,
                     },
                     QuotaBucket {
                         id: "b-missing".to_string(),
@@ -5540,6 +5546,7 @@ async fn usage_indicators_multiselect_live_preview_cancel_save_and_quota_edge_ca
                         remaining_fraction: None,
                         remaining_amount: None,
                         reset_time: String::new(),
+                        disabled: false,
                     },
                 ],
             },
@@ -6361,4 +6368,187 @@ async fn artifact_renders_mermaid_diagrams_and_toggles_raw() {
     let raw = draw(&mut app);
     assert!(raw.contains("```mermaid"), "{raw}");
     assert!(raw.contains("A[Edit] --> B[Test]"), "{raw}");
+}
+
+#[tokio::test]
+async fn remote_control_live_remote_agent_and_agy_args_schedule_open_agy_jobs() {
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    app.is_demo = false;
+
+    command(&mut app, &backend, "/remote-control live").await;
+    assert_eq!(
+        app.job,
+        Some(Job::OpenAgy(vec!["--remote-control".to_string()]))
+    );
+
+    app.job = None;
+    command(&mut app, &backend, "/remote-agent --project \"My App\"").await;
+    assert_eq!(
+        app.job,
+        Some(Job::OpenAgy(vec![
+            "--remote-agent".to_string(),
+            "--project".to_string(),
+            "My App".to_string(),
+        ]))
+    );
+
+    app.job = None;
+    command(&mut app, &backend, "/agy --hub --hub-port 5500").await;
+    assert_eq!(
+        app.job,
+        Some(Job::OpenAgy(vec![
+            "--hub".to_string(),
+            "--hub-port".to_string(),
+            "5500".to_string(),
+        ]))
+    );
+
+    // Status item shows remote:<name> only when active.
+    app.remote_control_active = false;
+    assert_eq!(xagy::app::status::item(&app, "remote"), "");
+    app.remote_control_active = true;
+    app.remote_control_name = Some("devbox".to_string());
+    assert_eq!(xagy::app::status::item(&app, "remote"), "remote:devbox");
+}
+
+#[tokio::test]
+async fn heic_attachment_sends_as_image_block_without_decoding_errors() {
+    let (mut app, mock, backend, _rx) = setup_mock_app().await;
+    let dir = std::env::temp_dir().join(format!(
+        "xagy_heic_tui_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let heic_path = dir.join("sample-photo.heic");
+    std::fs::write(&heic_path, b"ftypheic-sample-payload").unwrap();
+
+    command(
+        &mut app,
+        &backend,
+        &format!("/attach {}", heic_path.display()),
+    )
+    .await;
+    assert_eq!(app.composer.images.len(), 0);
+    assert_eq!(app.composer.media.len(), 1);
+    assert_eq!(app.composer.media[0].badge(), "HEIC");
+    let chip_screen = draw(&mut app);
+    assert!(
+        chip_screen.contains("[HEIC sample-photo.heic"),
+        "{chip_screen}"
+    );
+
+    // Submit media-only prompt and verify ACP receives PromptAttachment::Image with image/heic.
+    press(&mut app, &backend, KeyCode::Enter).await;
+    let sent = mock.last_sent_attachments.lock().await;
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(
+        &sent[0],
+        xagy::acp::protocol::PromptAttachment::Image { mime_type, .. } if mime_type == "image/heic"
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pairing_qr_lines_are_not_wrapped_inside_info_modal() {
+    let (mut app, _mock, _backend, _rx) = setup_mock_app().await;
+    let qr_line = format!("  {}  {}", "█".repeat(45), "▀".repeat(45));
+    app.open_info(
+        "Remote Control pairing",
+        vec![
+            qr_line.clone(),
+            "https://antigravity.google.com/r/abc".to_string(),
+        ],
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    // Should preserve exact line count (2 lines, not wrapped into 3+).
+    assert_eq!(app.info_modal_rows, 2);
+}
+
+#[tokio::test]
+async fn prompt_finished_updates_unseen_error_and_done_preview_for_osc7501() {
+    let (mut app, _mock, backend, _rx) = setup_mock_app().await;
+    app.begin_prompt();
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: "demo-session-001".to_string(),
+        result: Err("rate limited".to_string()),
+    });
+    assert_eq!(app.unseen_turn_error.as_deref(), Some("rate limited"));
+    assert_eq!(app.last_done_preview, None);
+
+    // Next keypress clears unseen error and done preview.
+    press(&mut app, &backend, KeyCode::Right).await;
+    assert_eq!(app.unseen_turn_error, None);
+    assert_eq!(app.last_done_preview, None);
+
+    // Silent second turn must NOT leak the first turn's assistant reply.
+    app.begin_prompt();
+    app.turns.push(Turn::Assistant {
+        text: "Earlier turn answer".to_string(),
+        thinking: String::new(),
+        thinking_expanded: false,
+        streaming: false,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+        message_id: None,
+    });
+    app.turns.push(Turn::User {
+        prompt_index: 2,
+        text: "Silent turn".to_string(),
+        images: Vec::new(),
+        media: Vec::new(),
+    });
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: "demo-session-001".to_string(),
+        result: Ok(xagy::acp::protocol::PromptResult {
+            stop_reason: Some("end_turn".to_string()),
+            usage: None,
+            meta: None,
+        }),
+    });
+    assert_eq!(app.last_done_preview.as_deref(), Some("Task complete"));
+
+    // Unexpected disconnect sets unseen_turn_error and clears stale done preview.
+    app.handle_backend_event(BackendEvent::Disconnected("agy stopped".to_string()));
+    assert_eq!(app.unseen_turn_error.as_deref(), Some("agy stopped"));
+    assert_eq!(app.last_done_preview, None);
+
+    // Cancelled turn leaves both cleared (idle).
+    app.begin_prompt();
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: "demo-session-001".to_string(),
+        result: Ok(xagy::acp::protocol::PromptResult {
+            stop_reason: Some("cancelled".to_string()),
+            usage: None,
+            meta: None,
+        }),
+    });
+    assert_eq!(app.unseen_turn_error, None);
+    assert_eq!(app.last_done_preview, None);
+
+    // Successful turn records a clean single-line preview.
+    app.begin_prompt();
+    app.turns.push(Turn::Assistant {
+        text: "All tests passed.\n\n- details".to_string(),
+        thinking: String::new(),
+        thinking_expanded: false,
+        streaming: false,
+        thinking_started_at: None,
+        thinking_duration_ms: 0,
+        message_id: None,
+    });
+    app.handle_backend_event(BackendEvent::PromptFinished {
+        session_id: "demo-session-001".to_string(),
+        result: Ok(xagy::acp::protocol::PromptResult {
+            stop_reason: Some("end_turn".to_string()),
+            usage: None,
+            meta: None,
+        }),
+    });
+    assert_eq!(app.last_done_preview.as_deref(), Some("All tests passed."));
 }

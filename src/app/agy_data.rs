@@ -86,6 +86,13 @@ fn parse_rfc3339_utc_secs(iso: &str) -> Option<i64> {
     Some(days * 86_400 + hh * 3_600 + mm * 60 + ss - offset)
 }
 
+/// Positive seconds until `reset_time` relative to `now_secs`, if valid and in the future.
+pub(crate) fn reset_in_seconds_from(reset_time: &str, now_secs: i64) -> Option<i64> {
+    let target = parse_rfc3339_utc_secs(reset_time)?;
+    let diff = target - now_secs;
+    (diff > 0).then_some(diff)
+}
+
 pub fn format_reset_countdown(reset_time: &str, description: &str) -> String {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -165,6 +172,8 @@ pub struct QuotaBucket {
     #[serde(default)]
     pub remaining_amount: Option<i64>,
     pub reset_time: String,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -220,65 +229,221 @@ pub fn clear_cached_usage(path: Option<&std::path::Path>) {
 }
 
 impl UsageData {
-    /// What is left of the quota that runs out first, in percent.
+    /// What is left of the quota that runs out first, in percent (skipping disabled buckets).
     pub fn lowest_remaining(&self) -> Option<f64> {
         self.groups
             .iter()
             .flat_map(|g| &g.buckets)
+            .filter(|b| !b.disabled)
             .filter_map(|b| b.remaining_fraction.map(|f| f * 100.0))
             .reduce(f64::min)
     }
 
-    /// Group matching the active model label, or the first group with metered buckets.
-    pub fn active_group(&self, model_label: Option<&str>) -> Option<&QuotaGroup> {
-        if let Some(label) = model_label.map(str::trim).filter(|s| !s.is_empty()) {
-            let lower = label.to_ascii_lowercase();
-            let family = if lower.contains("claude") || lower.contains("gpt") {
-                Some("claude")
-            } else if lower.contains("gemini") || lower.contains("orchestrator") {
-                Some("gemini")
-            } else {
-                None
-            };
-            if let Some(fam) = family
-                && let Some(found) = self.groups.iter().find(|g| {
-                    !g.buckets.is_empty()
-                        && (g.name.to_ascii_lowercase().contains(fam)
-                            || g.description.to_ascii_lowercase().contains(fam))
-                })
-            {
-                return Some(found);
-            }
+    /// Find a group matching `label` by family or keyword, without falling back to `groups[0]`.
+    fn find_matching_group(&self, label: &str) -> Option<&QuotaGroup> {
+        let lower = label.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        let families: &[&str] = if lower.contains("claude") {
+            &["claude"]
+        } else if lower.contains("gpt") {
+            &["gpt", "claude"]
+        } else if lower.contains("gemini") || lower.contains("orchestrator") {
+            &["gemini"]
+        } else {
+            &[]
+        };
+        for &fam in families {
             if let Some(found) = self.groups.iter().find(|g| {
                 !g.buckets.is_empty()
-                    && lower
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .filter(|w| w.len() >= 4)
-                        .any(|w| {
-                            g.name.to_ascii_lowercase().contains(w)
-                                || g.description.to_ascii_lowercase().contains(w)
-                        })
+                    && (g.name.to_ascii_lowercase().contains(fam)
+                        || g.description.to_ascii_lowercase().contains(fam))
             }) {
                 return Some(found);
             }
         }
-        self.groups.iter().find(|g| !g.buckets.is_empty())
+        const GENERIC_WORDS: &[&str] = &[
+            "model",
+            "models",
+            "custom",
+            "local",
+            "default",
+            "high",
+            "medium",
+            "extra",
+            "thinking",
+            "chat",
+            "plan",
+            "flash",
+            "turbo",
+            "mini",
+            "nano",
+            "lite",
+            "base",
+            "auto",
+            "agent",
+            "reasoning",
+            "preview",
+            "latest",
+            "fast",
+            "code",
+            "coder",
+            "vision",
+            "ultra",
+            "plus",
+            "alpha",
+            "beta",
+            "instruct",
+        ];
+        self.groups.iter().find(|g| {
+            if g.buckets.is_empty() {
+                return false;
+            }
+            let g_name = g.name.to_ascii_lowercase();
+            let g_desc = g.description.to_ascii_lowercase();
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| w.len() >= 4 && !GENERIC_WORDS.contains(w))
+                .any(|w| {
+                    g_name
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|gw| gw == w)
+                        || g_desc
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|gw| gw == w)
+                })
+        })
     }
 
-    /// Lowest remaining percentage for the active model's quota group, falling back across all groups.
-    pub fn active_remaining(&self, model_label: Option<&str>) -> Option<f64> {
-        self.active_group(model_label)
+    /// Match the active model (resolving Orchestrator via its planner model when configured),
+    /// without falling back to an unrelated group.
+    pub fn matched_group_for(
+        &self,
+        model_label: Option<&str>,
+        planner_label: Option<&str>,
+    ) -> Option<&QuotaGroup> {
+        let label = model_label.map(str::trim).filter(|s| !s.is_empty())?;
+        if label.to_ascii_lowercase().contains("orchestrator")
+            && let Some(planner) = planner_label.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(found) = self.find_matching_group(planner)
+        {
+            return Some(found);
+        }
+        self.find_matching_group(label)
+    }
+
+    /// Group matching the active model (and optional Orchestrator planner), or the first group
+    /// with metered buckets.
+    pub fn active_group_for(
+        &self,
+        model_label: Option<&str>,
+        planner_label: Option<&str>,
+    ) -> Option<&QuotaGroup> {
+        self.matched_group_for(model_label, planner_label)
+            .or_else(|| self.groups.iter().find(|g| !g.buckets.is_empty()))
+    }
+
+    /// Group matching the active model label, or the first group with metered buckets.
+    pub fn active_group(&self, model_label: Option<&str>) -> Option<&QuotaGroup> {
+        self.active_group_for(model_label, None)
+    }
+
+    /// Key in `quota` for the tightest enabled bucket governing the selected model (matches
+    /// `model.quota_bucket` in `agy 1.6.5`). Ties break by soonest positive future reset time.
+    /// Returns `None` when the model does not match any group or has no eligible buckets.
+    pub fn tightest_bucket_id_from(
+        &self,
+        model_label: Option<&str>,
+        planner_label: Option<&str>,
+        now_secs: i64,
+    ) -> Option<String> {
+        let group = self.matched_group_for(model_label, planner_label)?;
+        let mut best: Option<(&QuotaBucket, f64, Option<i64>)> = None;
+        for b in &group.buckets {
+            if b.disabled || b.id.is_empty() {
+                continue;
+            }
+            let Some(frac) = b.remaining_fraction else {
+                continue;
+            };
+            let reset_in = reset_in_seconds_from(&b.reset_time, now_secs);
+            let replace = match best {
+                None => true,
+                Some((_, best_frac, best_reset)) => {
+                    if frac < best_frac - 1e-9 {
+                        true
+                    } else if (frac - best_frac).abs() <= 1e-9 {
+                        match (reset_in, best_reset) {
+                            (Some(r), Some(br)) => r < br,
+                            (Some(_), None) => true,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if replace {
+                best = Some((b, frac, reset_in));
+            }
+        }
+        best.map(|(b, _, _)| b.id.clone())
+    }
+
+    pub fn tightest_bucket_id(
+        &self,
+        model_label: Option<&str>,
+        planner_label: Option<&str>,
+    ) -> Option<String> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        self.tightest_bucket_id_from(model_label, planner_label, now_secs)
+    }
+
+    /// Lowest remaining percentage for the active model's quota group (skipping disabled buckets).
+    /// When a group matches the active model but all its buckets are disabled, returns `None`
+    /// instead of falling back to an unrelated model group.
+    pub fn active_remaining_for(
+        &self,
+        model_label: Option<&str>,
+        planner_label: Option<&str>,
+    ) -> Option<f64> {
+        if let Some(group) = self.matched_group_for(model_label, planner_label) {
+            return group
+                .buckets
+                .iter()
+                .filter(|b| !b.disabled)
+                .filter_map(|b| b.remaining_fraction.map(|f| f * 100.0))
+                .reduce(f64::min);
+        }
+        self.groups
+            .iter()
+            .find(|g| !g.buckets.is_empty())
             .and_then(|g| {
                 g.buckets
                     .iter()
+                    .filter(|b| !b.disabled)
                     .filter_map(|b| b.remaining_fraction.map(|f| f * 100.0))
                     .reduce(f64::min)
             })
             .or_else(|| self.lowest_remaining())
     }
 
+    /// Lowest remaining percentage for the active model's quota group, falling back across all groups.
+    pub fn active_remaining(&self, model_label: Option<&str>) -> Option<f64> {
+        self.active_remaining_for(model_label, None)
+    }
+
     /// Shortest non-empty reset duration countdown (e.g. `"3h 15m"`) for the active model's group.
-    pub fn active_reset_countdown(&self, model_label: Option<&str>) -> Option<String> {
+    /// When a group matches the active model but all its buckets are disabled, returns `None`
+    /// instead of showing an unrelated group's reset countdown.
+    pub fn active_reset_countdown_for(
+        &self,
+        model_label: Option<&str>,
+        planner_label: Option<&str>,
+    ) -> Option<String> {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -286,28 +451,31 @@ impl UsageData {
             let best_timed = g
                 .buckets
                 .iter()
+                .filter(|b| !b.disabled)
                 .filter_map(|b| {
-                    let target = parse_rfc3339_utc_secs(&b.reset_time)?;
-                    let diff = target - now_secs;
-                    (diff > 0).then(|| {
-                        let dur =
-                            format_duration_countdown_from(&b.reset_time, &b.description, now_secs);
-                        (!dur.is_empty()).then_some((diff, dur))
-                    })?
+                    let diff = reset_in_seconds_from(&b.reset_time, now_secs)?;
+                    let dur =
+                        format_duration_countdown_from(&b.reset_time, &b.description, now_secs);
+                    (!dur.is_empty()).then_some((diff, dur))
                 })
                 .min_by_key(|(diff, _)| *diff)
                 .map(|(_, dur)| dur);
             if best_timed.is_some() {
                 return best_timed;
             }
-            g.buckets.iter().find_map(|b| {
+            g.buckets.iter().filter(|b| !b.disabled).find_map(|b| {
                 let dur = format_duration_countdown_from(&b.reset_time, &b.description, now_secs);
                 (!dur.is_empty()).then_some(dur)
             })
         };
-        self.active_group(model_label)
-            .and_then(from_group)
-            .or_else(|| self.groups.iter().find_map(from_group))
+        if let Some(group) = self.matched_group_for(model_label, planner_label) {
+            return from_group(group);
+        }
+        self.groups.iter().find_map(from_group)
+    }
+
+    pub fn active_reset_countdown(&self, model_label: Option<&str>) -> Option<String> {
+        self.active_reset_countdown_for(model_label, None)
     }
 }
 
@@ -346,6 +514,7 @@ fn parse_usage(data: &Value) -> Option<UsageData> {
                     .or_else(|| b[*n].as_str().and_then(|s| s.parse::<i64>().ok()))
             }),
         reset_time: text(b, &["reset_time", "resetTime"]),
+        disabled: b["disabled"].as_bool().unwrap_or(false),
     };
     let group = |g: &Value| QuotaGroup {
         name: or(text(g, &["name", "displayName"]), "Models"),
@@ -379,6 +548,7 @@ pub fn mock_usage_data() -> UsageData {
                         remaining_fraction: Some(0.72),
                         remaining_amount: None,
                         reset_time: "2026-12-08T06:51:30Z".to_string(),
+                        disabled: false,
                     },
                     QuotaBucket {
                         id: "gemini-5h".to_string(),
@@ -388,6 +558,7 @@ pub fn mock_usage_data() -> UsageData {
                         remaining_fraction: Some(0.85),
                         remaining_amount: None,
                         reset_time: "2026-12-03T18:00:00Z".to_string(),
+                        disabled: false,
                     },
                 ],
             },
@@ -403,6 +574,7 @@ pub fn mock_usage_data() -> UsageData {
                         remaining_fraction: Some(1.0),
                         remaining_amount: None,
                         reset_time: String::new(),
+                        disabled: false,
                     },
                     QuotaBucket {
                         id: "3p-5h".to_string(),
@@ -412,6 +584,7 @@ pub fn mock_usage_data() -> UsageData {
                         remaining_fraction: Some(1.0),
                         remaining_amount: None,
                         reset_time: String::new(),
+                        disabled: false,
                     },
                 ],
             },
@@ -507,16 +680,22 @@ pub async fn run_agy(args: &[String], is_demo: bool) -> Result<String, String> {
     }
     // Installing a plugin downloads it
     let out = agy_output(args, None, 120).await?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    if !out.status.success() && stdout.trim().is_empty() {
-        return Err(stderr.trim().to_string());
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        let msg = match (stderr.trim(), stdout.trim()) {
+            ("", "") => format!("agy exited with {}", out.status),
+            (e, "") => e.to_string(),
+            ("", o) => o.to_string(),
+            (e, o) => format!("{o}\n{e}"),
+        };
+        return Err(msg);
     }
-    Ok(strip_ansi(if stdout.trim().is_empty() {
-        &stderr
+    Ok(if stdout.trim().is_empty() {
+        stderr
     } else {
-        &stdout
-    }))
+        stdout
+    })
 }
 
 /// IDs that are safe to give to `agy conversations clean`.
@@ -939,5 +1118,115 @@ mod tests {
         assert_eq!(data.groups[1].buckets[1].remaining_fraction, None);
         assert_eq!(data.groups[1].buckets[1].remaining_amount, None);
         assert_eq!(data.lowest_remaining(), None);
+    }
+
+    #[test]
+    fn tightest_bucket_skips_disabled_resolves_planner_and_breaks_ties_by_reset() {
+        let now = parse_rfc3339_utc_secs("2026-12-03T07:00:00Z").unwrap();
+        let data = parse_usage(&serde_json::json!({
+            "description": "Quota",
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "description": "Gemini 4 Neon / Carbon / Hydrogen",
+                    "buckets": [
+                        {
+                            "id": "gemini-disabled",
+                            "remaining_fraction": 0.01,
+                            "reset_time": "2026-12-03T08:00:00Z",
+                            "disabled": true
+                        },
+                        {
+                            "id": "gemini-weekly",
+                            "remaining_fraction": 0.25,
+                            "reset_time": "2026-12-08T07:00:00Z"
+                        },
+                        {
+                            "id": "gemini-5h",
+                            "remaining_fraction": 0.25,
+                            "reset_time": "2026-12-03T10:00:00Z"
+                        }
+                    ]
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "description": "Claude Opus 5.5, Claude Sonnet 5.5",
+                    "buckets": [
+                        {
+                            "id": "3p-weekly",
+                            "remaining_fraction": 0.40,
+                            "reset_time": "2026-12-09T00:00:00Z"
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        // Tie at 0.25 breaks by soonest future reset (gemini-5h); disabled 0.01 is skipped.
+        assert_eq!(
+            data.tightest_bucket_id_from(Some("Gemini 4 Neon (High)"), None, now)
+                .as_deref(),
+            Some("gemini-5h")
+        );
+        // Orchestrator resolves its planner model when configured.
+        assert_eq!(
+            data.tightest_bucket_id_from(Some("Orchestrator (Neon)"), Some("Claude Opus 5.5"), now)
+                .as_deref(),
+            Some("3p-weekly")
+        );
+        // Without a planner override, Orchestrator resolves to Gemini.
+        assert_eq!(
+            data.tightest_bucket_id_from(Some("Orchestrator (Neon)"), None, now)
+                .as_deref(),
+            Some("gemini-5h")
+        );
+        // Custom/unmatched model omits model.quota_bucket (including generic tokens like "Reasoning Agent").
+        assert_eq!(
+            data.tightest_bucket_id_from(Some("My Local Custom Model"), None, now),
+            None
+        );
+        assert_eq!(
+            data.tightest_bucket_id_from(Some("Local Reasoning Agent Flash"), None, now),
+            None
+        );
+        assert_eq!(data.tightest_bucket_id_from(None, None, now), None);
+        // lowest_remaining should also ignore disabled buckets.
+        assert!((data.lowest_remaining().unwrap() - 25.0).abs() < 1e-6);
+
+        // When a matched group has ALL buckets disabled, active_remaining_for & reset return None
+        // rather than leaking another model family's quota.
+        let all_disabled = parse_usage(&serde_json::json!({
+            "description": "Quota",
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "buckets": [
+                        { "id": "g1", "remaining_fraction": 0.5, "reset_time": "2099-01-01T00:00:00Z", "disabled": true }
+                    ]
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "buckets": [
+                        { "id": "c1", "remaining_fraction": 0.12, "reset_time": "2099-01-02T00:00:00Z", "disabled": false }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            all_disabled.active_remaining_for(Some("Gemini 4 Neon"), None),
+            None
+        );
+        assert_eq!(
+            all_disabled.active_reset_countdown_for(Some("Gemini 4 Neon"), None),
+            None
+        );
+        assert_eq!(
+            all_disabled
+                .tightest_bucket_id_from(Some("GPT-5"), None, now)
+                .as_deref(),
+            Some("c1")
+        );
     }
 }

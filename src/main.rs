@@ -108,9 +108,29 @@ struct Cli {
     #[arg(long, value_name = "JSON_OR_PATH")]
     settings: Option<String>,
 
-    /// Start agy Remote Control on startup
+    /// Start agy Remote Control on startup (login-scoped unless --remote-control-persist is set)
     #[arg(long)]
     remote_control: bool,
+
+    /// Register Remote Control as a persistent OS service (survives logout/reboot)
+    #[arg(long)]
+    remote_control_persist: bool,
+
+    /// Machine name shown in Antigravity Mobile and Web Remote Control
+    #[arg(long, value_name = "NAME")]
+    remote_control_name: Option<String>,
+
+    /// Run cloud Remote Agents directly via agy
+    #[arg(long)]
+    remote_agent: bool,
+
+    /// Launch agy local Web UI (--hub)
+    #[arg(long)]
+    hub: bool,
+
+    /// Port for the local Web UI in --hub mode
+    #[arg(long, value_name = "PORT")]
+    hub_port: Option<u16>,
 
     /// Try xagy with made-up answers, without agy
     #[arg(long)]
@@ -179,7 +199,7 @@ struct Cli {
     smoke_test: bool,
 }
 
-#[derive(Debug, Clone, Copy, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 enum Command {
     /// Check for problems and how to fix them
     Doctor,
@@ -194,6 +214,24 @@ enum Command {
     },
     /// Sign out of agy
     Logout,
+    /// Pass through to `agy remote-control`
+    #[command(name = "remote-control", disable_help_flag = true)]
+    RemoteControl {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pass through to `agy agentview`
+    #[command(disable_help_flag = true)]
+    Agentview {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Pass through to `agy server`
+    #[command(disable_help_flag = true)]
+    Server {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[tokio::main]
@@ -237,8 +275,8 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     if cli.solid {
         config.theme.glass = false;
     }
-    if let Some(bg) = cli.background {
-        let Some(spec) = xagy::config::parse_background_spec(&bg) else {
+    if let Some(ref bg) = cli.background {
+        let Some(spec) = xagy::config::parse_background_spec(bg) else {
             anyhow::bail!(
                 "Unknown background {bg:?}. Use a preset (auto, pitch-black, midnight, obsidian, slate, paper…) or #rrggbb hex."
             );
@@ -249,8 +287,8 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
         config.theme.glass = false;
         config.theme.background = spec.canonical_string();
     }
-    if let Some(cmd) = cli.backend_cmd {
-        config.backend.command = cmd;
+    if let Some(ref cmd) = cli.backend_cmd {
+        config.backend.command = cmd.clone();
     }
     if cli.dangerously_skip_permissions {
         config.backend.dangerously_skip_permissions = true;
@@ -293,7 +331,50 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
             println!("Signed out");
             return Ok(OK);
         }
+        Some(Command::RemoteControl { args }) => {
+            if cli.demo || cli.snapshot {
+                anyhow::bail!("`xagy remote-control` cannot be combined with --demo or --snapshot");
+            }
+            let mut full = vec!["remote-control".to_string()];
+            full.extend(args);
+            return delegate_to_agy(&full, cli.cwd.as_deref()).await;
+        }
+        Some(Command::Agentview { args }) => {
+            if cli.demo || cli.snapshot {
+                anyhow::bail!("`xagy agentview` cannot be combined with --demo or --snapshot");
+            }
+            let mut full = vec!["agentview".to_string()];
+            full.extend(args);
+            return delegate_to_agy(&full, cli.cwd.as_deref()).await;
+        }
+        Some(Command::Server { args }) => {
+            if cli.demo || cli.snapshot {
+                anyhow::bail!("`xagy server` cannot be combined with --demo or --snapshot");
+            }
+            let mut full = vec!["server".to_string()];
+            full.extend(args);
+            return delegate_to_agy(&full, cli.cwd.as_deref()).await;
+        }
         None => {}
+    }
+
+    if cli.hub_port.is_some() && !cli.hub {
+        anyhow::bail!("--hub-port requires --hub");
+    }
+    if (cli.remote_agent || cli.hub) && !cli.demo && !cli.snapshot {
+        if cli.remote_control_persist || cli.remote_control_name.is_some() {
+            anyhow::bail!(
+                "--remote-control-persist and --remote-control-name cannot be combined with --remote-agent or --hub"
+            );
+        }
+        let args = build_agy_passthrough_args(&cli);
+        return delegate_to_agy(&args, cli.cwd.as_deref()).await;
+    }
+    if let Some(ref raw) = cli.remote_control_name
+        && !cli.demo
+        && !cli.snapshot
+    {
+        xagy::app::tools::remote::validate_name(raw).map_err(|msg| anyhow::anyhow!("{msg}"))?;
     }
 
     let chosen_dir = cli.cwd.is_some();
@@ -316,15 +397,6 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     } else {
         None
     };
-
-    if cli.remote_control && !cli.demo && !cli.snapshot {
-        let _ = std::process::Command::new(&config.backend.command)
-            .args(["remote-control", "start"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
 
     let cwd = match cli.cwd {
         Some(dir) => find_dir(&dir)?,
@@ -380,6 +452,70 @@ async fn run(cli: Cli) -> Result<std::process::ExitCode> {
     app.kitty_graphics = !cli.snapshot && supports_kitty_graphics();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiAsyncEvent>();
     app.ui_tx = Some(ui_tx);
+    if !offline {
+        if cli.remote_control || cli.remote_control_persist || cli.remote_control_name.is_some() {
+            let persist = cli.remote_control_persist;
+            let requested_name = cli.remote_control_name.clone();
+            let rc_gen = app.remote_control_gen;
+            let mut start_args = vec!["remote-control".to_string(), "start".to_string()];
+            if !persist {
+                start_args.push("--session".to_string());
+            }
+            if let Some(name) = requested_name.as_deref() {
+                start_args.push("--name".to_string());
+                start_args.push(name.trim().to_string());
+            }
+            app.spawn(async move {
+                let start_res = xagy::app::agy_data::run_agy(&start_args, false).await;
+                let (ok, msg, status_text) = match start_res {
+                    Ok(out) => {
+                        let status_args = ["remote-control", "status"].map(str::to_string);
+                        let st = xagy::app::agy_data::run_agy(&status_args, false)
+                            .await
+                            .unwrap_or_default();
+                        (true, out, st)
+                    }
+                    Err(e) => (false, e, String::new()),
+                };
+                Some(move |app: &mut AppState| {
+                    if app.remote_control_gen != rc_gen {
+                        return;
+                    }
+                    if ok {
+                        let has_status = status_text.contains("Daemon status:");
+                        if has_status {
+                            let parsed = xagy::app::tools::remote::parse_status(&status_text);
+                            app.remote_control_active = parsed.active;
+                            if parsed.active {
+                                app.remote_control_persistent = Some(persist);
+                            }
+                            if parsed.instance_name.is_some() || !parsed.active {
+                                app.remote_control_name = parsed.instance_name;
+                            }
+                            if parsed.active {
+                                let label = app.remote_control_name.as_deref().unwrap_or("active");
+                                app.set_toast(format!("Remote Control ready ({label})"));
+                            } else {
+                                app.set_toast("Remote Control daemon is not active");
+                            }
+                        } else if let Some(line) = msg.lines().find(|l| !l.trim().is_empty()) {
+                            app.set_toast(line.trim().to_string());
+                        } else {
+                            app.set_toast("Remote Control started (status unavailable)");
+                        }
+                    } else {
+                        let first = msg
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("unknown error");
+                        app.set_toast(format!("Remote Control failed: {}", first.trim()));
+                    }
+                })
+            });
+        } else {
+            xagy::app::tools::remote::refresh_status_background(&app);
+        }
+    }
 
     let (mut backend, mut backend_rx, startup_rx, startup_handle, start_opts): (
         Arc<dyn AcpBackend>,
@@ -1048,6 +1184,201 @@ fn editor_args(
     }
 }
 
+/// Forward a subcommand or standalone mode directly to `agy` while preserving stdio & exit code.
+async fn delegate_to_agy(
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+) -> Result<std::process::ExitCode> {
+    let program = agy_program();
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let status = cmd
+        .status()
+        .await
+        .with_context(|| format!("Could not start {}", program.display()))?;
+    let code = status.code().and_then(|c| u8::try_from(c).ok()).map_or(
+        std::process::ExitCode::FAILURE,
+        std::process::ExitCode::from,
+    );
+    Ok(code)
+}
+
+fn build_agy_passthrough_args(cli: &Cli) -> Vec<String> {
+    let mut args = Vec::new();
+    if cli.remote_agent {
+        args.push("--remote-agent".to_string());
+    }
+    if cli.hub {
+        args.push("--hub".to_string());
+    }
+    if let Some(port) = cli.hub_port {
+        args.push("--hub-port".to_string());
+        args.push(port.to_string());
+    }
+    if cli.continue_last {
+        args.push("--continue".to_string());
+    }
+    if let Some(ref sid) = cli.session {
+        args.push("--conversation".to_string());
+        args.push(sid.clone());
+    }
+    if let Some(ref model) = cli.model {
+        args.push("--model".to_string());
+        args.push(model.clone());
+    }
+    if let Some(ref effort) = cli.effort {
+        args.push("--effort".to_string());
+        args.push(effort.clone());
+    }
+    if let Some(ref mode) = cli.mode {
+        args.push("--mode".to_string());
+        args.push(mode.clone());
+    }
+    if let Some(ref agent) = cli.agent {
+        args.push("--agent".to_string());
+        args.push(agent.clone());
+    }
+    if let Some(ref project) = cli.project {
+        args.push("--project".to_string());
+        args.push(project.clone());
+    }
+    if let Some(ref name) = cli.new_project {
+        args.push("--new-project".to_string());
+        args.push(name.clone());
+    }
+    if let Some(ref settings) = cli.settings {
+        args.push("--settings".to_string());
+        args.push(settings.clone());
+    }
+    for dir in &cli.add_dir {
+        args.push("--add-dir".to_string());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if cli.remote_control {
+        args.push("--remote-control".to_string());
+    }
+    if cli.sandbox {
+        args.push("--sandbox".to_string());
+    }
+    if cli.dangerously_skip_permissions {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
+    if let Some(ref prompt) = cli.prompt {
+        args.push("-i".to_string());
+        args.push(prompt.clone());
+    }
+    args
+}
+
+fn is_truthy_flag_val(val: &str) -> bool {
+    !matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "false" | "0" | "no" | "off"
+    )
+}
+
+fn flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-i" | "--prompt"
+            | "--model"
+            | "--effort"
+            | "--mode"
+            | "--agent"
+            | "--project"
+            | "--new-project"
+            | "--settings"
+            | "--add-dir"
+            | "--remote-control-name"
+            | "-r"
+            | "--resume"
+            | "--conversation"
+            | "--cwd"
+            | "--hub-port"
+            | "--log-file"
+            | "--output-format"
+            | "--input-format"
+            | "--json-schema"
+            | "--print-timeout"
+    )
+}
+
+fn is_standalone_agy_mode(extra_args: &[String]) -> bool {
+    let mut i = 0;
+    let mut saw_positional = false;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--remote-agent" || arg == "--hub" || arg == "--hub-port" {
+            return true;
+        }
+        if let Some(val) = arg.strip_prefix("--remote-agent=") {
+            if is_truthy_flag_val(val) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--hub=") {
+            if is_truthy_flag_val(val) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--hub-port=") {
+            return true;
+        }
+        if flag_takes_value(arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if !saw_positional {
+            saw_positional = true;
+            if matches!(arg, "agentview" | "server" | "remote-control") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_live_remote_control(extra_args: &[String]) -> bool {
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--remote-control" {
+            return true;
+        }
+        if let Some(val) = arg.strip_prefix("--remote-control=") {
+            if is_truthy_flag_val(val) {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if flag_takes_value(arg) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Do a job that needs the normal terminal. xagy's screen is already closed.
 async fn run_job(
     app: &mut AppState,
@@ -1062,27 +1393,50 @@ async fn run_job(
             app.set_toast("agy is running");
         }
         Job::Open(open) => open_now(app, backend, open).await,
-        Job::OpenAgy => {
+        Job::OpenAgy(extra_args) => {
             if app.is_demo {
                 anyhow::bail!("Not available in the demo");
             }
+            let standalone = is_standalone_agy_mode(&extra_args);
+            let live_rc = !standalone && is_live_remote_control(&extra_args);
             leave_session(app, backend).await;
             let mut args = Vec::new();
-            let chat = app.session_id.clone().filter(|_| app.has_chat());
-            let before = backend.list_sessions(&app.cwd).await.unwrap_or_default();
+            let chat = (!standalone)
+                .then(|| app.session_id.clone().filter(|_| app.has_chat()))
+                .flatten();
+            let before = if standalone {
+                Vec::new()
+            } else {
+                tokio::time::timeout(Duration::from_secs(3), backend.list_sessions(&app.cwd))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            };
             if let Some(id) = &chat {
                 // Only one program should write to a conversation
-                let _ = backend.close_session(id).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(3), backend.close_session(id)).await;
+                app.opened_sessions.remove(id);
                 args.extend(["--conversation".to_string(), id.clone()]);
             }
-            for dir in &app.extra_dirs {
-                args.extend(["--add-dir".to_string(), dir.clone()]);
+            if !standalone {
+                for dir in &app.extra_dirs {
+                    args.extend(["--add-dir".to_string(), dir.clone()]);
+                }
             }
+            args.extend(extra_args);
             let model_before = app
                 .orch_settings_path
                 .as_deref()
                 .and_then(read_settings_model_name);
-            println!("\nThis is agy. /exit brings you back to xagy.\n");
+            if live_rc {
+                println!(
+                    "\nLive Remote Control is active. Open the /r/ link on Antigravity Mobile or web; /exit returns to xagy.\n"
+                );
+            } else {
+                println!("\nThis is agy. /exit brings you back to xagy.\n");
+            }
             let opened = run_in_terminal(agy_program(), &args, &app.cwd).await;
             println!("\nBack to xagy…");
             app.reload_agy_settings();
@@ -1091,19 +1445,27 @@ async fn run_job(
                 .as_deref()
                 .and_then(read_settings_model_name);
             let mut other = None;
-            if chat.is_none() {
+            if !standalone && chat.is_none() {
                 // Go on with the conversation that was started there
-                let now = backend.list_sessions(&app.cwd).await.unwrap_or_default();
+                let now =
+                    tokio::time::timeout(Duration::from_secs(3), backend.list_sessions(&app.cwd))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default();
                 other = now
                     .into_iter()
                     .filter(|s| {
                         s.cwd == app.cwd && !before.iter().any(|b| b.session_id == s.session_id)
                     })
-                    .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+                    .max_by_key(|s| s.updated_at.as_deref().and_then(unix_seconds))
                     .map(|s| s.session_id);
             }
             reconnect(app, backend, backend_rx, other).await?;
-            if chat.is_none() || model_after != model_before {
+            if model_after != model_before {
+                app.start_model = None;
+                restore_last_model(app, backend).await;
+            } else if !standalone && chat.is_none() {
                 restore_last_model(app, backend).await;
             }
             opened?;
@@ -1192,7 +1554,7 @@ async fn run_job(
             let text = fs::read_to_string(&file);
             let _ = fs::remove_file(&file);
             edited?;
-            let text = text?.replace("\r\n", "\n");
+            let text = text?.replace("\r\n", "\n").replace('\r', "\n");
             if !app.config.ui.vim_mode {
                 vim::checkpoint(&mut app.composer, None);
             }
@@ -1240,6 +1602,8 @@ async fn run_event_loop(
     let mut last_title = String::new();
     let osc94_on = xagy::app::notify::osc94_enabled();
     let mut last_osc94 = xagy::app::notify::Osc94State::Hidden;
+    let osc7501_on = xagy::app::notify::osc7501_enabled();
+    let mut last_osc7501: Option<xagy::app::notify::Osc7501Status> = None;
     let osc8_on = xagy::ui::links::osc8_enabled();
     let mut last_osc8_links: Vec<(String, ratatui::layout::Rect)> = Vec::new();
     // In a task of its own: xagy must also end while it waits for something
@@ -1310,6 +1674,14 @@ async fn run_event_loop(
                     let _ = io::stdout()
                         .write_all(xagy::app::notify::format_osc94(next_osc94).as_bytes());
                     last_osc94 = next_osc94;
+                }
+            }
+            if osc7501_on {
+                let next_osc7501 = xagy::app::notify::desired_osc7501_status(app);
+                if last_osc7501.as_ref() != Some(&next_osc7501) {
+                    let _ = io::stdout()
+                        .write_all(xagy::app::notify::format_osc7501(&next_osc7501).as_bytes());
+                    last_osc7501 = Some(next_osc7501);
                 }
             }
             let _ = io::stdout().write_all(b"\x1b[?2026l");
@@ -1389,6 +1761,7 @@ async fn run_event_loop(
                 last_kitty_keys.clear();
                 last_osc8_links.clear();
                 last_osc94 = xagy::app::notify::Osc94State::Hidden;
+                last_osc7501 = None;
             }
             reader = EventStream::new();
             if let Err(e) = result {
@@ -1704,6 +2077,11 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
             xagy::app::notify::format_osc94(xagy::app::notify::Osc94State::Hidden).as_bytes(),
         );
     }
+    if xagy::app::notify::osc7501_enabled() {
+        let _ = io::stdout().write_all(
+            xagy::app::notify::format_osc7501(&xagy::app::notify::Osc7501Status::Clear).as_bytes(),
+        );
+    }
     let _ = write_kitty_clear(&mut io::stdout());
     let _ = execute!(
         io::stdout(),
@@ -1728,6 +2106,11 @@ fn restore_screen() {
     if xagy::app::notify::osc94_enabled() {
         let _ = io::stdout().write_all(
             xagy::app::notify::format_osc94(xagy::app::notify::Osc94State::Hidden).as_bytes(),
+        );
+    }
+    if xagy::app::notify::osc7501_enabled() {
+        let _ = io::stdout().write_all(
+            xagy::app::notify::format_osc7501(&xagy::app::notify::Osc7501Status::Clear).as_bytes(),
         );
     }
     let _ = write_kitty_clear(&mut io::stdout());
@@ -1810,5 +2193,29 @@ mod tests {
             }
             other => panic!("expected blocking launch for prompt edit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn classifies_standalone_and_live_remote_control_args() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(is_standalone_agy_mode(&s(&["--remote-agent"])));
+        assert!(is_standalone_agy_mode(&s(&["--remote-agent=true"])));
+        assert!(!is_standalone_agy_mode(&s(&["--remote-agent=false"])));
+        assert!(is_standalone_agy_mode(&s(&["--hub"])));
+        assert!(is_standalone_agy_mode(&s(&["--hub-port", "5000"])));
+        assert!(is_standalone_agy_mode(&s(&[
+            "--model",
+            "foo",
+            "remote-control",
+            "status"
+        ])));
+        assert!(!is_standalone_agy_mode(&s(&["-i", "--hub"])));
+        assert!(!is_standalone_agy_mode(&s(&["--", "--remote-agent"])));
+
+        assert!(is_live_remote_control(&s(&["--remote-control"])));
+        assert!(is_live_remote_control(&s(&["--remote-control=true"])));
+        assert!(!is_live_remote_control(&s(&["--remote-control=false"])));
+        assert!(!is_live_remote_control(&s(&["-i", "--remote-control"])));
+        assert!(!is_live_remote_control(&s(&["--", "--remote-control"])));
     }
 }

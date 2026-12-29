@@ -531,7 +531,7 @@ impl Writer<'_> {
                 }
                 for m in media {
                     let chip = fit(
-                        &format!("📎 {} {} ({})", m.kind.badge(), m.name, m.size_label()),
+                        &format!("📎 {} {} ({})", m.badge(), m.name, m.size_label()),
                         avail_w,
                     );
                     let style = Style::default()

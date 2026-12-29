@@ -31,8 +31,8 @@ xagy is only an interface. agy and its models do the work, and xagy uses the sam
 - **Diff view.** Unified or side by side, with All Changes, Per Turn, and Commit Tree modes, `/` filtering (`f:` / `-f:` path globs and content search), and inline comments (`c` to comment, `S` to send review).
 - **Shell commands.** `!command` runs in the folder shown above the prompt. `!cd` changes it, and `Ctrl+B` backgrounds a running command into `/tasks`.
 - **Past conversations.** `/resume` searches them and keeps your favorites on top. `/fork` copies the conversation or branches from an earlier turn (`/fork pick`). You can delete the ones you do not need.
-- **Prompt editor.** Multiple lines, undo, history, an `@file` and `@conversation:` picker, a `/` command menu, image/audio/video/PDF attachments (`/attach` or `Ctrl+V`) and voice input.
-- **agy's tools.** `/rewind`, `/permissions`, `/hooks`, `/mcp`, `/plugins` (with hook review), `/artifact` (with Mermaid diagrams), `/context` (per-category breakdown), `/tasks`, `/projects`, `/codesearch` and more have their own panels.
+- **Prompt editor.** Multiple lines, undo, history, an `@file` and `@conversation:` picker, a `/` command menu, image (including `.heic`/`.heif`)/audio/video/PDF attachments (`/attach` or `Ctrl+V`) and voice input.
+- **agy's tools.** `/rewind`, `/permissions`, `/hooks`, `/mcp`, `/plugins` (with hook review), `/artifact` (with Mermaid diagrams), `/context` (per-category breakdown), `/tasks`, `/projects`, `/remote-control` (with Antigravity Mobile live handoff, rename, and QR pairing), `/remote-agent`, `/codesearch` and more have their own panels.
 - **Your own keys.** `/keybindings` changes the shortcuts.
 - **Vim mode.** Optional and off by default. Type `/vim` to turn it on.
 - **Mouse support.** Scroll and click menus, open clickable links (or right-click to copy them), and drag to copy text.

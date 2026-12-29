@@ -210,8 +210,8 @@ pub enum UiAsyncEvent {
 /// Work that needs the terminal for itself, or a new connection to agy. The event loop does it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
-    /// Open the conversation in agy, to use the named command there.
-    OpenAgy,
+    /// Open the conversation in agy, optionally passing extra flags or standalone subcommands.
+    OpenAgy(Vec<String>),
     Open(Open),
     Login,
     Logout,
@@ -1008,6 +1008,14 @@ pub struct AppState {
     /// Vim mode: first of the two Esc presses that interrupt agy.
     pub esc_armed_at: Option<Instant>,
     pub last_error: Option<String>,
+    /// Unseen error from the most recent finished turn (cleared on next keypress or prompt).
+    pub unseen_turn_error: Option<String>,
+    /// Clean plain-text preview from the most recent completed turn for OSC 7501.
+    pub last_done_preview: Option<String>,
+    pub remote_control_active: bool,
+    pub remote_control_persistent: Option<bool>,
+    pub remote_control_name: Option<String>,
+    pub remote_control_gen: u64,
     pub toast: Option<Toast>,
     pub spinner_tick: usize,
 
@@ -1284,6 +1292,12 @@ impl AppState {
             cancelling: false,
             esc_armed_at: None,
             last_error: None,
+            unseen_turn_error: None,
+            last_done_preview: None,
+            remote_control_active: false,
+            remote_control_persistent: None,
+            remote_control_name: None,
+            remote_control_gen: 0,
             toast: None,
             spinner_tick: 0,
             speed: Speed::default(),
@@ -2451,6 +2465,8 @@ impl AppState {
             self.orch_config = load_agy_orchestrator_settings(self.orch_settings_path.as_deref());
         }
         if clear_turns {
+            self.unseen_turn_error = None;
+            self.last_done_preview = None;
             self.turns.clear();
             self.thinking_rows.clear();
             self.in_flight_prompts.clear();
@@ -2806,6 +2822,8 @@ impl AppState {
         self.prompts_in_flight += 1;
         self.streaming = true;
         self.cancelling = false;
+        self.unseen_turn_error = None;
+        self.last_done_preview = None;
         self.working_since.get_or_insert_with(Instant::now);
         if self.is_orchestrator_active() && self.orchestrator_phase == OrchestratorPhase::Idle {
             self.orchestrator_phase = OrchestratorPhase::Planning;
@@ -3110,15 +3128,21 @@ impl AppState {
                 if interrupted {
                     self.fail_running_tools();
                     self.drop_requests(Some(&session_id));
+                    self.unseen_turn_error = None;
+                    self.last_done_preview = None;
                     self.turns.push(Turn::Interrupted);
                 } else if self.prompts_in_flight == 0 {
                     if let Err(err) = &result {
+                        let clean = sanitize_line(err, 120);
+                        self.unseen_turn_error = Some(clean.clone());
+                        self.last_done_preview = None;
                         self.queue_notification(NotificationKind::Error, sanitize_line(err, 130));
                     } else {
                         let (kind, body) = self
                             .turns
                             .iter()
                             .rev()
+                            .take_while(|t| !matches!(t, Turn::User { .. }))
                             .find_map(|t| match t {
                                 Turn::Assistant { text, .. } if !text.trim().is_empty() => {
                                     Some(extract_assistant_preview(text))
@@ -3131,6 +3155,13 @@ impl AppState {
                                     NotificationKind::Done.fallback_body().to_string(),
                                 )
                             });
+                        let osc_msg = if body == NotificationKind::Done.fallback_body() {
+                            "Task complete".to_string()
+                        } else {
+                            sanitize_line(&body, 120)
+                        };
+                        self.last_done_preview = Some(osc_msg);
+                        self.unseen_turn_error = None;
                         self.queue_notification(kind, body);
                     }
                 }
@@ -3204,6 +3235,8 @@ impl AppState {
                 }
                 self.turns.push(Turn::Notice(text));
                 self.agent_lost = Some(msg.clone());
+                self.unseen_turn_error = Some(sanitize_line(&msg, 120));
+                self.last_done_preview = None;
                 self.conv_follow_tail = true;
                 self.queue_notification(NotificationKind::Error, sanitize_line(&msg, 130));
                 self.render_dirty = true;

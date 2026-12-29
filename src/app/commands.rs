@@ -143,7 +143,12 @@ pub const COMMANDS: &[LocalCommand] = &[
         Native,
     ),
     cmd("update", &[], "Update agy", Native),
-    cmd("agy", &[], "Open this conversation in agy itself", Native),
+    cmd(
+        "agy",
+        &[],
+        "Open this conversation in agy (or pass args like --remote-agent)",
+        Native,
+    ),
     cmd("help", &[], "Show keys and commands", Native),
     cmd("quit", &["exit"], "Quit xagy", Native),
     cmd(
@@ -170,9 +175,15 @@ pub const COMMANDS: &[LocalCommand] = &[
     ),
     cmd("projects", &[], "Work in another folder or project", Native),
     cmd(
+        "remote-agent",
+        &["remote"],
+        "Open cloud Remote Agents in agy",
+        Native,
+    ),
+    cmd(
         "remote-control",
         &[],
-        "Use agy on this computer from another device",
+        "Remote Control & Antigravity Mobile (live, on, off, pair, name)",
         Native,
     ),
     cmd("rename", &[], "Rename this conversation", Native),

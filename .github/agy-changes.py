@@ -29,21 +29,34 @@ if not theirs:
     sys.exit("The settings schema has a new format")
 
 # Handled elsewhere in xagy, or used by agy but missing from its schema
-ignored = {"$schema", "model", "showThinking"}
+ignored = {"$schema", "model", "showThinking", "trustedWorkspaces"}
 ours = {k: v for k, v in ours.items() if k not in ignored}
 theirs = {k: v for k, v in theirs.items() if k not in ignored}
 
 lines = []
-# Objects and lists are edited in settings.json and not listed in xagy
-simple = {k for k, v in theirs.items() if v.get("type") in ("string", "boolean", "integer", "number")}
-for key in sorted(simple - set(ours)):
+# Objects are edited in settings.json and not listed in xagy
+tracked = {
+    k
+    for k, v in theirs.items()
+    if v.get("type") in ("string", "boolean", "integer", "number", "array")
+}
+for key in sorted(tracked - set(ours)):
     lines.append(f"- New setting `{key}`: {theirs[key].get('description', '')}")
 for key in sorted(set(ours) - set(theirs)):
     lines.append(f"- Setting `{key}` is gone")
 for key in sorted(set(ours) & set(theirs)):
-    new = set(theirs[key].get("enum", [])) - set(ours[key].get("enum", []))
+    their_enum = theirs[key].get("enum") or []
+    our_enum = ours[key].get("enum") or []
+    new = set(their_enum) - set(our_enum)
     if new:
         lines.append(f"- Setting `{key}` has new values: {sorted(new)}")
+    their_items = theirs[key].get("items")
+    our_items = ours[key].get("items")
+    their_item_enum = (their_items.get("enum") or []) if isinstance(their_items, dict) else []
+    our_item_enum = (our_items.get("enum") or []) if isinstance(our_items, dict) else []
+    item_new = set(their_item_enum) - set(our_item_enum)
+    if item_new:
+        lines.append(f"- Setting `{key}` has new item values: {sorted(item_new)}")
 
 source = open("src/app/commands.rs").read()
 known = set(re.findall(r'"([a-z][a-z-]+)"', source))

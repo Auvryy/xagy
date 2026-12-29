@@ -22,7 +22,8 @@ use crate::app::vim::{self, VimAction, VimMode};
 use crate::app::{delete_sessions, keymap, panel, requests};
 use crate::config::{BackgroundPreset, BackgroundSpec, parse_background_spec};
 use crate::ui::clipboard::{
-    copy_to_clipboard, read_clipboard_image, read_clipboard_media, read_clipboard_text,
+    copy_to_clipboard, read_clipboard_heic_mime, read_clipboard_heic_path, read_clipboard_image,
+    read_clipboard_media, read_clipboard_text,
 };
 use crate::ui::composer::move_row;
 use crate::ui::layout::SIDEBAR_MIN_WIDTH;
@@ -76,6 +77,10 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
         return;
     };
     let key = translate_vim_key(app, key);
+    if !matches!(key.code, KeyCode::Modifier(_) | KeyCode::Null) {
+        app.unseen_turn_error = None;
+        app.last_done_preview = None;
+    }
     let esc_armed = app.esc_armed();
     app.esc_armed_at = None;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -238,7 +243,7 @@ pub async fn handle_key_event(app: &mut AppState, backend: &Arc<dyn AcpBackend>,
                     app.sync_draft_images();
                     app.set_toast(format!("Removed Img #{}", img.id));
                 } else if let Some(m) = app.composer.media.pop() {
-                    app.set_toast(format!("Removed {} {}", m.kind.badge(), m.name));
+                    app.set_toast(format!("Removed {} {}", m.badge(), m.name));
                 }
                 return;
             }
@@ -980,7 +985,7 @@ async fn handle_composer_key(
             return;
         }
         if let Some(m) = app.composer.media.pop() {
-            app.set_toast(format!("Removed {} {}", m.kind.badge(), m.name));
+            app.set_toast(format!("Removed {} {}", m.badge(), m.name));
             return;
         }
     }
@@ -1723,6 +1728,10 @@ fn wheel_pane(app: &mut AppState, mouse: MouseEvent, step: isize) {
 }
 
 pub fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) {
+    if matches!(mouse.kind, MouseEventKind::Down(_)) {
+        app.unseen_turn_error = None;
+        app.last_done_preview = None;
+    }
     let wheel = match mouse.kind {
         MouseEventKind::ScrollUp => Some(-1),
         MouseEventKind::ScrollDown => Some(1),
@@ -2434,6 +2443,28 @@ fn paste_text_from_clipboard(app: &mut AppState) {
 
 fn paste_image_from_clipboard(app: &mut AppState) {
     app.focus = Focus::Composer;
+    if let Some(heic_res) = read_clipboard_heic_path(app.composer.next_media_id)
+        .or_else(|| read_clipboard_heic_mime(app.composer.next_media_id))
+    {
+        match heic_res {
+            Ok(att) => {
+                app.composer.next_media_id += 1;
+                let msg = keymap::with_current_keys(
+                    &app.config.keys,
+                    &format!(
+                        "Attached {} {} ({}) · Alt+X remove",
+                        att.badge(),
+                        att.name,
+                        att.size_label()
+                    ),
+                );
+                app.composer.media.push(att);
+                app.set_toast(msg);
+            }
+            Err(media_err) => app.set_toast(media_err),
+        }
+        return;
+    }
     let next_id = app.composer.next_image_id;
     match read_clipboard_image(next_id) {
         Ok(img) => {
@@ -2454,7 +2485,7 @@ fn paste_image_from_clipboard(app: &mut AppState) {
                     &app.config.keys,
                     &format!(
                         "Attached {} {} ({}) · Alt+X remove",
-                        att.kind.badge(),
+                        att.badge(),
                         att.name,
                         att.size_label()
                     ),

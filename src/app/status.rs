@@ -17,6 +17,7 @@ pub const STATUS_ITEMS: &[(&str, &str)] = &[
     ("quota", "Quota left"),
     ("reset", "Quota reset countdown"),
     ("tasks", "Running background tasks"),
+    ("remote", "Remote Control status"),
     ("script", "What your own command prints"),
 ];
 
@@ -69,6 +70,44 @@ pub fn context_used_percent(used: u64, size: u64) -> f64 {
     context_used_percent_with_override(used, size, override_limit)
 }
 
+/// Configured Orchestrator planner display label, checking cached config then raw `settings.json`.
+pub(crate) fn planner_label(app: &AppState) -> Option<String> {
+    app.orch_config.planner.display_label().or_else(|| {
+        app.agy_settings
+            .get("orchestrator")
+            .get("planner")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn sanitize_label(text: &str, max_chars: usize) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    *c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
+        .collect();
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else if max_chars <= 1 {
+        "…".to_string()
+    } else {
+        let mut out: String = cleaned.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
 /// The value of an item now. Empty if there is nothing to show.
 pub fn item(app: &AppState, id: &str) -> String {
     match id {
@@ -88,30 +127,55 @@ pub fn item(app: &AppState, id: &str) -> String {
         "folder" => display_path(&app.cwd, 30),
         "branch" => app.git_branch.clone().unwrap_or_default(),
         "conversation" => app.session_title.clone(),
-        "quota" => app
-            .usage_data
-            .as_ref()
-            .and_then(|u| {
-                let model = app.current_model_label();
-                u.active_remaining(Some(&model))
-                    .map(|p| format!("{p:.2}% quota"))
-                    .or_else(|| {
-                        u.active_group(Some(&model))
-                            .and_then(|g| g.buckets.iter().find_map(|b| b.remaining_amount))
-                            .map(|n| format!("{n} left"))
-                    })
-            })
-            .unwrap_or_default(),
-        "reset" => app
-            .usage_data
-            .as_ref()
-            .and_then(|u| u.active_reset_countdown(Some(&app.current_model_label())))
-            .map(|d| format!("resets {d}"))
-            .unwrap_or_default(),
+        "quota" => {
+            let planner = planner_label(app);
+            app.usage_data
+                .as_ref()
+                .and_then(|u| {
+                    let model = app.current_model_label();
+                    u.active_remaining_for(Some(&model), planner.as_deref())
+                        .map(|p| format!("{p:.2}% quota"))
+                        .or_else(|| {
+                            u.active_group_for(Some(&model), planner.as_deref())
+                                .and_then(|g| {
+                                    g.buckets
+                                        .iter()
+                                        .filter(|b| !b.disabled)
+                                        .find_map(|b| b.remaining_amount)
+                                })
+                                .map(|n| format!("{n} left"))
+                        })
+                })
+                .unwrap_or_default()
+        }
+        "reset" => {
+            let planner = planner_label(app);
+            app.usage_data
+                .as_ref()
+                .and_then(|u| {
+                    u.active_reset_countdown_for(
+                        Some(&app.current_model_label()),
+                        planner.as_deref(),
+                    )
+                })
+                .map(|d| format!("resets {d}"))
+                .unwrap_or_default()
+        }
         "tasks" => match app.running_tasks() {
             0 => String::new(),
             1 => "1 task".to_string(),
             n => format!("{n} tasks"),
+        },
+        "remote" if app.remote_control_active => match app.remote_control_name.as_deref() {
+            Some(name) if !name.trim().is_empty() => {
+                let clean = sanitize_label(name.trim(), 20);
+                if clean.is_empty() {
+                    "remote".to_string()
+                } else {
+                    format!("remote:{clean}")
+                }
+            }
+            _ => "remote".to_string(),
         },
         "state" if app.needs_answer() => "!".to_string(),
         "state" if app.streaming => "●".to_string(),
@@ -131,11 +195,12 @@ pub fn status_line_parts(app: &AppState) -> Vec<String> {
         && let Some(u) = &app.usage_data
     {
         let model = app.current_model_label();
+        let planner = planner_label(app);
         let pct = want_quota
-            .then(|| u.active_remaining(Some(&model)))
+            .then(|| u.active_remaining_for(Some(&model), planner.as_deref()))
             .flatten();
         let reset = want_reset
-            .then(|| u.active_reset_countdown(Some(&model)))
+            .then(|| u.active_reset_countdown_for(Some(&model), planner.as_deref()))
             .flatten();
         let badge = match (pct, reset) {
             (Some(p), Some(r)) => format!("{p:.0}% ({r})"),

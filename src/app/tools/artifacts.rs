@@ -74,6 +74,10 @@ fn parse(answer: &Value) -> Vec<Artifact> {
 }
 
 impl Artifacts {
+    pub fn count(&self) -> usize {
+        self.all.len()
+    }
+
     fn waiting(&self, a: &Artifact) -> bool {
         a.wants_review && self.reviewed.get(&a.uri) != Some(&a.updated)
     }

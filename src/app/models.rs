@@ -126,10 +126,12 @@ pub fn save_session_model_to(
         update_json(p, |root| {
             root.insert("model_id".to_string(), serde_json::json!(model_id));
             root.insert("model_name".to_string(), serde_json::json!(model_name));
-            root.insert(
-                "synced_settings_model".to_string(),
-                serde_json::json!(model_name),
-            );
+            if settings_path.is_some() {
+                root.insert(
+                    "synced_settings_model".to_string(),
+                    serde_json::json!(model_name),
+                );
+            }
 
             if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
                 let order = root
@@ -217,12 +219,33 @@ fn load_model_from_last_file(path: &std::path::Path, models: &[ModelInfo]) -> Op
 }
 
 /// Restore the model previously chosen for `session_id`, falling back to the global recent model.
+/// External updates to `settings.json` (such as switching models from Antigravity Mobile / Remote
+/// Control) take precedence over an older per-session cache entry, and the synced marker is
+/// updated so unrelated sessions resumed later keep their own saved models.
 pub fn load_session_model_from(
     last_model_path: Option<&std::path::Path>,
     settings_path: Option<&std::path::Path>,
     session_id: &str,
     models: &[ModelInfo],
 ) -> Option<String> {
+    if !models.is_empty()
+        && settings_model_externally_updated(last_model_path, settings_path)
+        && let Some(raw_settings_model) = settings_path.and_then(read_settings_model_name)
+        && let Some(id) = settings_path.and_then(|p| load_model_from_settings_file(p, models))
+    {
+        if let Some(m) = models.iter().find(|m| m.model_id == id)
+            && let Some(lp) = last_model_path
+        {
+            let _ = acknowledge_settings_model(
+                lp,
+                session_id,
+                &m.model_id,
+                &m.name,
+                &raw_settings_model,
+            );
+        }
+        return Some(id);
+    }
     if !models.is_empty()
         && !session_id.is_empty()
         && let Some(p) = last_model_path
@@ -236,12 +259,89 @@ pub fn load_session_model_from(
     load_last_model_from(last_model_path, settings_path, models)
 }
 
+fn acknowledge_settings_model(
+    last_model_path: &std::path::Path,
+    session_id: &str,
+    model_id: &str,
+    model_name: &str,
+    raw_settings_model: &str,
+) -> std::io::Result<()> {
+    update_json(last_model_path, |root| {
+        root.insert("model_id".to_string(), serde_json::json!(model_id));
+        root.insert("model_name".to_string(), serde_json::json!(model_name));
+        root.insert(
+            "synced_settings_model".to_string(),
+            serde_json::json!(raw_settings_model),
+        );
+        if !session_id.is_empty() {
+            let order = root
+                .entry("session_order")
+                .or_insert_with(|| serde_json::json!([]));
+            if !order.is_array() {
+                *order = serde_json::json!([]);
+            }
+            let mut evicted = Vec::new();
+            if let Some(arr) = order.as_array_mut() {
+                arr.retain(|v| v.as_str() != Some(session_id));
+                arr.push(serde_json::json!(session_id));
+                while arr.len() > MAX_SAVED_SESSION_MODELS {
+                    if let Some(old) = arr.remove(0).as_str().map(str::to_string) {
+                        evicted.push(old);
+                    }
+                }
+            }
+            let sessions = root
+                .entry("sessions")
+                .or_insert_with(|| serde_json::json!({}));
+            if !sessions.is_object() {
+                *sessions = serde_json::json!({});
+            }
+            if let Some(map) = sessions.as_object_mut() {
+                for old in evicted {
+                    map.remove(&old);
+                }
+                map.insert(
+                    session_id.to_string(),
+                    serde_json::json!({
+                        "model_id": model_id,
+                        "model_name": model_name,
+                    }),
+                );
+            }
+        }
+    })
+}
+
 fn load_model_from_settings_file(path: &std::path::Path, models: &[ModelInfo]) -> Option<String> {
     let mname = read_settings_model_name(path)?;
     models
         .iter()
         .find(|m| m.name.eq_ignore_ascii_case(&mname) || m.model_id == mname)
         .map(|m| m.model_id.clone())
+}
+
+fn settings_model_externally_updated(
+    last_model_path: Option<&std::path::Path>,
+    settings_path: Option<&std::path::Path>,
+) -> bool {
+    match (
+        last_model_path.and_then(file_modified_time),
+        settings_path.and_then(file_modified_time),
+    ) {
+        (Some(lm_t), Some(sp_t)) if sp_t >= lm_t => {
+            // Only prefer settings.json when its `model` field actually differs from what xagy
+            // last synced; editing unrelated agy settings in `/settings` also bumps mtime.
+            let settings_model = settings_path.and_then(read_settings_model_name);
+            let synced = last_model_path.and_then(load_synced_settings_model);
+            match (settings_model, synced) {
+                (Some(sm), Some(sy)) => !sm.eq_ignore_ascii_case(&sy),
+                (Some(_), None) => sp_t > lm_t,
+                (None, _) => false,
+            }
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    }
 }
 
 pub fn load_last_model_from(
@@ -252,24 +352,7 @@ pub fn load_last_model_from(
     if models.is_empty() {
         return None;
     }
-    let prefer_settings = match (
-        last_model_path.and_then(file_modified_time),
-        settings_path.and_then(file_modified_time),
-    ) {
-        (Some(lm_t), Some(sp_t)) if sp_t > lm_t => {
-            // Only prefer settings.json when its `model` field actually differs from what xagy
-            // last synced; editing unrelated agy settings in `/settings` also bumps mtime.
-            let settings_model = settings_path.and_then(read_settings_model_name);
-            let synced = last_model_path.and_then(load_synced_settings_model);
-            match (settings_model, synced) {
-                (Some(sm), Some(sy)) => !sm.eq_ignore_ascii_case(&sy),
-                (Some(_), None) => true,
-                (None, _) => false,
-            }
-        }
-        (None, Some(_)) => true,
-        _ => false,
-    };
+    let prefer_settings = settings_model_externally_updated(last_model_path, settings_path);
     let from_last = || last_model_path.and_then(|p| load_model_from_last_file(p, models));
     let from_settings = || settings_path.and_then(|p| load_model_from_settings_file(p, models));
     if prefer_settings {
@@ -871,6 +954,98 @@ mod tests {
             Some(MAX_SAVED_SESSION_MODELS)
         );
         assert!(val["sessions"].get("sess-a").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_settings_model_update_overrides_cached_session_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "xagy_session_remote_sync_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lm_path = dir.join("last_model.json");
+        let set_path = dir.join("settings.json");
+        let models = vec![
+            mk("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            mk("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+        ];
+
+        save_session_model_to(
+            Some(&lm_path),
+            Some(&set_path),
+            Some("sess-1"),
+            "gemini-4-neon-high",
+            "Gemini 4 Neon (High)",
+        )
+        .unwrap();
+
+        // Unrelated settings.json edit bumps mtime, but must NOT override the session model
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_settings(&set_path, &[("notifications", serde_json::json!(true))]).unwrap();
+        assert_eq!(
+            load_session_model_from(Some(&lm_path), Some(&set_path), "sess-1", &models).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+
+        // External model change (as Mobile/Remote Control does) overrides the cached session model
+        save_session_model_to(
+            Some(&lm_path),
+            Some(&set_path),
+            Some("sess-2"),
+            "claude-opus-5-5-medium",
+            "Claude Opus 5.5 (Medium)",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_settings(
+            &set_path,
+            &[("model", serde_json::json!("Gemini 4 Neon (High)"))],
+        )
+        .unwrap();
+        assert_eq!(
+            load_session_model_from(Some(&lm_path), Some(&set_path), "sess-2", &models).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        // After adopting the external switch on sess-2, /new sees the newly adopted model...
+        assert_eq!(
+            load_last_model_from(Some(&lm_path), Some(&set_path), &models).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        // ...while resuming unrelated sess-keep keeps its own saved model.
+        save_session_model_to(
+            Some(&lm_path),
+            None,
+            Some("sess-keep"),
+            "claude-opus-5-5-medium",
+            "Claude Opus 5.5 (Medium)",
+        )
+        .unwrap();
+        assert_eq!(
+            load_session_model_from(Some(&lm_path), Some(&set_path), "sess-keep", &models)
+                .as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
+        // Model ID stored directly in settings.json also syncs cleanly without overriding other sessions.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_settings(
+            &set_path,
+            &[("model", serde_json::json!("gemini-4-neon-high"))],
+        )
+        .unwrap();
+        assert_eq!(
+            load_session_model_from(Some(&lm_path), Some(&set_path), "sess-3", &models).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            load_session_model_from(Some(&lm_path), Some(&set_path), "sess-keep", &models)
+                .as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

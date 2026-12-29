@@ -1959,7 +1959,22 @@ fn render_usage_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
 
 fn render_info_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let p = &app.palette;
-    let popup = centered_rect(76, 62, area);
+    let preserve_qr = app.info_modal_title == "Remote Control pairing";
+    let mut popup = centered_rect(76, 62, area);
+    if preserve_qr {
+        let max_qr_w = app
+            .info_modal_lines
+            .iter()
+            .filter(|l| l.contains(['█', '▀', '▄']))
+            .map(|l| text_width(l).saturating_add(4))
+            .max()
+            .unwrap_or(0);
+        if max_qr_w > popup.width {
+            let w = max_qr_w.min(area.width);
+            popup.width = w;
+            popup.x = area.x + area.width.saturating_sub(w) / 2;
+        }
+    }
     frame.render_widget(Clear, popup);
     let buf = frame.buffer_mut();
 
@@ -1971,7 +1986,13 @@ fn render_info_modal(frame: &mut Frame, area: Rect, app: &mut AppState) {
     let lines: Vec<String> = app
         .info_modal_lines
         .iter()
-        .flat_map(|l| wrap_line(l, mw as usize))
+        .flat_map(|l| {
+            if preserve_qr && l.contains(['█', '▀', '▄']) {
+                vec![l.clone()]
+            } else {
+                wrap_line(l, mw as usize)
+            }
+        })
         .collect();
     app.info_modal_rows = lines.len();
     let scroll = app

@@ -55,6 +55,8 @@ pub async fn execute(
                 | "reconnect"
                 | "update"
                 | "agy"
+                | "remote-agent"
+                | "remote-control"
                 | "logout"
                 | "model"
                 | "mode"
@@ -129,7 +131,12 @@ pub async fn execute(
         "hooks" => hooks::open(app),
         "permissions" => permissions::open(app, backend).await,
         "projects" => projects::open(app, backend).await,
-        "remote-control" => remote::open(app),
+        "remote-agent" => {
+            let mut args = vec!["--remote-agent".to_string()];
+            args.extend(split_args(arg));
+            job_or_ask(app, Job::OpenAgy(args));
+        }
+        "remote-control" => remote::open_with_arg(app, arg),
         "keybindings" => keybindings::open(app),
         "statusline" => status_items::open(app, Tool::StatusLine),
         "title" => status_items::open(app, Tool::WindowTitle),
@@ -165,7 +172,7 @@ pub async fn execute(
         "doctor" => app.job = Some(Job::Doctor),
         "reconnect" => job_or_ask(app, Job::Reconnect),
         "update" => job_or_ask(app, Job::UpdateAgy),
-        "agy" => job_or_ask(app, Job::OpenAgy),
+        "agy" => job_or_ask(app, Job::OpenAgy(split_args(arg))),
         "help" => open_help(app),
         "quit" => app.should_quit = true,
         _ => {}
@@ -538,7 +545,7 @@ fn attach_file(app: &mut AppState, arg: &str) {
                     &app.config.keys,
                     &format!(
                         "Attached {} {} ({}) · Alt+X remove",
-                        att.kind.badge(),
+                        att.badge(),
                         att.name,
                         att.size_label()
                     ),

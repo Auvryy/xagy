@@ -361,7 +361,7 @@ pub fn paste(app: &mut AppState, text: &str) {
     let Some(panel) = app.panel.as_mut() else {
         return;
     };
-    let text = text.trim().replace(['\r', '\n'], " ");
+    let text = text.trim().replace(['\r', '\n'], "");
     if let Some(input) = panel.input.as_mut() {
         input.text.push_str(&text);
     } else if let Some(filter) = panel.filter.as_mut() {
@@ -394,4 +394,25 @@ pub fn click(app: &mut AppState, x: u16, y: u16) -> Option<KeyEvent> {
         return Some(key(KeyCode::Esc));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_strips_line_breaks_without_inserting_spaces() {
+        let mut app = AppState::new(crate::config::Config::default(), "/tmp".to_string());
+        let mut p = Panel::new(Tool::Remote, "Remote");
+        p.ask("remote:name", "Name", "");
+        app.panel = Some(p);
+        paste(&mut app, "ABCD-\r\n1234\n56");
+        assert_eq!(
+            app.panel
+                .as_ref()
+                .and_then(|p| p.input.as_ref())
+                .map(|i| i.text.as_str()),
+            Some("ABCD-123456")
+        );
+    }
 }

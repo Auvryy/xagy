@@ -15,6 +15,7 @@ pub const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
+    Image,
     Audio,
     Video,
     Pdf,
@@ -23,6 +24,7 @@ pub enum MediaKind {
 impl MediaKind {
     pub fn badge(self) -> &'static str {
         match self {
+            Self::Image => "IMAGE",
             Self::Audio => "AUDIO",
             Self::Video => "VIDEO",
             Self::Pdf => "PDF",
@@ -41,6 +43,14 @@ pub struct MediaAttachment {
 }
 
 impl MediaAttachment {
+    pub fn badge(&self) -> &'static str {
+        match self.mime_type.as_str() {
+            "image/heic" => "HEIC",
+            "image/heif" => "HEIF",
+            _ => self.kind.badge(),
+        }
+    }
+
     pub fn size_label(&self) -> String {
         let len = self.bytes.len();
         if len < 1024 {
@@ -56,6 +66,8 @@ impl MediaAttachment {
 pub fn classify_media_extension(path: &Path) -> Option<(MediaKind, &'static str)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
+        "heic" => Some((MediaKind::Image, "image/heic")),
+        "heif" => Some((MediaKind::Image, "image/heif")),
         "wav" => Some((MediaKind::Audio, "audio/wav")),
         "mp3" => Some((MediaKind::Audio, "audio/mpeg")),
         "ogg" => Some((MediaKind::Audio, "audio/ogg")),
@@ -147,7 +159,181 @@ pub fn load_image_from_path(id: usize, path: &Path) -> Result<ImageAttachment, S
     })
 }
 
+enum CmdOutput {
+    Ok(Vec<u8>),
+    TooLarge(Vec<u8>),
+    Failed,
+}
+
+fn run_command_bounded(cmd: &str, args: &[&str], max_bytes: usize) -> CmdOutput {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return CmdOutput::Failed;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return CmdOutput::Failed;
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (tx, rx) = mpsc::channel();
+    let cap = (max_bytes.saturating_add(1)) as u64;
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take(cap).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let Ok(mut bytes) = rx.recv_timeout(remaining) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return CmdOutput::Failed;
+    };
+    if bytes.len() > max_bytes {
+        bytes.truncate(max_bytes);
+        let _ = child.kill();
+        let _ = child.wait();
+        return CmdOutput::TooLarge(bytes);
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(10)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    if status.is_some_and(|s| s.success()) {
+        CmdOutput::Ok(bytes)
+    } else {
+        CmdOutput::Failed
+    }
+}
+
+enum MimeRead<'a> {
+    Found(&'a str, Vec<u8>),
+    TooLarge,
+    NotFound,
+}
+
+fn read_clipboard_mime_bytes<'a>(mime_types: &[&'a str], max_bytes: usize) -> MimeRead<'a> {
+    if let CmdOutput::Ok(types_bytes) =
+        run_command_bounded("wl-paste", &["--list-types"], 64 * 1024)
+    {
+        let types_str = String::from_utf8_lossy(&types_bytes);
+        for &mime in mime_types {
+            if types_str.lines().any(|l| l.trim() == mime) {
+                match run_command_bounded("wl-paste", &["--no-newline", "--type", mime], max_bytes)
+                {
+                    CmdOutput::Ok(bytes) if !bytes.is_empty() => {
+                        return MimeRead::Found(mime, bytes);
+                    }
+                    CmdOutput::TooLarge(_) => return MimeRead::TooLarge,
+                    _ => {}
+                }
+            }
+        }
+        // Wayland clipboard query succeeded; skip redundant X11 probes.
+        return MimeRead::NotFound;
+    }
+
+    if let CmdOutput::Ok(targets_bytes) = run_command_bounded(
+        "xclip",
+        &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+        64 * 1024,
+    ) {
+        let tstr = String::from_utf8_lossy(&targets_bytes);
+        for &mime in mime_types {
+            if tstr.lines().any(|l| l.trim() == mime) {
+                match run_command_bounded(
+                    "xclip",
+                    &["-selection", "clipboard", "-t", mime, "-o"],
+                    max_bytes,
+                ) {
+                    CmdOutput::Ok(bytes) if !bytes.is_empty() => {
+                        return MimeRead::Found(mime, bytes);
+                    }
+                    CmdOutput::TooLarge(_) => return MimeRead::TooLarge,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    MimeRead::NotFound
+}
+
+/// If the clipboard holds raw `image/heic` or `image/heif` MIME bytes, attach them directly
+/// without falling through to PNG/thumbnail transcoding.
+pub fn read_clipboard_heic_mime(id: usize) -> Option<Result<MediaAttachment, String>> {
+    match read_clipboard_mime_bytes(&["image/heic", "image/heif"], MAX_MEDIA_BYTES) {
+        MimeRead::TooLarge => Some(Err("Attachment exceeds 20 MB limit".to_string())),
+        MimeRead::Found(mime, bytes) => {
+            let name = if mime == "image/heif" {
+                "clipboard.heif"
+            } else {
+                "clipboard.heic"
+            };
+            Some(Ok(MediaAttachment {
+                id,
+                kind: MediaKind::Image,
+                name: name.to_string(),
+                mime_type: mime.to_string(),
+                uri: String::new(),
+                bytes,
+            }))
+        }
+        MimeRead::NotFound => None,
+    }
+}
+
+/// If the clipboard text points to an existing `.heic` or `.heif` file, load it before attempting
+/// generic image decoding so platforms that also place a generic file-icon PNG on the clipboard
+/// still attach the real HEIC/HEIF file.
+pub fn read_clipboard_heic_path(id: usize) -> Option<Result<MediaAttachment, String>> {
+    let txt = read_clipboard_text()?;
+    let trimmed = txt.trim().trim_matches(['"', '\'']);
+    let p = if trimmed.starts_with("file://") {
+        crate::app::tools::path_of_uri(trimmed)
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+    if p.is_file()
+        && matches!(
+            classify_media_extension(&p),
+            Some((MediaKind::Image, "image/heic" | "image/heif"))
+        )
+    {
+        Some(load_media_attachment(id, &p))
+    } else {
+        None
+    }
+}
+
 pub fn read_clipboard_media(id: usize) -> Option<Result<MediaAttachment, String>> {
+    if let Some(res) = read_clipboard_heic_mime(id) {
+        return Some(res);
+    }
     let txt = read_clipboard_text()?;
     let trimmed = txt.trim().trim_matches(['"', '\'']);
     let p = if trimmed.starts_with("file://") {
@@ -177,12 +363,40 @@ pub struct ImageAttachment {
     pub thumb_png_base64: String,
 }
 
+/// Testable Kitty Graphics Protocol detection honoring `AGY_CLI_GRAPHICS` and explicit
+/// `TERM_PROGRAM` (so nested terminals launched from Kitty/Ghostty do not inherit Kitty graphics).
+pub fn supports_kitty_graphics_with(
+    override_env: Option<&str>,
+    term_program: Option<&str>,
+    kitty_window_id: bool,
+    term: Option<&str>,
+) -> bool {
+    if let Some(raw) = override_env.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "kitty" | "1" | "on" | "true" | "yes" => return true,
+            "off" | "none" | "false" | "0" | "no" | "iterm2" | "sixel" => return false,
+            _ => {}
+        }
+    }
+    if let Some(tp) = term_program.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = tp.to_ascii_lowercase();
+        return matches!(lower.as_str(), "kitty" | "wezterm" | "ghostty");
+    }
+    kitty_window_id
+        || term.is_some_and(|t| {
+            let lower = t.to_ascii_lowercase();
+            lower.contains("kitty") || lower.contains("ghostty")
+        })
+}
+
 /// Detect whether the active terminal supports the Kitty Graphics Protocol.
 pub fn supports_kitty_graphics() -> bool {
-    std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || std::env::var("TERM").is_ok_and(|t| t.contains("kitty") || t.contains("ghostty"))
-        || std::env::var("TERM_PROGRAM")
-            .is_ok_and(|t| t.eq_ignore_ascii_case("WezTerm") || t.eq_ignore_ascii_case("ghostty"))
+    supports_kitty_graphics_with(
+        std::env::var("AGY_CLI_GRAPHICS").ok().as_deref(),
+        std::env::var("TERM_PROGRAM").ok().as_deref(),
+        std::env::var_os("KITTY_WINDOW_ID").is_some_and(|v| !v.is_empty()),
+        std::env::var("TERM").ok().as_deref(),
+    )
 }
 
 /// Resize an image preserving aspect ratio (no upscaling) and encode as base64 PNG for Kitty.
@@ -568,42 +782,15 @@ pub fn read_clipboard_image(next_id: usize) -> Result<ImageAttachment, String> {
         }
     }
 
-    // 1. Wayland (`wl-paste --list-types` -> `wl-paste --no-newline --type <mime>`)
-    if let Ok(types_out) = Command::new("wl-paste").arg("--list-types").output()
-        && types_out.status.success()
-    {
-        let types_str = String::from_utf8_lossy(&types_out.stdout);
-        for mime in IMAGE_MIMES {
-            if types_str.lines().any(|l| l.trim() == mime)
-                && let Ok(img_out) = Command::new("wl-paste")
-                    .args(["--no-newline", "--type", mime])
-                    .output()
-                && img_out.status.success()
-                && !img_out.stdout.is_empty()
-            {
-                return decode_image_attachment(next_id, img_out.stdout, Some(mime));
-            }
+    // 1. Wayland & 2. X11 bounded read with timeout
+    match read_clipboard_mime_bytes(&IMAGE_MIMES, MAX_MEDIA_BYTES) {
+        MimeRead::Found(mime, bytes) => {
+            return decode_image_attachment(next_id, bytes, Some(mime));
         }
-    }
-
-    // 2. X11 fallback (`xclip`)
-    if let Ok(targets) = Command::new("xclip")
-        .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
-        .output()
-        && targets.status.success()
-    {
-        let tstr = String::from_utf8_lossy(&targets.stdout);
-        for mime in IMAGE_MIMES {
-            if tstr.lines().any(|l| l.trim() == mime)
-                && let Ok(img_out) = Command::new("xclip")
-                    .args(["-selection", "clipboard", "-t", mime, "-o"])
-                    .output()
-                && img_out.status.success()
-                && !img_out.stdout.is_empty()
-            {
-                return decode_image_attachment(next_id, img_out.stdout, Some(mime));
-            }
+        MimeRead::TooLarge => {
+            return Err("Image exceeds 20 MB limit".to_string());
         }
+        MimeRead::NotFound => {}
     }
 
     // 3. Fallback: clipboard holds a file path or file:// URI pointing to an image file
@@ -645,18 +832,42 @@ pub fn read_clipboard_text() -> Option<String> {
     {
         return Some(text);
     }
+    const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+    if let CmdOutput::Ok(types_bytes) =
+        run_command_bounded("wl-paste", &["--list-types"], 64 * 1024)
+    {
+        let types_str = String::from_utf8_lossy(&types_bytes);
+        for mime in ["text/plain;charset=utf-8", "text/plain"] {
+            if types_str.lines().any(|l| l.trim() == mime) {
+                match run_command_bounded(
+                    "wl-paste",
+                    &["--no-newline", "--type", mime],
+                    MAX_TEXT_BYTES,
+                ) {
+                    CmdOutput::Ok(out) | CmdOutput::TooLarge(out) => {
+                        let text = String::from_utf8_lossy(&out).to_string();
+                        if !text.is_empty() {
+                            return Some(text);
+                        }
+                    }
+                    CmdOutput::Failed => {}
+                }
+            }
+        }
+        return None;
+    }
     for (cmd, args) in [
-        ("wl-paste", &["--no-newline"][..]),
         ("xclip", &["-selection", "clipboard", "-o"][..]),
         ("xsel", &["--clipboard", "--output"][..]),
     ] {
-        if let Ok(out) = Command::new(cmd).args(args).output()
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout).to_string();
-            if !text.is_empty() {
-                return Some(text);
+        match run_command_bounded(cmd, args, MAX_TEXT_BYTES) {
+            CmdOutput::Ok(out) | CmdOutput::TooLarge(out) => {
+                let text = String::from_utf8_lossy(&out).to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
             }
+            CmdOutput::Failed => {}
         }
     }
     None
@@ -846,6 +1057,115 @@ mod tests {
                 .contains("20 MB")
         );
 
+        assert_eq!(
+            classify_media_extension(Path::new("/tmp/photo.HEIC")),
+            Some((MediaKind::Image, "image/heic"))
+        );
+        assert_eq!(
+            classify_media_extension(Path::new("/tmp/burst.heif")),
+            Some((MediaKind::Image, "image/heif"))
+        );
+        let heic_path = dir.join("photo.heic");
+        std::fs::write(&heic_path, b"ftypheic-fake-bytes").unwrap();
+        let heic = load_media_attachment(4, &heic_path).unwrap();
+        assert_eq!(heic.kind, MediaKind::Image);
+        assert_eq!(heic.badge(), "HEIC");
+        assert_eq!(heic.mime_type, "image/heic");
+
+        let heif_path = dir.join("burst.heif");
+        std::fs::write(&heif_path, b"ftypmif1-fake-bytes").unwrap();
+        let heif = load_media_attachment(5, &heif_path).unwrap();
+        assert_eq!(heif.kind, MediaKind::Image);
+        assert_eq!(heif.badge(), "HEIF");
+        assert_eq!(heif.mime_type, "image/heif");
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_kitty_graphics_with_override_and_nested_terminal_priority() {
+        // Explicit AGY_CLI_GRAPHICS overrides everything.
+        assert!(supports_kitty_graphics_with(
+            Some("kitty"),
+            Some("vscode"),
+            false,
+            Some("xterm-256color")
+        ));
+        assert!(!supports_kitty_graphics_with(
+            Some("off"),
+            Some("ghostty"),
+            true,
+            Some("xterm-kitty")
+        ));
+        assert!(!supports_kitty_graphics_with(
+            Some("iterm2"),
+            None,
+            true,
+            Some("xterm-kitty")
+        ));
+        assert!(!supports_kitty_graphics_with(
+            Some("sixel"),
+            Some("kitty"),
+            true,
+            Some("xterm-kitty")
+        ));
+        assert!(!supports_kitty_graphics_with(
+            Some("no"),
+            Some("kitty"),
+            true,
+            Some("xterm-kitty")
+        ));
+        // Explicit non-Kitty TERM_PROGRAM blocks inherited KITTY_WINDOW_ID / TERM.
+        assert!(!supports_kitty_graphics_with(
+            None,
+            Some("vscode"),
+            true,
+            Some("xterm-kitty")
+        ));
+        assert!(!supports_kitty_graphics_with(
+            None,
+            Some("iTerm.app"),
+            true,
+            Some("xterm-kitty")
+        ));
+        assert!(!supports_kitty_graphics_with(
+            None,
+            Some("Apple_Terminal"),
+            true,
+            Some("xterm-ghostty")
+        ));
+        // Explicit Kitty / WezTerm / Ghostty TERM_PROGRAM enables Kitty graphics.
+        assert!(supports_kitty_graphics_with(
+            None,
+            Some("kitty"),
+            false,
+            Some("xterm-256color")
+        ));
+        assert!(supports_kitty_graphics_with(
+            None,
+            Some("WezTerm"),
+            false,
+            Some("xterm-256color")
+        ));
+        assert!(supports_kitty_graphics_with(
+            None,
+            Some("ghostty"),
+            false,
+            None
+        ));
+        // Without TERM_PROGRAM, fall back to KITTY_WINDOW_ID / case-insensitive TERM.
+        assert!(supports_kitty_graphics_with(None, None, true, None));
+        assert!(supports_kitty_graphics_with(
+            None,
+            None,
+            false,
+            Some("XTERM-KITTY")
+        ));
+        assert!(!supports_kitty_graphics_with(
+            None,
+            None,
+            false,
+            Some("xterm-256color")
+        ));
     }
 }

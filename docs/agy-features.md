@@ -1,6 +1,6 @@
 # agy features in xagy
 
-xagy runs your installed `agy`, so both use the same models, tools, MCP servers, plugins, skills, hooks and chat history. This page lists what `agy` offers and where to find it in xagy. It was checked against **agy 1.6.4**.
+xagy runs your installed `agy`, so both use the same models, tools, MCP servers, plugins, skills, hooks and chat history. This page lists what `agy` offers and where to find it in xagy. It was checked against **agy 1.6.5**.
 
 "Same" means that the command does the same job. It can look different.
 
@@ -9,7 +9,7 @@ xagy runs your installed `agy`, so both use the same models, tools, MCP servers,
 ## What is missing or different
 
 - **Print mode** (`agy -p`) and its options. Use `agy` for scripts.
-- **`--remote-agent`, `--server` and `--no-server`** as start options, plus **`/credentials`** (`/creds`) for Remote Agents cloud secrets and **`/detach`** for `agy`'s shared local CLI server. `--project`, `--new-project`, `--settings`, `--remote-control`, `/projects`, and `/remote-control` work in xagy.
+- **`--server` and `--no-server`** inside `xagy` itself (because `agy acp` does not attach to the shared server yet), plus **`/credentials`** (`/creds`) for Remote Agents cloud secrets and **`/detach`**. Use `/remote-agent`, `/agy --remote-agent`, `/agy --hub`, or `xagy agentview` / `xagy server` / `xagy remote-control` to launch those modes directly in `agy`. `--project`, `--new-project`, `--settings`, `--remote-control` (with `--remote-control-persist` and `--remote-control-name`), `/projects`, and `/remote-control` work in xagy.
 - **Spoken conversation.** Voice input only turns speech into text.
 - **`/theme`** changes the colors of xagy. The color schemes of agy do not apply here.
 - **Shortcuts.** xagy has its own. It does not read the ones you changed in agy.
@@ -28,7 +28,7 @@ Voice input, changing the credits setting and turning on remote control were tes
 | `/fork`, `/branch` | Same. Also `/fork pick` or `/fork <n>` to fork from an earlier turn. |
 | `/btw <question>` | Same. `/btw` alone shows the last answer again. |
 | `/add-dir <folder>` | Same |
-| `/attach <file>` | Attach an image, audio, video, or PDF file to the next prompt. |
+| `/attach <file>` | Attach an image (including `.heic`/`.heif`), audio, video, or PDF file to the next prompt. |
 | `/copy [n]` | Same. `/copy btw` copies the side answer. |
 | `/diff` | Same. Interactive diff view with All Changes (`1`), Per Turn (`2`), Commit Tree (`3`), `/` path/content filters, `c` inline comments (`S` send review), and unified/split toggle (`s`). |
 | `/context` | Shows total usage (aligned with the auto-compaction ceiling), cached/thought stats, estimated per-category breakdown, and loaded files. |
@@ -50,7 +50,8 @@ Voice input, changing the credits setting and turning on remote control were tes
 | `/keybindings` | Different: changes xagy's shortcuts, not agy's |
 | `/permissions` | Choose what agy may do without asking, everywhere or in one project (`settings.json` rules apply in `agy` 1.5.30+) |
 | `/projects` | Create, rename, archive or delete projects, and start conversations in them |
-| `/remote-control` | Use agy on this computer from another device. It covers the whole computer, not only this conversation. |
+| `/remote-agent [args]` | Open cloud Remote Agents in `agy` (also `xagy --remote-agent`). |
+| `/remote-control [sub]` | Connect this computer to Antigravity Mobile & web: live conversation handoff (`live`), login-scoped or always-on daemon (`on` / `persist` / `off`), rename (`name <host>`), QR pairing (`pair` / `unpair <n>`), and reload (`reload`). |
 | `/rename [name]` | Rename the conversation |
 | `/rewind` | Go back to an earlier message, with or without the files |
 | `/theme` | Different: changes xagy's colors, not agy's |
@@ -66,7 +67,7 @@ Voice input, changing the credits setting and turning on remote control were tes
 | Questions from agy | Dialog with the choices, and "Other" to type an answer |
 | Interrupt | `Esc` or `Ctrl+C` |
 | Sending more messages | Follows the setting "Messages while agy works": held until agy is done, or sent at once |
-| Notifications | Follows the setting "Notifications", when the terminal window is not focused, plus OSC 9;4 terminal progress (`AGY_CLI_OSC94`) |
+| Notifications | Follows the setting "Notifications", when the terminal window is not focused, plus OSC 9;4 terminal progress (`AGY_CLI_OSC94`) and OSC 7501 program status (`AGY_CLI_OSC7501`) |
 | HTML widgets (`<agent-embed>`) | Renders a sibling `.md` file (same name) when present (`agy` 1.6.2+); otherwise renders static local HTML inline as Markdown, or shows an interactive widget notice with a clickable `file://` link |
 
 ## Prompt
@@ -75,7 +76,7 @@ Voice input, changing the credits setting and turning on remote control were tes
 | :--- | :--- |
 | `@file`, `@conversation:` | Same (`@` autocompletes workspace files and `@conversation:` past conversations) |
 | `!command` | Same. `!cd` is remembered, `Ctrl+B` backgrounds a running command into `/tasks`, and finished output is added to your next message. |
-| Paste images / media | `Ctrl+V` (clipboard images, or image/audio/video/PDF file paths), or `/attach <file>` |
+| Paste images / media | `Ctrl+V` (clipboard images including `.heic`/`.heif` file paths, or image/audio/video/PDF paths), or `/attach <file>` |
 | Write the prompt in an editor | `Alt+E` |
 | Vim keys | `/vim` |
 | Voice input | `Alt+V`. There is no spoken conversation. |
@@ -85,7 +86,7 @@ Voice input, changing the credits setting and turning on remote control were tes
 `/settings` shows the agy settings that matter in xagy, saved in the same file that agy uses. xagy only writes the one you change.
 
 - **Used by both:** agent mode at start, tool permission, plan review, files outside the workspace, terminal sandbox, AI credits, usage indicators (`context`, `quota`, `reset`), messages while agy works, notifications, external editor, model provider.
-- **Not shown, because they only change agy's own screen:** agent view on start, shared server, rendering mode, clear scrollback on resize, color scheme (including dark/light adaptive schemes), copy on select, plain slash text with `-p`, prompt keys, vim starts in INSERT, hide active tasks, prompt history size, conversation list, animation speed, feedback survey, show thinking, tips, terminal cursor, verbosity.
+- **Not shown, because they only change agy's own screen:** agent view on start, shared server, rendering mode, clear scrollback on resize, color scheme (including dark/light adaptive schemes), copy on select, plain slash text with `-p`, prompt keys, vim starts in INSERT, hide active tasks, prompt history size, terminal title, conversation list, animation speed, feedback survey, show thinking, tips, terminal cursor, verbosity.
 
 Press `e` there to open `settings.json` in your editor.
 
@@ -96,14 +97,15 @@ Press `e` there to open `settings.json` in your editor.
 | `-c`, `--continue` | Same |
 | `-r`, `--resume`, `--conversation <id>` | Same |
 | `--model`, `--effort`, `--mode`, `--agent`, `--add-dir` | Same |
-| `--project`, `--new-project`, `--settings`, `--remote-control` | Same (`--settings` accepts inline JSON or a file path, session-only) |
+| `--project`, `--new-project`, `--settings`, `--remote-control` | Same (`--settings` accepts inline JSON or a file path, session-only; `--remote-control` defaults to `--session`, add `--remote-control-persist` or `--remote-control-name <NAME>` as needed; persist/name cannot be combined with `--remote-agent` or `--hub`) |
+| `--remote-agent`, `--hub`, `--hub-port` | Pass through to `agy` directly |
 | `--sandbox`, `--dangerously-skip-permissions` | Same |
 | `-i <prompt>` | Same |
 | `-p <prompt>` (print and exit) | Use `agy -p`. It has no screen. |
 | `agy update` | Run `agy update`, or type `/update` in xagy |
 | `agy login` / `agy logout` | `xagy login` (`--status`, `--no-browser`) and `xagy logout` delegate to `agy` when available |
 | `agy mcp`, `agy plugin`, `agy conversations` | Run them with `agy`. Both programs see the changes. `/resume` can also delete conversations. |
-| `agy agentview`, `agy server`, `--hub` | Run them with `agy` when you want its multi-conversation Agent View, shared server, or local browser UI |
+| `agy agentview`, `agy server`, `agy remote-control` | Pass through via `xagy agentview`, `xagy server`, `xagy remote-control` (or `/agy ...`) |
 
 ## When agy gets new features
 
