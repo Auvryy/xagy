@@ -1,14 +1,13 @@
-xagy v0.1.12 adds clean clickable Markdown hyperlinks with OSC 8 terminal links, hover highlighting & URL preview, configurable file/folder link openers, and smart default editor auto-detection.
+xagy v0.1.13 adds Antigravity Mobile & Remote Control support, CLI/slash pass-throughs, external model sync, `agy 1.6.5` quota and status-script parity, safe `.heic`/`.heif` attachments, and OSC 7501 / OSC 9;4 terminal status reporting.
 
 ## Added & Changed
 
-- **Clean clickable Markdown links:** renders `[label](file:///...)`, `[label](https://...)`, inline-code links, bare URLs, and table links cleanly without dumping raw `(file://...)` or `(https://...)` addresses inline.
-- **Native OSC 8 terminal hyperlinks:** emits OSC 8 hyperlinks inside synchronized output (clearing stale cells on scroll/modals) so terminals like Kitty, Ghostty, WezTerm, Alacritty, and iTerm2 also provide native link handling.
-- **Link hover highlight & target preview:** hovering a link highlights it with a contrast-safe tinted pill + bold underline and shows a browser-style `↗ <target> · click open · right-click copy` preview bar without extra redraws on blank-space mouse moves.
-- **Left-click open, right-click copy, drag select:** left-click opens files, folders, web URLs, and `conversation://` links (preserving click-drag text selection); right-click copies the decoded file path (with `:line` anchor) or URL to the clipboard.
-- **Configurable `link_opener` & `folder_opener`:** defaults to `"system"` (OS default app via `xdg-open` / `open` / Windows default handler, with headless SSH fallback to an editor), and can be changed in `~/.config/xagy/config.toml` or `/settings` (`Alt+S`) to `"editor"` or any custom command (`nvim`, `code`, `zed`, `yazi`, `ranger`, `kitty nvim`, etc.).
-- **Smart default editor detection:** auto-detects installed editors (`antigravity`, `code`, `cursor`, `zed`, `hx`, `nvim`, `vim`, `nano`, etc.) and respects `$VISUAL`, `$EDITOR`, `$GIT_EDITOR`, and `git core.editor` instead of failing when `vi` is absent, launching GUI editors detached without flickering the terminal.
-- **CI & cross-platform polish:** fixed Rust 1.101 clippy lints and Windows shell test path handling.
+- **Antigravity Mobile & Remote Control:** overhauled `/remote-control [on|persist|off|status|live|reload|name <host>|pair|unpair <n>]` with `--remote-control`, `--remote-control-persist`, and `--remote-control-name`, live handoff via `agy --remote-control`, machine naming with validation, QR pairing/unpairing, confirmation prompts, and a `remote` status bar item.
+- **CLI & slash pass-throughs:** added `/remote-agent`, `/agy`, `--remote-agent`, `--hub`, `--hub-port`, `xagy remote-control`, `xagy agentview`, and `xagy server` with verbatim `-h`/`--help` delegation and fast-failing flag validation.
+- **External Mobile model sync:** detects external `settings.json` model changes across both session resume and `/new` without clobbering unrelated sessions.
+- **`agy 1.6.5` quota, status script & schema parity:** tracks `disabled` quota buckets, resolves Orchestrator planner buckets, exposes `model.quota_bucket`, `reset_in_seconds`, `exceeds_200k_tokens`, `artifact_count`, and richer `agent_state` in status scripts, handles `terminalTitle`, and tracks `array` + `items.enum` schema drift in `.github/agy-changes.py`.
+- **Safe `.heic`/`.heif` attachments & terminal graphics:** attaches `.heic`/`.heif` files as `PromptAttachment::Image` with `HEIC`/`HEIF` badges without decode errors, adds timeout-bounded clipboard reads that handle oversized output cleanly, and honors `AGY_CLI_GRAPHICS` and `TERM_PROGRAM` for nested-terminal Kitty graphics detection.
+- **Terminal status, QR & modal polish:** adds `Osc94State::Error` and OSC 7501 status reporting with clean exit resets, non-wrapping QR rendering in the pairing info modal, and newline-stripping modal paste.
 
 ## Install or update
 
@@ -32,7 +31,7 @@ Then type `xagy` in your project folder. If something does not work, run `xagy d
 
 ## Good to know
 
-- Tested with agy 1.6.4 on Linux (`--smoke-test`, `doctor`, live ACP handshake, and 220 automated unit + TUI tests).
+- Tested with agy 1.6.4 on Linux for agy 1.6.5 parity (`--smoke-test`, snapshots, live help/status pass-through checks, and 239 automated unit + TUI tests).
 - Some commands, such as `/rewind` and `/rename`, use a local server of agy that Google does not document. A new agy can change it.
 - Voice input, changing the credits setting and turning on remote control were tested less than the rest.
 - It is used on Linux. On macOS and Windows, the automated tests pass, but a real conversation with agy has not been tested yet. Reports are welcome.
